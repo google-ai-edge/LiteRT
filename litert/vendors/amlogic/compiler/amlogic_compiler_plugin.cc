@@ -47,7 +47,7 @@
 
 namespace {
 
-constexpr char kPluginManufacturer[] = "Amlogic";
+constexpr char kPluginManufacturer[] = "amlogic";
 constexpr LiteRtParamIndex kDefaultPartitionIndex = 0;
 
 // Amlogic product model names exposed via --soc_model / apply_plugin, mapped
@@ -82,7 +82,7 @@ uint32_t AdlaLogLevelFromAmlogicOption(LrtAmlogicOptionsLogLevel level) {
       return 5;
     case kLrtAmlogicLogLevelError:
       return 6;
-    case kLrtAmlogicLogOff:
+    case kLrtAmlogicLogLevelOff:
       return 7;
   }
   return 0;
@@ -129,6 +129,7 @@ enum class AmlogicPartitionRejectReason {
   kDynamicTensorShape,  // unranked, or any dim < 0
   kUnsupportedElementType,
   kNonConstWeight,  // conv/fc filter is not a constant
+  kDensifyConstNotDense,  // sparse const; TFLite must densify on CPU
 };
 
 const char* AmlogicPartitionRejectReasonName(
@@ -146,6 +147,8 @@ const char* AmlogicPartitionRejectReasonName(
       return "unsupported_element_type";
     case AmlogicPartitionRejectReason::kNonConstWeight:
       return "non_const_weight";
+    case AmlogicPartitionRejectReason::kDensifyConstNotDense:
+      return "densify_const_not_dense";
   }
   return "unknown";
 }
@@ -409,6 +412,24 @@ AmlogicPartitionRejectReason GetAmlogicPartitionRejectReason(
   }
   if (FilterWeightIsNonConstant(op)) {
     return AmlogicPartitionRejectReason::kNonConstWeight;
+  }
+  // FoldDensifyConst only accepts a constant that is already dense. A real
+  // sparse constant stays on CPU so TFLite can expand it.
+  if (opcode == kLiteRtOpCodeTflDensify) {
+    const auto inputs = op.Inputs();
+    const auto outputs = op.Outputs();
+    if (inputs.size() != 1 || outputs.size() != 1 || !inputs[0].HasWeights()) {
+      return AmlogicPartitionRejectReason::kDensifyConstNotDense;
+    }
+    auto out_type = outputs[0].RankedTensorType();
+    if (!out_type) {
+      return AmlogicPartitionRejectReason::kDensifyConstNotDense;
+    }
+    auto dense_size = out_type->Bytes();
+    if (!dense_size ||
+        inputs[0].Weights().Bytes().size() != *dense_size) {
+      return AmlogicPartitionRejectReason::kDensifyConstNotDense;
+    }
   }
   return AmlogicPartitionRejectReason::kNone;
 }
@@ -826,20 +847,20 @@ LiteRtStatus LiteRtGetCompilerPluginSDKVersion(
   if (compiler_plugin == nullptr || sdk_version == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  // Probe only: do not force-load the SDK (and its libcompiler_adla.so
-  // dependency) just to read a version string. Unmapped (e.g. unit tests)
-  // reports the fallback below.
-  const aml_compiler_core::FuncTable* api = aml_compiler_core::Funcs(false);
+  // Load the SDK so the cache key sees the real compiler-core version.
+  // sticky_failure=false: a miss here must not block a later compile.
+  const aml_compiler_core::FuncTable* api =
+      aml_compiler_core::Funcs(/*allow_dlopen=*/true, /*sticky_failure=*/false);
   const AmlCompilerCoreVersion* version =
       api != nullptr && api->AmlCompilerCoreGetVersion != nullptr
           ? api->AmlCompilerCoreGetVersion()
           : nullptr;
-  if (version != nullptr && version->string != nullptr) {
-    *sdk_version = version->string;
-    return kLiteRtStatusOk;
+  if (version == nullptr || version->string == nullptr) {
+    LITERT_LOG(LITERT_ERROR,
+               "libaml_compiler_core.so is not loaded; SDK version unavailable");
+    return kLiteRtStatusErrorRuntimeFailure;
   }
-  static const char kAmlogicSdkVersion[] = "aml-adla";
-  *sdk_version = kAmlogicSdkVersion;
+  *sdk_version = version->string;
   return kLiteRtStatusOk;
 }
 
@@ -908,6 +929,9 @@ LiteRtStatus LiteRtCreateCompilerPlugin(
     const LiteRtCompilerContext* compiler_context,
     LiteRtCompilerPlugin* compiler_plugin, LiteRtEnvironmentOptions env,
     LiteRtOptions options) {
+  if (compiler_plugin == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LiteRtPropagateMinLoggerSeverityWithCompilerContext(compiler_context, env);
   if (options == nullptr || env == nullptr) {
     LITERT_LOG(LITERT_WARNING,
@@ -926,7 +950,9 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                                            const char* soc_model,
                                            LiteRtSubgraph subgraph,
                                            LiteRtOpList selected_ops) {
-  if (compiler_plugin == nullptr || compiler_plugin->ctx() == nullptr) {
+  if (compiler_plugin == nullptr || compiler_plugin->ctx() == nullptr ||
+      compiler_plugin->ctx()->push_op == nullptr || subgraph == nullptr ||
+      selected_ops == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   compiler_plugin->RecordPartitionSubgraph(subgraph);
@@ -960,7 +986,8 @@ LiteRtStatus LiteRtCompilerPluginCompile(
     LiteRtCompilerPlugin compiler_plugin, const char* soc_model,
     LiteRtModel partitions, LiteRtCompiledResult* compiled_result) {
   auto* plugin = compiler_plugin;
-  if (plugin == nullptr || plugin->ctx() == nullptr) {
+  if (plugin == nullptr || plugin->ctx() == nullptr || partitions == nullptr ||
+      compiled_result == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   const std::string model_name =
@@ -971,6 +998,9 @@ LiteRtStatus LiteRtCompilerPluginCompile(
 
   litert::compiler::Model model(plugin->ctx(), partitions);
   const auto num_partitions = model.NumSubgraphs();
+  if (num_partitions == 0) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LITERT_LOG(LITERT_DEBUG, "partition_subgraphs=%d, compile_subgraphs=%zu",
              plugin ? plugin->GetPartitionSubgraphCount() : 0, num_partitions);
 
@@ -1101,7 +1131,7 @@ LiteRtStatus LiteRtCompilerPluginCompile(
   const auto* adla_bytes = static_cast<const char*>(adla_bin_ptr);
   result->context_bin[0].assign(adla_bytes, adla_bytes + adla_bin_size);
   LITERT_LOG(LITERT_DEBUG,
-             "embedded one ADLA bytecode module size=%zu partitions=%d",
+             "embedded one ADLA bytecode module size=%zu partitions=%zu",
              adla_bin_size, num_partitions);
 
   api->AmlCompilerCoreDestroyCompiledArtifact(artifact);

@@ -18,20 +18,21 @@
 #include "aml_npu/compiler_core/compiler_core_context.h"  // from @aml_npu_nn_runtime
 
 /// @file
-/// @module amlogic_core
 /// @brief Run-time function table for the dlopen'ed aml_compiler_core SDK.
 
 namespace aml_compiler_core {
 
-/** @brief Library file name dlopen'ed by Funcs(). */
+/**
+ * @brief Library file name dlopen'ed by Funcs().
+ */
 inline constexpr char kSoName[] = "libaml_compiler_core.so";
 
 /**
  * @brief Entry points of libaml_compiler_core.so, resolved with dlsym.
  *
  * SDK headers stay compile-time only (types and enums); no SDK symbol is
- * linked, so processes that never compile never map the SDK .so or its
- * libcompiler_adla.so dependency (a DT_NEEDED of the core).
+ * linked. The SDK .so and its libcompiler_adla.so dependency (a DT_NEEDED
+ * of the core) are mapped when the version is queried or a model is compiled.
  */
 struct FuncTable {
   AmlContext (*AmlContextCreate)(void);
@@ -80,7 +81,7 @@ struct FuncTable {
       const char** fingerprint);
   AmlCompilerStatus (*AmlCompilerCoreGetCompiledArtifactCacheHit)(
       AmlCompilerCoreCompiledArtifact compiled_artifact, int* cache_hit);
-  // Optional: LiteRtGetCompilerPluginSDKVersion falls back when missing.
+  // Optional. LiteRtGetCompilerPluginSDKVersion errors when this is missing.
   const AmlCompilerCoreVersion* (*AmlCompilerCoreGetVersion)(void);
 };
 
@@ -89,14 +90,21 @@ struct FuncTable {
  *        unavailable.
  *
  * With allow_dlopen=false the lookup succeeds only when the library is
- * already mapped (RTLD_NOLOAD), so a version query never forces the SDK
- * into the process. The library is never dlclosed: libcompiler_adla.so uses
- * OpenMP worker threads and is not safe to unmap (compiler_core_api.h). A
- * failed real load is sticky so later callers fail fast without re-logging.
+ * already mapped (RTLD_NOLOAD). The version query passes allow_dlopen=true
+ * so it can read AmlCompilerCoreGetVersion() before the first compile.
+ * The library is never dlclosed: libcompiler_adla.so uses OpenMP worker
+ * threads and is not safe to unmap (compiler_core_api.h).
+ *
+ * A failed dlopen is sticky only when sticky_failure is true, so later
+ * compile calls fail fast without re-logging. The version query passes
+ * sticky_failure=false: a miss must not block a later compile that runs
+ * after the SDK library path is available. A mapped library that is missing
+ * a required symbol stays sticky either way.
  *
  * @param allow_dlopen Whether a not-yet-mapped library may be dlopen'ed.
+ * @param sticky_failure Whether a failed dlopen is remembered for the process.
  */
-const FuncTable* Funcs(bool allow_dlopen);
+const FuncTable* Funcs(bool allow_dlopen, bool sticky_failure = true);
 
 }  // namespace aml_compiler_core
 

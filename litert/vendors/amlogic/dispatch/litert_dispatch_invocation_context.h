@@ -22,13 +22,13 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
+#include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/amlogic/core/nnsdk_func.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/c/litert_dispatch.h"
 
 /// @file
-/// @module amlogic_dispatch
 /// @brief Per-partition dispatch invocation context: binds one
 /// aml_partition_N call, selects its subgraph in the shared qcontext and
 /// runs inference.
@@ -88,11 +88,16 @@ class LiteRtDispatchInvocationContextT {
    */
   litert::Expected<void> ExecuteModel();
 
+  litert::Expected<LiteRtTensorBufferType> GetAttachedBufferType(
+      LiteRtTensorBufferHandle tensor_buffer_handle);
+  litert::Expected<void> ExecuteHostMemoryModel();
+  litert::Expected<void> ExecuteDmaBufModel();
+
   LiteRtDispatchDeviceContextT& device_context_;
 
   std::shared_ptr<AdlaRuntime>
-      runtime_;          /**< Shared amlnn qcontext (one per ADLA binary). */
-  int subgraph_idx_ = 0; /**< This partition's subgraph index. */
+      runtime_;  // Shared amlnn qcontext (one per ADLA binary).
+  int subgraph_idx_ = 0;  // This partition's subgraph index.
   amlnn_input_output_num v2_io_num_ = {};
   std::vector<amlnn_input> v2_inputs_;
   std::vector<uint32_t> input_attr_sizes_;

@@ -90,8 +90,8 @@ bool ResolveRequiredSymbols(void* handle, FuncTable* funcs) {
       return false;
     }
   }
-  // Optional: SDK version query. LiteRtGetCompilerPluginSDKVersion falls
-  // back to a static string when it is absent.
+  // Optional: SDK version query. Absent means the caller reports an error
+  // instead of inventing a version string.
   dlerror();
   funcs->AmlCompilerCoreGetVersion =
       reinterpret_cast<decltype(funcs->AmlCompilerCoreGetVersion)>(
@@ -101,7 +101,7 @@ bool ResolveRequiredSymbols(void* handle, FuncTable* funcs) {
 
 }  // namespace
 
-const FuncTable* Funcs(bool allow_dlopen) {
+const FuncTable* Funcs(bool allow_dlopen, bool sticky_failure) {
   static FuncTable funcs;
   static std::mutex mu;
   static bool ready = false;
@@ -121,7 +121,9 @@ const FuncTable* Funcs(bool allow_dlopen) {
       const char* err = dlerror();
       LITERT_LOG(LITERT_ERROR, "open %s failed err=%s", kSoName,
                  err != nullptr ? err : "unknown");
-      load_failed = true;
+      if (sticky_failure) {
+        load_failed = true;
+      }
     }
     return nullptr;
   }

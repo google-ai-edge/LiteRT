@@ -18,7 +18,9 @@
 #include <string>
 #include <utility>
 
+#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_logging.h"
+#include "litert/c/internal/litert_logging_helper_with_runtime_context.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_any.h"
@@ -29,6 +31,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/amlogic/core/nnsdk_func.h"
+#include "litert/vendors/amlogic/dispatch/amlogic_tensor_buffer.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_invocation_context.h"
 #include "litert/vendors/c/litert_dispatch.h"
@@ -57,6 +60,8 @@ LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
   }
 
   if (environment_options != nullptr) {
+    LiteRtPropagateMinLoggerSeverityWithRuntimeContext(runtime_context,
+                                                       environment_options);
     LiteRtAny dispatch_lib_dir_any;
     auto status = runtime_context->get_environment_options_value(
         environment_options, kLiteRtEnvOptionTagDispatchLibraryDir,
@@ -79,16 +84,25 @@ LiteRtStatus Initialize(const LiteRtRuntimeContext* runtime_context,
 }
 
 LiteRtStatus GetVendorId(const char** vendor_id) {
-  *vendor_id = "Amlogic";
+  if (vendor_id == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *vendor_id = "amlogic";
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus GetBuildId(const char** build_id) {
+  if (build_id == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   *build_id = BuildId;
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus GetCapabilities(int* capabilities) {
+  if (capabilities == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   *capabilities = kLiteRtDispatchCapabilitiesBasic;
   return kLiteRtStatusOk;
 }
@@ -98,7 +112,7 @@ LiteRtStatus DeviceContextCreate(const LiteRtRuntimeContext* runtime_context,
                                  LiteRtDispatchDeviceContext* device_context) {
   (void)options;
   LITERT_LOG(LITERT_DEBUG, "[AML] DeviceContextCreate Enter");
-  if (runtime_context == nullptr) {
+  if (runtime_context == nullptr || device_context == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   if (auto context = LiteRtDispatchDeviceContextT::Create(runtime_context);
@@ -121,6 +135,10 @@ LiteRtStatus GetInputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int input_index,
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
+  if (invocation_context == nullptr || tensor_type == nullptr ||
+      tensor_buffer_requirements == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LITERT_LOG(LITERT_DEBUG, "[AML] GetInputRequirements Enter");
   if (auto requirements =
           invocation_context->GetInputRequirements(input_index, *tensor_type);
@@ -138,6 +156,10 @@ LiteRtStatus GetOutputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int output_index,
     const LiteRtRankedTensorType* tensor_type,
     LiteRtTensorBufferRequirements* tensor_buffer_requirements) {
+  if (invocation_context == nullptr || tensor_type == nullptr ||
+      tensor_buffer_requirements == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LITERT_LOG(LITERT_DEBUG, "[AML] GetOutputRequirements Enter");
   if (auto requirements =
           invocation_context->GetOutputRequirements(output_index, *tensor_type);
@@ -154,6 +176,10 @@ LiteRtStatus GetOutputRequirements(
 LiteRtStatus RegisterTensorBuffer(
     LiteRtDispatchDeviceContext device_context, LiteRtTensorBuffer buffer,
     LiteRtTensorBufferHandle* tensor_buffer_handle) {
+  if (device_context == nullptr || buffer == nullptr ||
+      tensor_buffer_handle == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LITERT_LOG(LITERT_DEBUG, "[AML] RegisterTensorBuffer Enter");
   if (auto status = device_context->RegisterTensorBuffer(buffer); !status) {
     LITERT_LOG(LITERT_ERROR, "Failed to register buffer: %s",
@@ -167,6 +193,9 @@ LiteRtStatus RegisterTensorBuffer(
 
 LiteRtStatus UnregisterTensorBuffer(LiteRtDispatchDeviceContext device_context,
                                     LiteRtTensorBufferHandle handle) {
+  if (device_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   if (auto status = device_context->UnregisterTensorBuffer(handle); !status) {
     LITERT_LOG(LITERT_ERROR, "Failed to unregister buffer: %s",
                status.Error().Message().c_str());
@@ -184,7 +213,10 @@ LiteRtStatus InvocationContextCreate(
     int num_inputs, int num_outputs,
     LiteRtDispatchInvocationContext* invocation_context) {
   (void)exec_type;
-  if (runtime_context == nullptr) {
+  if (runtime_context == nullptr || device_context == nullptr ||
+      exec_bytecode_buffer == nullptr || invocation_context == nullptr ||
+      num_inputs < 0 || num_outputs < 0 ||
+      device_context->runtime_context() != runtime_context) {
     return kLiteRtStatusErrorInvalidArgument;
   }
   LITERT_LOG(LITERT_DEBUG,
@@ -197,7 +229,8 @@ LiteRtStatus InvocationContextCreate(
     LITERT_LOG(LITERT_ERROR,
                "Failed to create context from context binary: %s for function "
                "%s, base address: %p, size: %zu",
-               context.Error().Message().c_str(), function_name,
+               context.Error().Message().c_str(),
+               function_name != nullptr ? function_name : "(null)",
                exec_bytecode_buffer->base_addr, exec_bytecode_buffer->size);
     return context.Error().Status();
   }
@@ -231,6 +264,9 @@ LiteRtStatus InvocationContextSetOptions(
 LiteRtStatus AttachInput(LiteRtDispatchInvocationContext invocation_context,
                          int graph_input_index,
                          LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (invocation_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   if (auto status = invocation_context->AttachInput(graph_input_index,
                                                     tensor_buffer_handle);
       !status) {
@@ -244,6 +280,9 @@ LiteRtStatus AttachInput(LiteRtDispatchInvocationContext invocation_context,
 LiteRtStatus AttachOutput(LiteRtDispatchInvocationContext invocation_context,
                           int graph_output_index,
                           LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (invocation_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   if (auto status = invocation_context->AttachOutput(graph_output_index,
                                                      tensor_buffer_handle);
       !status) {
@@ -257,6 +296,9 @@ LiteRtStatus AttachOutput(LiteRtDispatchInvocationContext invocation_context,
 LiteRtStatus DetachInput(LiteRtDispatchInvocationContext invocation_context,
                          int graph_input_index,
                          LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (invocation_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LITERT_RETURN_IF_ERROR(
       invocation_context->DetachInput(graph_input_index, tensor_buffer_handle));
   return kLiteRtStatusOk;
@@ -265,12 +307,18 @@ LiteRtStatus DetachInput(LiteRtDispatchInvocationContext invocation_context,
 LiteRtStatus DetachOutput(LiteRtDispatchInvocationContext invocation_context,
                           int graph_output_index,
                           LiteRtTensorBufferHandle tensor_buffer_handle) {
+  if (invocation_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   LITERT_RETURN_IF_ERROR(invocation_context->DetachOutput(
       graph_output_index, tensor_buffer_handle));
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus Invoke(LiteRtDispatchInvocationContext invocation_context) {
+  if (invocation_context == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
   if (auto status = invocation_context->Execute(); !status) {
     LITERT_LOG(LITERT_ERROR, "Failed to execute invocation context: %s",
                status.Error().Message().c_str());
@@ -378,10 +426,16 @@ extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
   if (out_interface == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  if (litert_runtime_version.major >= 1 &&
-      interface_id == kLiteRtInterfaceBasic) {
-    *out_interface = &TheInterface;
-    return kLiteRtStatusOk;
+  if (litert_runtime_version.major >= 1) {
+    if (interface_id == kLiteRtInterfaceBasic) {
+      *out_interface = &TheInterface;
+      return kLiteRtStatusOk;
+    }
+    if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlers) {
+      *out_interface = const_cast<LiteRtCustomTensorBufferHandlersDef_V1*>(
+          &GetAmlogicDmaTensorBufferHandlers());
+      return kLiteRtStatusOk;
+    }
   }
   return kLiteRtStatusErrorUnsupported;
 }

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_model.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
@@ -35,6 +37,7 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/amlogic/core/amlogic_dispatch_info.h"
 #include "litert/vendors/amlogic/core/nnsdk_func.h"
+#include "litert/vendors/amlogic/dispatch/amlogic_tensor_buffer.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/c/litert_dispatch.h"
 
@@ -112,6 +115,10 @@ LiteRtDispatchInvocationContextT::Create(
     return Unexpected(kLiteRtStatusErrorInvalidArgument,
                       "ADLA bytecode is empty");
   }
+  if (num_inputs < 0 || num_outputs < 0) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "num_inputs and num_outputs must be non-negative");
+  }
   int subgraph_idx = 0;
   if (!ParseAmlogicPartitionCallInfo(function_name, &subgraph_idx)) {
     LITERT_LOG(LITERT_ERROR, "Invalid AML call info: %s",
@@ -147,7 +154,8 @@ namespace {
 
 Expected<LiteRtTensorBufferRequirements> GetTensorBufferRequirements(
     const LiteRtRuntimeContext* runtime_context,
-    const LiteRtRankedTensorType& tensor_type) {
+    const LiteRtRankedTensorType& tensor_type, size_t buffer_size,
+    bool dma_buf_available) {
   if (runtime_context == nullptr ||
       runtime_context->create_tensor_buffer_requirements == nullptr) {
     return Unexpected(kLiteRtStatusErrorInvalidArgument,
@@ -158,25 +166,61 @@ Expected<LiteRtTensorBufferRequirements> GetTensorBufferRequirements(
                       "Tensor strides are not supported");
   }
 
-  std::vector<LiteRtTensorBufferType> supported_tensor_buffer_types = {
-      kLiteRtTensorBufferTypeHostMemory,
-  };
-
-  auto buffer_size = HostTensorByteSize(tensor_type);
-  if (!buffer_size) {
-    return Unexpected(buffer_size.Error());
+  std::vector<LiteRtTensorBufferType> supported_tensor_buffer_types;
+  if (dma_buf_available) {
+    // Type 103 first: runtime auto-allocation picks supported_types[0].
+    supported_tensor_buffer_types.push_back(kAmlogicDmaTensorBufferType);
+    buffer_size = AmlogicDmaPageAlign(buffer_size);
   }
+  supported_tensor_buffer_types.push_back(kLiteRtTensorBufferTypeHostMemory);
+  LITERT_LOG(LITERT_DEBUG,
+             "[AML] TensorBuffer requirements dma_available=%d first_type=%d "
+             "num_types=%zu buffer_size=%zu",
+             static_cast<int>(dma_buf_available),
+             static_cast<int>(supported_tensor_buffer_types.front()),
+             supported_tensor_buffer_types.size(), buffer_size);
 
   LiteRtTensorBufferRequirements requirements;
   if (auto status = runtime_context->create_tensor_buffer_requirements(
           supported_tensor_buffer_types.size(),
-          supported_tensor_buffer_types.data(), *buffer_size, /*num_strides=*/0,
+          supported_tensor_buffer_types.data(), buffer_size, /*num_strides=*/0,
           /*strides=*/nullptr, &requirements);
       status != kLiteRtStatusOk) {
     return Unexpected(status, "Failed to create tensor buffer requirements");
   }
 
   return requirements;
+}
+
+bool InvocationDmaBufAvailable(const std::shared_ptr<AdlaRuntime>& runtime) {
+  return runtime != nullptr &&
+         aml_nnsdk::DmaBufBindSymbolsAvailable(&runtime->aml_nn);
+}
+
+Expected<AmlogicDmaTensorBuffer*> ResolveAmlogicDmaBuffer(
+    LiteRtDispatchDeviceContextT& device_context,
+    LiteRtTensorBuffer tensor_buffer) {
+  const LiteRtRuntimeContext* runtime_context = device_context.runtime_context();
+  if (runtime_context == nullptr ||
+      runtime_context->get_tensor_buffer_custom_tensor_buffer_handle ==
+          nullptr) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Custom tensor buffer handle API is missing");
+  }
+  HwMemoryHandle hw_memory_handle = nullptr;
+  if (auto status =
+          runtime_context->get_tensor_buffer_custom_tensor_buffer_handle(
+              tensor_buffer, &hw_memory_handle);
+      status != kLiteRtStatusOk) {
+    return Unexpected(status, "Failed to get Amlogic DMA tensor buffer");
+  }
+  AmlogicDmaTensorBuffer* dma_buffer =
+      GetAmlogicDmaTensorBuffer(hw_memory_handle);
+  if (dma_buffer == nullptr || dma_buffer->fd < 0 || dma_buffer->size == 0) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Amlogic DMA tensor buffer is invalid");
+  }
+  return dma_buffer;
 }
 
 }  // namespace
@@ -247,7 +291,6 @@ Expected<void> LiteRtDispatchInvocationContextT::BindSubgraph(
     input_attr_sizes_[i] = input_attr.size;
   }
 
-  std::vector<uint32_t> output_alloc_sizes(v2_io_num_.n_output, 0);
   for (uint32_t i = 0; i < v2_io_num_.n_output; ++i) {
     amlnn_tensor_attr output_attr;
     memset(&output_attr, 0, sizeof(output_attr));
@@ -263,23 +306,6 @@ Expected<void> LiteRtDispatchInvocationContextT::BindSubgraph(
                "[AML Dispatch] NNSDK2 output[%u] name=%s size=%u", i,
                output_attr.name, output_attr.size);
     output_attr_sizes_[i] = output_attr.size;
-    // size_with_stride is deprecated but the NNSDK sample still allocates DMA
-    // with it; fall back to size when it reports 0.
-    output_alloc_sizes[i] = output_attr.size_with_stride != 0
-                                ? output_attr.size_with_stride
-                                : output_attr.size;
-  }
-
-  // Phase 1 DMA output path: allocate SDK-side output buffers once per
-  // subgraph so later runs can skip amlnn_outputs_get. Failure (old SDK,
-  // alloc error) keeps the outputs_get fallback and is not fatal.
-  if (aml_nnsdk::DmaSymbolsAvailable(aml_nn) &&
-      !runtime_->AllocOutputDma(static_cast<uint32_t>(subgraph_idx_),
-                                output_alloc_sizes)) {
-    LITERT_LOG(LITERT_DEBUG,
-               "[AML Dispatch] DMA output alloc unavailable subgraph=%d; "
-               "keeping amlnn_outputs_get fallback",
-               subgraph_idx_);
   }
 
   return {};
@@ -288,15 +314,27 @@ Expected<void> LiteRtDispatchInvocationContextT::BindSubgraph(
 Expected<LiteRtTensorBufferRequirements>
 LiteRtDispatchInvocationContextT::GetInputRequirements(
     int input_index, const LiteRtRankedTensorType& tensor_type) {
-  return GetTensorBufferRequirements(device_context_.runtime_context(),
-                                     tensor_type);
+  (void)input_index;
+  auto buffer_size = HostTensorByteSize(tensor_type);
+  if (!buffer_size) {
+    return Unexpected(buffer_size.Error());
+  }
+  return GetTensorBufferRequirements(
+      device_context_.runtime_context(), tensor_type, *buffer_size,
+      InvocationDmaBufAvailable(runtime_));
 }
 
 Expected<LiteRtTensorBufferRequirements>
 LiteRtDispatchInvocationContextT::GetOutputRequirements(
     int output_index, const LiteRtRankedTensorType& tensor_type) {
-  return GetTensorBufferRequirements(device_context_.runtime_context(),
-                                     tensor_type);
+  (void)output_index;
+  auto buffer_size = HostTensorByteSize(tensor_type);
+  if (!buffer_size) {
+    return Unexpected(buffer_size.Error());
+  }
+  return GetTensorBufferRequirements(
+      device_context_.runtime_context(), tensor_type, *buffer_size,
+      InvocationDmaBufAvailable(runtime_));
 }
 
 Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
@@ -307,8 +345,12 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
                       "Invalid graph_input_index");
   }
 
+  if (auto status = AttachInputBuffer(tensor_buffer_handle, graph_input_index);
+      !status) {
+    return Unexpected(status.Error());
+  }
   input_buffer_handles_[graph_input_index] = tensor_buffer_handle;
-  return AttachInputBuffer(tensor_buffer_handle, graph_input_index);
+  return {};
 }
 
 Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
@@ -319,8 +361,13 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
                       "Invalid graph_output_index");
   }
 
+  if (auto status =
+          AttachOutputBuffer(tensor_buffer_handle, graph_output_index);
+      !status) {
+    return Unexpected(status.Error());
+  }
   output_buffer_handles_[graph_output_index] = tensor_buffer_handle;
-  return AttachOutputBuffer(tensor_buffer_handle, graph_output_index);
+  return {};
 }
 
 Expected<void> LiteRtDispatchInvocationContextT::DetachInput(
@@ -397,7 +444,21 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachInputBuffer(
           status != kLiteRtStatusOk) {
         return Unexpected(status, "Failed to get host memory buffer");
       }
+      if (buffer_host_addr == nullptr) {
+        return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                          "Host memory pointer is null");
+      }
       break;
+
+    case kAmlogicDmaTensorBufferType: {
+      auto dma_buffer =
+          ResolveAmlogicDmaBuffer(device_context_, *tensor_buffer);
+      if (!dma_buffer) {
+        return Unexpected(dma_buffer.Error());
+      }
+      buffer_host_addr = (*dma_buffer)->mapped_addr;
+      break;
+    }
 
     case kLiteRtTensorBufferTypeFastRpc:
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
@@ -413,7 +474,7 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachInputBuffer(
   }
 
   if (static_cast<size_t>(graph_index) >= input_attr_sizes_.size() ||
-      tensor_buffer_size != input_attr_sizes_[graph_index]) {
+      tensor_buffer_size < input_attr_sizes_[graph_index]) {
     LITERT_LOG(LITERT_ERROR, "input[%d] size %zu != nnsdk %u", graph_index,
                tensor_buffer_size,
                static_cast<size_t>(graph_index) < input_attr_sizes_.size()
@@ -478,7 +539,21 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachOutputBuffer(
           status != kLiteRtStatusOk) {
         return Unexpected(status, "Failed to get host memory buffer");
       }
+      if (buffer_host_addr == nullptr) {
+        return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                          "Host memory pointer is null");
+      }
       break;
+
+    case kAmlogicDmaTensorBufferType: {
+      auto dma_buffer =
+          ResolveAmlogicDmaBuffer(device_context_, *tensor_buffer);
+      if (!dma_buffer) {
+        return Unexpected(dma_buffer.Error());
+      }
+      buffer_host_addr = (*dma_buffer)->mapped_addr;
+      break;
+    }
 
     case kLiteRtTensorBufferTypeFastRpc:
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
@@ -499,7 +574,7 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachOutputBuffer(
                       "Invalid graph_output_index in AttachOutputBuffer");
   }
   if (static_cast<size_t>(graph_index) >= output_attr_sizes_.size() ||
-      tensor_buffer_size != output_attr_sizes_[graph_index]) {
+      tensor_buffer_size < output_attr_sizes_[graph_index]) {
     LITERT_LOG(LITERT_ERROR, "output[%d] size %zu != nnsdk %u", graph_index,
                tensor_buffer_size,
                static_cast<size_t>(graph_index) < output_attr_sizes_.size()
@@ -513,43 +588,25 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachOutputBuffer(
   return {};
 }
 
-Expected<void> LiteRtDispatchInvocationContextT::ExecuteModel() {
+Expected<LiteRtTensorBufferType>
+LiteRtDispatchInvocationContextT::GetAttachedBufferType(
+    LiteRtTensorBufferHandle tensor_buffer_handle) {
+  auto tensor_buffer = device_context_.GetTensorBuffer(tensor_buffer_handle);
+  if (!tensor_buffer) {
+    return Unexpected(tensor_buffer.Error());
+  }
+  LiteRtTensorBufferType tensor_buffer_type;
+  if (auto status = device_context_.runtime_context()->get_tensor_buffer_type(
+          *tensor_buffer, &tensor_buffer_type);
+      status != kLiteRtStatusOk) {
+    return Unexpected(status, "Failed to get tensor buffer type");
+  }
+  return tensor_buffer_type;
+}
+
+Expected<void> LiteRtDispatchInvocationContextT::ExecuteHostMemoryModel() {
   aml_nnsdk::AML_NN* aml_nn = &runtime_->aml_nn;
   void* ctx = aml_nn->qcontext;
-
-  // The active-subgraph cursor is state of the shared qcontext; hold the
-  // runtime lock across select -> inputs_set -> run -> outputs_get so a
-  // concurrent partition cannot switch it underneath this invocation.
-  std::lock_guard<std::mutex> invoke_lock(runtime_->invoke_mutex);
-
-  // Ensure the active subgraph matches this partition before set/run/get.
-  if (aml_nnsdk::Nnsdk2SelectSubgraphIfNeeded(aml_nn, ctx, subgraph_idx_,
-                                              runtime_->subgraph_num) < 0) {
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      "amlnn_select_subgraph fail");
-  }
-
-  if (v2_io_num_.n_input != input_buffer_handles_.size() ||
-      v2_io_num_.n_output != output_buffer_handles_.size()) {
-    return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                      "NNSDK IO count does not match LiteRT");
-  }
-
-  // Phase 1 DMA output path: rebind this subgraph's DMA outputs ahead of the
-  // run (unbind is context-wide and binding persistence across
-  // amlnn_select_subgraph is not documented). A bind failure erases the group
-  // so DMA stays disabled and this invocation falls back to amlnn_outputs_get
-  // below.
-  bool dma_output_active = false;
-  if (!runtime_->output_dma_by_subgraph_.empty()) {
-    dma_output_active = runtime_->BindOutputDma(subgraph_idx_);
-    if (!dma_output_active) {
-      LITERT_LOG(LITERT_DEBUG,
-                 "[AML Dispatch] DMA bind failed subgraph=%d; falling back to "
-                 "amlnn_outputs_get",
-                 subgraph_idx_);
-    }
-  }
 
   struct TensorBufferLock {
     const LiteRtRuntimeContext* runtime_context = nullptr;
@@ -623,40 +680,6 @@ Expected<void> LiteRtDispatchInvocationContextT::ExecuteModel() {
     return Unexpected(kLiteRtStatusErrorRuntimeFailure, "amlnn_run fail");
   }
 
-  // DMA path: the NPU wrote straight into the SDK-allocated DMA buffers, so
-  // skip amlnn_outputs_get and copy each cpu-mapped viraddr once (the single
-  // memcpy Phase 1 keeps). attr.size is the tensor bytes; size_with_stride
-  // only pads the allocation.
-  if (dma_output_active) {
-    auto dma_iter = runtime_->output_dma_by_subgraph_.find(subgraph_idx_);
-    if (dma_iter != runtime_->output_dma_by_subgraph_.end() &&
-        dma_iter->second.mems.size() == output_buffer_ptr_.size()) {
-      const std::vector<amlnn_dma_memory>& dma_mems = dma_iter->second.mems;
-      for (size_t i = 0; i < output_buffer_ptr_.size(); ++i) {
-        if (dma_mems[i].viraddr == nullptr || output_buffer_ptr_[i] == nullptr) {
-          return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                            "DMA or LiteRT output buffer is null");
-        }
-        const size_t npu_bytes = output_attr_sizes_[i];
-        if (npu_bytes != output_buffer_sizes_[i]) {
-          LITERT_LOG(LITERT_ERROR,
-                     "output[%zu] size mismatch npu=%zu buffer=%zu", i,
-                     npu_bytes, output_buffer_sizes_[i]);
-          return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                            "NNSDK output size does not match LiteRT");
-        }
-        memcpy(output_buffer_ptr_[i], dma_mems[i].viraddr, npu_bytes);
-      }
-      return {};
-    }
-    // Group/size mismatch after a bound run: be conservative and fetch
-    // through the SDK instead (outputs_get stays valid after run).
-    LITERT_LOG(LITERT_DEBUG,
-               "[AML Dispatch] DMA group mismatch subgraph=%d; fetching via "
-               "amlnn_outputs_get",
-               subgraph_idx_);
-  }
-
   std::vector<amlnn_output> outputs(v2_io_num_.n_output);
   for (uint32_t i = 0; i < v2_io_num_.n_output; ++i) {
     memset(&outputs[i], 0, sizeof(amlnn_output));
@@ -686,7 +709,7 @@ Expected<void> LiteRtDispatchInvocationContextT::ExecuteModel() {
                         "NNSDK2 or LiteRT output buffer is null");
     }
     const size_t npu_bytes = static_cast<size_t>(outputs[i].size);
-    if (npu_bytes != output_buffer_sizes_[i] ||
+    if (output_buffer_sizes_[i] < npu_bytes ||
         npu_bytes != output_attr_sizes_[i]) {
       LITERT_LOG(LITERT_ERROR,
                  "output[%zu] size mismatch npu=%zu buffer=%zu attr=%u", i,
@@ -698,6 +721,214 @@ Expected<void> LiteRtDispatchInvocationContextT::ExecuteModel() {
   }
 
   return {};
+}
+
+Expected<void> LiteRtDispatchInvocationContextT::ExecuteDmaBufModel() {
+  aml_nnsdk::AML_NN* aml_nn = &runtime_->aml_nn;
+  void* ctx = aml_nn->qcontext;
+  if (!aml_nnsdk::DmaBufBindSymbolsAvailable(aml_nn)) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "NNSDK DMA-BUF bind symbols are unavailable");
+  }
+
+  auto unbind = [&]() -> Expected<void> {
+    const int unbind_ret = aml_nn->nnsdk2_func_ptr.unbind_dma_mem(ctx);
+    if (unbind_ret < 0) {
+      LITERT_LOG(LITERT_ERROR, "amlnn_unbind_dma_mem fail, ret=%d", unbind_ret);
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "amlnn_unbind_dma_mem fail");
+    }
+    return {};
+  };
+
+  // Unbind after a bind/run failure. Surface unbind failure so the caller
+  // does not treat still-bound DMA buffers as released.
+  auto fail_after_unbind = [&](Expected<void> status) -> Expected<void> {
+    if (auto unbind_status = unbind(); !unbind_status) {
+      return unbind_status;
+    }
+    return status;
+  };
+
+  auto bind_one = [&](LiteRtTensorBufferHandle handle, uint32_t index,
+                      amlnn_ext_io_type io_type) -> Expected<void> {
+    auto tensor_buffer = device_context_.GetTensorBuffer(handle);
+    if (!tensor_buffer) {
+      return Unexpected(tensor_buffer.Error());
+    }
+    auto dma_buffer = ResolveAmlogicDmaBuffer(device_context_, *tensor_buffer);
+    if (!dma_buffer) {
+      return Unexpected(dma_buffer.Error());
+    }
+    if (auto status = SyncAmlogicDmaTensorBuffer(
+            *dma_buffer, /*start=*/true, /*read=*/true, /*write=*/true);
+        status != kLiteRtStatusOk) {
+      return Unexpected(status, "Failed to start DMA-BUF CPU sync");
+    }
+    if (auto status = SyncAmlogicDmaTensorBuffer(
+            *dma_buffer, /*start=*/false, /*read=*/true, /*write=*/true);
+        status != kLiteRtStatusOk) {
+      return Unexpected(status, "Failed to end DMA-BUF CPU sync");
+    }
+
+    amlnn_dma_memory dma_memory;
+    memset(&dma_memory, 0, sizeof(dma_memory));
+    dma_memory.index = index;
+    dma_memory.size = static_cast<int64_t>((*dma_buffer)->size);
+    dma_memory.fd = (*dma_buffer)->fd;
+
+    amlnn_dma_config dma_config;
+    memset(&dma_config, 0, sizeof(dma_config));
+    dma_config.cacheable = 1;
+    dma_config.access_mode = AMLNN_EXT_MEM_ACCESS_READ_WRITE;
+    dma_config.buffer_type = AMLNN_EXT_BUFFER_DMA_BUF;
+    dma_config.io_type = io_type;
+
+    const int bind_ret =
+        aml_nn->nnsdk2_func_ptr.bind_dma_mem(ctx, &dma_memory, &dma_config);
+    if (bind_ret != AMLNN_SUCCESS) {
+      LITERT_LOG(LITERT_ERROR,
+                 "amlnn_bind_dma_mem fail index=%u io=%d ret=%d", index,
+                 static_cast<int>(io_type), bind_ret);
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "amlnn_bind_dma_mem fail");
+    }
+    return {};
+  };
+
+  for (size_t i = 0; i < input_buffer_handles_.size(); ++i) {
+    if (input_buffer_handles_[i] == kInvalidTensorBufferHandle) {
+      return fail_after_unbind(Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                                          "Input buffer is not attached"));
+    }
+    if (auto status = bind_one(input_buffer_handles_[i],
+                               static_cast<uint32_t>(i), AMLNN_EXT_IO_INPUT);
+        !status) {
+      return fail_after_unbind(status);
+    }
+  }
+  for (size_t i = 0; i < output_buffer_handles_.size(); ++i) {
+    if (output_buffer_handles_[i] == kInvalidTensorBufferHandle) {
+      return fail_after_unbind(Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                                          "Output buffer is not attached"));
+    }
+    if (auto status = bind_one(output_buffer_handles_[i],
+                               static_cast<uint32_t>(i), AMLNN_EXT_IO_OUTPUT);
+        !status) {
+      return fail_after_unbind(status);
+    }
+  }
+
+  const int run_ret = aml_nn->nnsdk2_func_ptr.run(ctx, nullptr);
+  auto unbind_status = unbind();
+  if (run_ret < 0) {
+    LITERT_LOG(LITERT_ERROR, "amlnn_run fail, ret=%d", run_ret);
+    if (!unbind_status) {
+      return unbind_status;
+    }
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure, "amlnn_run fail");
+  }
+  if (!unbind_status) {
+    return unbind_status;
+  }
+
+  for (size_t i = 0; i < output_buffer_handles_.size(); ++i) {
+    auto tensor_buffer =
+        device_context_.GetTensorBuffer(output_buffer_handles_[i]);
+    if (!tensor_buffer) {
+      return Unexpected(tensor_buffer.Error());
+    }
+    auto dma_buffer = ResolveAmlogicDmaBuffer(device_context_, *tensor_buffer);
+    if (!dma_buffer) {
+      return Unexpected(dma_buffer.Error());
+    }
+    if (auto status = SyncAmlogicDmaTensorBuffer(
+            *dma_buffer, /*start=*/true, /*read=*/true, /*write=*/false);
+        status != kLiteRtStatusOk) {
+      return Unexpected(status, "Failed to sync DMA-BUF output");
+    }
+    if (auto status = SyncAmlogicDmaTensorBuffer(
+            *dma_buffer, /*start=*/false, /*read=*/true, /*write=*/false);
+        status != kLiteRtStatusOk) {
+      return Unexpected(status, "Failed to finish DMA-BUF output sync");
+    }
+    output_buffer_ptr_[i] = (*dma_buffer)->mapped_addr;
+    output_buffer_sizes_[i] = (*dma_buffer)->size;
+  }
+  return {};
+}
+
+Expected<void> LiteRtDispatchInvocationContextT::ExecuteModel() {
+  aml_nnsdk::AML_NN* aml_nn = &runtime_->aml_nn;
+  void* ctx = aml_nn->qcontext;
+
+  // The active-subgraph cursor is state of the shared qcontext; hold the
+  // runtime lock across select -> bind/set -> run -> unbind/get so a
+  // concurrent partition cannot switch it underneath this invocation.
+  std::lock_guard<std::mutex> invoke_lock(runtime_->invoke_mutex);
+
+  // Ensure the active subgraph matches this partition before set/run/get.
+  if (aml_nnsdk::Nnsdk2SelectSubgraphIfNeeded(aml_nn, ctx, subgraph_idx_,
+                                              runtime_->subgraph_num) < 0) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "amlnn_select_subgraph fail");
+  }
+
+  if (v2_io_num_.n_input != input_buffer_handles_.size() ||
+      v2_io_num_.n_output != output_buffer_handles_.size()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "NNSDK IO count does not match LiteRT");
+  }
+
+  bool saw_host = false;
+  bool saw_dma = false;
+  auto classify = [&](LiteRtTensorBufferHandle handle) -> Expected<void> {
+    if (handle == kInvalidTensorBufferHandle) {
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "Tensor buffer is not attached");
+    }
+    auto type = GetAttachedBufferType(handle);
+    if (!type) {
+      return Unexpected(type.Error());
+    }
+    if (*type == kLiteRtTensorBufferTypeHostMemory) {
+      saw_host = true;
+      return {};
+    }
+    if (*type == kAmlogicDmaTensorBufferType) {
+      saw_dma = true;
+      return {};
+    }
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Unsupported tensor buffer type");
+  };
+  for (LiteRtTensorBufferHandle handle : input_buffer_handles_) {
+    if (auto status = classify(handle); !status) {
+      return status;
+    }
+  }
+  for (LiteRtTensorBufferHandle handle : output_buffer_handles_) {
+    if (auto status = classify(handle); !status) {
+      return status;
+    }
+  }
+  if (saw_host && saw_dma) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Mixed HostMemory and Amlogic DMA buffers are not "
+                      "supported in one invocation");
+  }
+  if (saw_dma) {
+    LITERT_LOG(LITERT_DEBUG,
+               "[AML] Execute DMA-BUF path subgraph=%d inputs=%zu outputs=%zu",
+               subgraph_idx_, input_buffer_handles_.size(),
+               output_buffer_handles_.size());
+    return ExecuteDmaBufModel();
+  }
+  LITERT_LOG(LITERT_DEBUG,
+             "[AML] Execute HostMemory path subgraph=%d inputs=%zu outputs=%zu",
+             subgraph_idx_, input_buffer_handles_.size(),
+             output_buffer_handles_.size());
+  return ExecuteHostMemoryModel();
 }
 
 Expected<void> LiteRtDispatchInvocationContextT::Execute() {

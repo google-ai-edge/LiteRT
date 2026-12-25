@@ -87,11 +87,14 @@ bool LoadNnsdk2Symbols() {
                       nnsdk2_func.bind_dma_mem != nullptr &&
                       nnsdk2_func.unbind_dma_mem != nullptr &&
                       nnsdk2_func.free_dma_mem != nullptr;
+  const bool dma_buf_ok = nnsdk2_func.bind_dma_mem != nullptr &&
+                          nnsdk2_func.unbind_dma_mem != nullptr;
 
   LITERT_LOG(LITERT_INFO,
-             "NNSDK2 symbols loaded (select_subgraph=%p, dma_symbols=%d)",
+             "NNSDK2 symbols loaded (select_subgraph=%p, dma_symbols=%d, "
+             "dma_buf_bind=%d)",
              reinterpret_cast<void*>(nnsdk2_func.select_subgraph),
-             static_cast<int>(dma_ok));
+             static_cast<int>(dma_ok), static_cast<int>(dma_buf_ok));
   return true;
 }
 
@@ -182,6 +185,34 @@ bool DmaSymbolsAvailable(const AML_NN* aml_nn) {
   const NNSDK2_FUNC_PTR& func = aml_nn->nnsdk2_func_ptr;
   return func.alloc_dma_mem != nullptr && func.bind_dma_mem != nullptr &&
          func.unbind_dma_mem != nullptr && func.free_dma_mem != nullptr;
+}
+
+bool DmaBufBindSymbolsAvailable(const AML_NN* aml_nn) {
+  if (aml_nn == nullptr) {
+    return false;
+  }
+  const NNSDK2_FUNC_PTR& func = aml_nn->nnsdk2_func_ptr;
+  return func.bind_dma_mem != nullptr && func.unbind_dma_mem != nullptr;
+}
+
+int Nnsdk2QuerySdkVersion(const AML_NN* aml_nn, amlnn_sdk_version* version) {
+  if (aml_nn == nullptr || version == nullptr ||
+      aml_nn->nnsdk2_func_ptr.query == nullptr) {
+    return -1;
+  }
+  memset(version, 0, sizeof(*version));
+  // Official NNSDK sample queries SDK version with a NULL context, before
+  // amlnn_init.
+  const int ret = aml_nn->nnsdk2_func_ptr.query(
+      nullptr, AMLNN_QUERY_SDK_VERSION, version, sizeof(*version));
+  if (ret != AMLNN_SUCCESS) {
+    LITERT_LOG(LITERT_ERROR, "AMLNN_QUERY_SDK_VERSION fail ret=%d", ret);
+    return -1;
+  }
+  version->sdk2_api_version[sizeof(version->sdk2_api_version) - 1] = '\0';
+  version->adla_kmd_version[sizeof(version->adla_kmd_version) - 1] = '\0';
+  version->delegate_version[sizeof(version->delegate_version) - 1] = '\0';
+  return 0;
 }
 
 int Nnsdk2QuerySubgraphNum(const AML_NN* aml_nn, void* context,

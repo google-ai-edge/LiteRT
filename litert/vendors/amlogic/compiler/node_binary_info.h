@@ -25,7 +25,6 @@
 #include "litert/compiler/cc/litert_op_options.h"
 
 /// @file
-/// @module amlogic_compiler
 /// @brief Map LiteRT op options into C IR node params (TFLite-aligned
 /// values).
 
@@ -39,7 +38,7 @@ struct FuncTable;
 LiteRtStatus ToLiteRtStatus(AmlCompilerStatus status);
 
 /**
- * @brief Log a failing @p what call and map it to a LiteRT status.
+ * @brief Log a failing `what` call and map it to a LiteRT status.
  */
 LiteRtStatus CheckIr(AmlCompilerStatus status, const char* what);
 
@@ -49,8 +48,8 @@ LiteRtStatus CheckIr(AmlCompilerStatus status, const char* what);
 int ToTfLiteType(litert::ElementType element_type);
 
 /**
- * @brief Fill @p t (name/dtype/index/dims/quantization/const data) from
- *        @p tensor through @p api.
+ * @brief Fill `t` (name/dtype/index/dims/quantization/const data) from
+ *        `tensor` through `api`.
  * @param api SDK function table; inject a stub in unit tests.
  */
 LiteRtStatus FillAmlogicTensor(const aml_compiler_core::FuncTable* api,
@@ -59,7 +58,7 @@ LiteRtStatus FillAmlogicTensor(const aml_compiler_core::FuncTable* api,
                                bool copy_const_weights, int aml_index);
 
 /**
- * @brief Parse LiteRT op attributes into @p node via AmlNodeSetParamI/F.
+ * @brief Parse LiteRT op attributes into `node` via AmlNodeSetParamI/F.
  * @param ctx      Compiler context for option reads (never dereferenced
  *                 through the runtime's internal op structs).
  * @param node     Handle from AmlNodeCreate (Node_type already set).

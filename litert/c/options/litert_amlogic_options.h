@@ -44,7 +44,7 @@ LiteRtStatus LrtGetOpaqueAmlogicOptionsData(LrtAmlogicOptions options,
 // (VERBOSE=2 .. FATAL=7). These enumerator values are not ADLA's numbers.
 // Unset means the plugin follows LiteRT's own logger severity.
 typedef enum LrtAmlogicOptionsLogLevel {
-  kLrtAmlogicLogOff = 0,
+  kLrtAmlogicLogLevelOff = 0,
   kLrtAmlogicLogLevelError = 1,
   kLrtAmlogicLogLevelWarn = 2,
   kLrtAmlogicLogLevelInfo = 3,

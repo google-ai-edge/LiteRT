@@ -12,10 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@flatbuffers//:build_defs.bzl", "flatbuffer_cc_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
     default_visibility = [
         "//visibility:private",
+    ],
+)
+
+flatbuffer_cc_library(
+    name = "adla_version_fbs",
+    srcs = ["adla_version.fbs"],
+    visibility = [
+        "//ci/tools/python/wheel:__subpackages__",
+        "//litert:__subpackages__",
+    ],
+)
+
+cc_library(
+    name = "adla_compiler_version",
+    srcs = ["adla_compiler_version.cc"],
+    hdrs = ["adla_compiler_version.h"],
+    visibility = [
+        "//ci/tools/python/wheel:__subpackages__",
+        "//litert:__subpackages__",
+    ],
+    deps = [
+        ":adla_version_fbs",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
@@ -34,8 +60,9 @@ cc_library(
 )
 
 # dlopen shim for libaml_compiler_core.so (function table, resolved at run
-# time). Headers-only dependency on the SDK, so processes that never compile
-# never map libaml_compiler_core.so / its libcompiler_adla.so dependency.
+# time). Headers-only dependency on the SDK. The version query and a model
+# compile both map libaml_compiler_core.so and its libcompiler_adla.so
+# dependency.
 cc_library(
     name = "aml_compiler_core_loader",
     tags = ["manual"],  # Needs @aml_npu_nn_runtime headers.
@@ -62,16 +89,6 @@ cc_library(
     ],
     deps = [
         "//litert/c/internal:litert_logging",
-        "//litert/c/options:litert_amlogic_options",
-        "//litert/cc:litert_element_type",
-        "//litert/cc:litert_environment_options",
-        "//litert/cc:litert_expected",
-        "//litert/cc:litert_macros",
-        "//litert/cc:litert_opaque_options",
-        "//litert/cc:litert_options",
-        "//litert/cc/options:litert_amlogic_options",
-        ":amlogic_dispatch_info",
-        "@com_google_absl//absl/strings:string_view",
         "@aml_npu_nn_runtime//:nnsdk_headers",
     ],
     visibility = [

@@ -460,7 +460,7 @@ elseif(WIN32)
                 litert_tool_flags_qualcomm
                 litert_tool_flags_samsung
                 litert_tool_flags_amlogic)
-            target_link_options(apply_plugin_main PRIVATE)
+            target_link_options(apply_plugin_main PRIVATE
                 "/WHOLEARCHIVE:$<TARGET_FILE:${_litert_tool_flag_lib}>")
         endforeach()
     endif()

@@ -26,7 +26,7 @@ get_filename_component(AML_REPO_ROOT "${AML_ROOT}/../../.." ABSOLUTE)
 # (nnsdk + aml_compiler_core). Same pin as Bazel @aml_npu_nn_runtime.
 # https://github.com/Amlogic-NN/amlnn-toolkit/tree/main/amlnn_runtime/nn_runtime
 set(_AML_TOOLKIT_COMMIT "a1e625f9c842cff3949b036deb85b2570022bbea")
-set(_AML_TOOLKIT_SHA256 "fc420b01f10cc523f58daa70ac25050d4d27eba309a341002f2d3fbc3fa1a64a")
+set(_AML_TOOLKIT_SHA256 "c393160eb3054753514899ca6c0ce28e208862c46dede48b90b8ecf2e9c9490d")
 
 # Resolve nn_runtime root (contains nnsdk/ + aml_compiler_core/).
 if(NOT AML_NN_RUNTIME_ROOT)
@@ -187,6 +187,65 @@ set(AML_COMMON_INCLUDES
   ${TFLITE_SOURCE_DIR}
 )
 
+# Generate ADLA version FlatBuffers header from core/adla_version.fbs.
+set(FLATC_EXECUTABLE "")
+if(TFLITE_HOST_TOOLS_DIR AND EXISTS "${TFLITE_HOST_TOOLS_DIR}/flatc")
+  set(FLATC_EXECUTABLE "${TFLITE_HOST_TOOLS_DIR}/flatc")
+elseif(TFLITE_BUILD_DIR AND EXISTS "${TFLITE_BUILD_DIR}/host_flatc/_deps/flatbuffers-build/flatc")
+  set(FLATC_EXECUTABLE "${TFLITE_BUILD_DIR}/host_flatc/_deps/flatbuffers-build/flatc")
+elseif(TFLITE_BUILD_DIR AND EXISTS "${TFLITE_BUILD_DIR}/_deps/flatbuffers-build/flatc")
+  set(FLATC_EXECUTABLE "${TFLITE_BUILD_DIR}/_deps/flatbuffers-build/flatc")
+elseif(EXISTS "${CMAKE_BINARY_DIR}/_deps/flatbuffers-build/flatc")
+  set(FLATC_EXECUTABLE "${CMAKE_BINARY_DIR}/_deps/flatbuffers-build/flatc")
+endif()
+if(NOT FLATC_EXECUTABLE)
+  find_program(FLATC_EXECUTABLE NAMES flatc)
+endif()
+if(NOT FLATC_EXECUTABLE)
+  message(STATUS "flatc not found in PATH; fetching FlatBuffers to build flatc")
+  include(FetchContent)
+  FetchContent_Declare(flatbuffers
+    GIT_REPOSITORY https://github.com/google/flatbuffers.git
+    GIT_TAG v25.9.23
+  )
+  set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(flatbuffers)
+  if(NOT TARGET flatc)
+    message(FATAL_ERROR "FlatBuffers 'flatc' target not available after fetch")
+  endif()
+  set(FLATC_EXECUTABLE $<TARGET_FILE:flatc>)
+endif()
+
+set(_aml_adla_gen_root "${CMAKE_CURRENT_BINARY_DIR}/generated/include")
+set(_aml_adla_gen_dir "${_aml_adla_gen_root}/litert/vendors/amlogic/core")
+file(MAKE_DIRECTORY "${_aml_adla_gen_dir}")
+set(_aml_adla_schema "${AML_CORE_DIR}/adla_version.fbs")
+set(_aml_adla_gen_hdr "${_aml_adla_gen_dir}/adla_version_generated.h")
+add_custom_command(
+  OUTPUT "${_aml_adla_gen_hdr}"
+  COMMAND ${FLATC_EXECUTABLE} --cpp -o "${_aml_adla_gen_dir}" "${_aml_adla_schema}"
+  DEPENDS "${_aml_adla_schema}"
+  COMMENT "Generating adla_version_generated.h with flatc"
+  VERBATIM
+)
+add_custom_target(amlogic_adla_version_gen DEPENDS "${_aml_adla_gen_hdr}")
+list(APPEND AML_COMMON_INCLUDES "${_aml_adla_gen_root}")
+
+add_library(amlogic_adla_compiler_version STATIC
+  ${AML_CORE_DIR}/adla_compiler_version.cc
+)
+add_dependencies(amlogic_adla_compiler_version amlogic_adla_version_gen)
+target_include_directories(amlogic_adla_compiler_version PUBLIC
+  ${AML_COMMON_INCLUDES}
+)
+if(TARGET flatbuffers::flatbuffers)
+  target_link_libraries(amlogic_adla_compiler_version PUBLIC
+    flatbuffers::flatbuffers
+  )
+elseif(TARGET flatbuffers)
+  target_link_libraries(amlogic_adla_compiler_version PUBLIC flatbuffers)
+endif()
+
 # Packager format shared by compiler plugin + dispatch (no ADLA).
 # Lives in vendors/amlogic/core (same as Bazel //litert/vendors/amlogic/core:amlogic_dispatch_info).
 add_library(amlogic_dispatch_info STATIC
@@ -216,9 +275,9 @@ endif()
 # Compiler core is prebuilt (aml_compiler_core / aml_compiler_core_lib /
 # aml_compiler_core_so aliases from AmlCompilerCorePrebuilt.cmake).
 # LiteRT never links that .so: the compiler plugin resolves its entry points
-# at run time via dlopen (aml_compiler_core_loader), so processes that never
-# compile never map libaml_compiler_core.so / libcompiler_adla.so. The .so
-# is still installed below for the dlopen to find it.
+# at run time via dlopen (aml_compiler_core_loader). The version query and a
+# model compile both map libaml_compiler_core.so / libcompiler_adla.so. The
+# .so is still installed below for the dlopen to find it.
 
 # Backward-compatible name: historical amlogic_core mixed runtime+compiler.
 # Prefer amlogic_runtime / aml_compiler_core_lib for new targets.
@@ -230,6 +289,7 @@ target_link_libraries(amlogic_core INTERFACE
 )
 
 add_library(amlogic_dispatch_so SHARED
+  ${AML_DISPATCH_DIR}/amlogic_tensor_buffer.cc
   ${AML_DISPATCH_DIR}/dispatch_api.cc
   ${AML_DISPATCH_DIR}/litert_dispatch_device_context.cc
   ${AML_DISPATCH_DIR}/litert_dispatch_invocation_context.cc
@@ -241,8 +301,10 @@ target_include_directories(amlogic_dispatch_so
     ${AML_DISPATCH_DIR}
 )
 
+add_dependencies(amlogic_dispatch_so amlogic_adla_version_gen)
 target_link_libraries(amlogic_dispatch_so
   PUBLIC
+    amlogic_adla_compiler_version
     amlogic_dispatch_info
     amlogic_runtime
     litert_logging
@@ -300,6 +362,7 @@ target_link_libraries(amlogic_compiler_plugin_so
     amlogic_dispatch_info
     litert_compiler_plugin
     absl::flat_hash_map
+    absl::flat_hash_set
     absl::str_format
     absl::strings
 )
@@ -338,19 +401,37 @@ install(FILES
   "${AML_COMPILER_CORE_LIB}"
   DESTINATION lib
 )
-if(AML_COMPILER_ADLA_LIB)
-  install(FILES "${AML_COMPILER_ADLA_LIB}" DESTINATION lib)
-endif()
 
 if(TARGET GTest::gtest_main)
+  # Compile dispatch sources into the test: the .so hides C++ symbols behind
+  # the export version script, and these tests call C++ internals.
   add_executable(dispatch_api_amlogic_test
     ${AML_DISPATCH_DIR}/dispatch_api_amlogic_test.cc
+    ${AML_DISPATCH_DIR}/amlogic_tensor_buffer.cc
+    ${AML_DISPATCH_DIR}/dispatch_api.cc
+    ${AML_DISPATCH_DIR}/litert_dispatch_device_context.cc
+    ${AML_DISPATCH_DIR}/litert_dispatch_invocation_context.cc
+  )
+  add_dependencies(dispatch_api_amlogic_test amlogic_adla_version_gen)
+  target_include_directories(dispatch_api_amlogic_test PRIVATE
+    ${AML_COMMON_INCLUDES}
+    ${AML_DISPATCH_DIR}
   )
   target_link_libraries(dispatch_api_amlogic_test PRIVATE
-    amlogic_dispatch_so
+    amlogic_runtime
+    amlogic_adla_compiler_version
+    amlogic_dispatch_info
+    litert_logging
+    absl::log
+    absl::str_format
+    absl::strings
+    absl::span
     litert_compiler_plugin
     GTest::gtest_main
   )
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+    target_link_libraries(dispatch_api_amlogic_test PRIVATE dl)
+  endif()
   if(UNIX AND NOT APPLE)
     target_link_options(dispatch_api_amlogic_test PRIVATE
       "LINKER:-rpath,$ORIGIN")

@@ -26,6 +26,8 @@
 #include "litert/cc/options/litert_amlogic_options.h"
 #include "litert/tools/flags/options_parser_registry.h"
 
+#ifdef INCLUDE_AMLOGIC_COMPILE_FLAGS
+
 ABSL_FLAG(std::string, amlogic_model_path, "",
           "Directory passed to the AML compiler while it produces the ADLA "
           "binary. The path is not stored in the compiled model.");
@@ -39,7 +41,7 @@ namespace litert::amlogic {
 namespace {
 
 Expected<LrtAmlogicOptionsLogLevel> ParseLogLevel(absl::string_view text) {
-  if (text == "off") return kLrtAmlogicLogOff;
+  if (text == "off") return kLrtAmlogicLogLevelOff;
   if (text == "error") return kLrtAmlogicLogLevelError;
   if (text == "warn") return kLrtAmlogicLogLevelWarn;
   if (text == "info") return kLrtAmlogicLogLevelInfo;
@@ -74,3 +76,5 @@ LITERT_REGISTER_OPTIONS_PARSER([](Options& options) -> Expected<void> {
 });
 
 }  // namespace litert::amlogic
+
+#endif  // INCLUDE_AMLOGIC_COMPILE_FLAGS

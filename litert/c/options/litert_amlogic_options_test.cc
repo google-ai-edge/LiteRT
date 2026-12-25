@@ -26,7 +26,7 @@ void SerializeAndParse(LrtAmlogicOptions payload, LrtAmlogicOptions* parsed) {
   void (*payload_deleter)(void*) = nullptr;
   LITERT_ASSERT_OK(LrtGetOpaqueAmlogicOptionsData(payload, &identifier,
                                               &raw_payload, &payload_deleter));
-  EXPECT_STREQ(identifier, "Amlogic");
+  EXPECT_STREQ(identifier, "amlogic");
   const char* toml_str = static_cast<const char*>(raw_payload);
   LITERT_ASSERT_OK(LrtCreateAmlogicOptionsFromToml(toml_str, parsed));
   payload_deleter(raw_payload);
@@ -41,7 +41,7 @@ TEST(LrtAmlogicOptionsTest, GetOpaqueDataEmpty) {
   void (*payload_deleter)(void*) = nullptr;
   LITERT_ASSERT_OK(LrtGetOpaqueAmlogicOptionsData(options, &identifier, &payload,
                                               &payload_deleter));
-  EXPECT_STREQ(identifier, "Amlogic");
+  EXPECT_STREQ(identifier, "amlogic");
   EXPECT_STREQ(static_cast<const char*>(payload), "");
 
   payload_deleter(payload);

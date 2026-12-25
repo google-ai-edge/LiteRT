@@ -15,12 +15,7 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_AMLOGIC_CORE_AMLOGIC_DISPATCH_INFO_H_
 #define ODML_LITERT_LITERT_VENDORS_AMLOGIC_CORE_AMLOGIC_DISPATCH_INFO_H_
 
-#include <cstdint>
-#include <string>
-#include <vector>
-
 /// @file
-/// @module amlogic_core
 /// @brief Per-call metadata shared by the AML plugin and dispatch runtime.
 ///
 /// Not owned by aml_compiler_core. The ADLA binary itself is the single
@@ -35,39 +30,11 @@
 inline constexpr char kAmlogicPartitionCallInfoFmt[] = "aml_partition_%d";
 
 /**
- * @brief Parse @c kAmlogicPartitionCallInfoFmt.
+ * @brief Parse `kAmlogicPartitionCallInfoFmt`.
  * @param call_info Null-terminated call info from the compiled result.
  * @param[out] subgraph_idx Subgraph index on success.
- * @return false when @p call_info is missing or not exactly that format.
+ * @return false when `call_info` is missing or not exactly that format.
  */
 bool ParseAmlogicPartitionCallInfo(const char* call_info, int* subgraph_idx);
-
-/**
- * @brief Optional per-partition metadata. Not the compiled bytecode.
- *
- * The compiled result stores one raw ADLA binary as bytecode module 0 and
- * points every call's byte_code_index at it. Dispatch reads the subgraph
- * index from the call-info string, not from a process-global registry or a
- * file path.
- *
- * @var model_path    Unused by dispatch. Do not bake host paths into a model.
- * @var model_names   Unused by dispatch.
- * @var graph_names   Graph / entry-point name for this partition.
- * @var graph_inputs  Input tensor names.
- * @var graph_outputs Output tensor names.
- * @var subgraph_idx  Subgraph index inside the shared ADLA binary.
- * @var adla_bin      Not used as the compiled bytecode. Left empty.
- * @var adla_bin_size Byte size of @c adla_bin when populated.
- */
-struct AmlDispatchInfo {
-  std::string model_path;
-  std::string model_names;
-  std::string graph_names;
-  std::vector<std::string> graph_inputs;
-  std::vector<std::string> graph_outputs;
-  int subgraph_idx = 0;
-  std::vector<uint8_t> adla_bin;
-  size_t adla_bin_size = 0;
-};
 
 #endif  // ODML_LITERT_LITERT_VENDORS_AMLOGIC_CORE_AMLOGIC_DISPATCH_INFO_H_

@@ -50,7 +50,7 @@ TEST(AmlogicOptionsTest, RoundTripPathNameAndLogLevel) {
 
   const char* model_path = nullptr;
   const char* model_name = nullptr;
-  LrtAmlogicOptionsLogLevel log_level = kLrtAmlogicLogOff;
+  LrtAmlogicOptionsLogLevel log_level = kLrtAmlogicLogLevelOff;
   ASSERT_EQ(LrtAmlogicOptionsGetModelPath(parsed, &model_path), kLiteRtStatusOk);
   ASSERT_EQ(LrtAmlogicOptionsGetModelName(parsed, &model_name), kLiteRtStatusOk);
   ASSERT_EQ(LrtAmlogicOptionsGetLogLevel(parsed, &log_level), kLiteRtStatusOk);

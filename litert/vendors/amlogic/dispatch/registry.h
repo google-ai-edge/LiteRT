@@ -22,22 +22,17 @@
 
 namespace litert::amlogic {
 
-// Handle table for dispatch resources such as tensor buffers. A handle is
-// the identity of its registered value: registering an equal value again
-// returns the existing handle instead of a new slot, so one Unregister of
-// that handle frees the slot for every holder of the same value. Callers
-// must therefore register and unregister in matched pairs per value; the
-// only caller, the LiteRt runtime dispatch path, already does so — it reuses
-// a buffer's existing handle instead of re-registering and releases a handle
-// only once no tensor binding or user registration still refers to it.
+// Handle table for dispatch resources such as tensor buffers. Equal values
+// share one handle. Each Register of that value increments a reference count,
+// and Unregister frees the slot only after every Register has been matched.
 template <typename H, typename V>
 class Registry {
  public:
   Expected<H> Register(const V& value) {
-    // Dedup by value: an already-registered value keeps its handle, so the
-    // handle stays the stable identity of the registered resource.
+    // Dedup by value: an already-registered value keeps its handle.
     for (size_t i = 0; i < entries_.size(); ++i) {
       if (entries_[i].used && (entries_[i].value == value)) {
+        ++entries_[i].ref_count;
         return static_cast<H>(i);
       }
     }
@@ -48,6 +43,7 @@ class Registry {
       if (!entry.used) {
         entry.value = value;
         entry.used = true;
+        entry.ref_count = 1;
         return static_cast<H>(i);
       }
     }
@@ -59,10 +55,17 @@ class Registry {
 
   Expected<void> Unregister(H handle) {
     if (static_cast<std::ptrdiff_t>(handle) < 0 ||
-        static_cast<size_t>(handle) >= entries_.size()) {
+        static_cast<size_t>(handle) >= entries_.size() ||
+        !entries_[handle].used) {
       return Unexpected(kLiteRtStatusErrorNotFound, "Unexpected handle");
     }
-    entries_[handle].used = false;
+    Entry& entry = entries_[handle];
+    if (entry.ref_count > 1) {
+      --entry.ref_count;
+      return {};
+    }
+    entry.used = false;
+    entry.ref_count = 0;
     return {};
   }
 
@@ -79,7 +82,8 @@ class Registry {
   struct Entry {
     V value;
     bool used;
-    explicit Entry(const V& v) : value(v), used(true) {}
+    int ref_count;
+    explicit Entry(const V& v) : value(v), used(true), ref_count(1) {}
   };
 
   std::vector<Entry> entries_;

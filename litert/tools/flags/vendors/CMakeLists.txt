@@ -137,6 +137,11 @@ target_include_directories(litert_tool_flags_amlogic
         ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+target_compile_definitions(litert_tool_flags_amlogic
+    PUBLIC
+        INCLUDE_AMLOGIC_COMPILE_FLAGS
+)
+
 target_link_libraries(litert_tool_flags_amlogic
     PUBLIC
         absl::flags

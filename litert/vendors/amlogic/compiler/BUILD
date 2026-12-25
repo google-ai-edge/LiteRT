@@ -31,9 +31,9 @@ package(
 )
 
 # LiteRT-only frontend: map LiteRT graph -> Context API, AmlContextCompile, pack DispatchInfo.
-# dlopen()s libaml_compiler_core.so at run time (aml_compiler_core_loader);
-# @aml_npu_nn_runtime provides headers only, so processes that never compile
-# (e.g. the x86 plugin test) never map the SDK .so / libcompiler_adla.so.
+# dlopen()s libaml_compiler_core.so at run time (aml_compiler_core_loader).
+# @aml_npu_nn_runtime provides headers only. The SDK version query and a
+# model compile both map that .so and its libcompiler_adla.so dependency.
 #
 # Hand-expansion of `litert_dynamic_lib` (the macro does not accept per-.so
 # linkopts): litert_lib + cc_shared_library + filegroup. The soname /
@@ -80,19 +80,19 @@ litert_lib(
         "//litert/c/internal:litert_logging_helper_with_compiler_context",
         "//litert/c:litert_common",
         "//litert/c:litert_op_code",
-        "//litert/c:litert_opaque_options",
-        "//litert/c:litert_options",
+        "//litert/c:litert_opaque_options_header",
+        "//litert/c:litert_options_header",
         "//litert/c/options:litert_amlogic_options",
-        "//litert/c:litert_op_options",
+        "//litert/c:litert_op_options_header",
         "//litert/cc:litert_element_type",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
-        "//litert/cc:litert_model",
         "//litert/cc:litert_model_types",
         "//litert/compiler/cc:litert_model",
         "//litert/compiler/cc:litert_op_options",
         "//litert/cc/internal:litert_handle",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -174,4 +174,19 @@ litert_test(
         "//litert/vendors/c:litert_compiler_plugin_api",
         "//tflite/schema:schema_fbs",
     ],
+)
+
+# The compiler plugin .so may export only LiteRtCompilerPluginQueryInterface,
+# and must not NEEDED libLiteRt.so.
+# manual: the .so needs @aml_npu_nn_runtime headers; see the target above.
+sh_test(
+    name = "amlogic_compiler_plugin_so_symbol_test",
+    srcs = ["//litert/test:litert_compiler_plugin_symbol_test.sh"],
+    args = [
+        "$(rootpath :amlogic_compiler_plugin_so)",
+    ],
+    data = [
+        ":amlogic_compiler_plugin_so",
+    ],
+    tags = ["manual"],
 )

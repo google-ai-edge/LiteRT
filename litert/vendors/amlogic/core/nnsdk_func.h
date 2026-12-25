@@ -22,7 +22,6 @@
 #include "nnsdk/include/nnsdk2.h"
 
 /// @file
-/// @module amlogic_core
 /// @brief dlopen wrappers for libnnsdk.so (NNSDK2 / amlnn_* APIs) used by
 /// dispatch.
 ///
@@ -53,8 +52,10 @@ typedef int (*amlnn_select_subgraph_func)(void* context,
  * @note Present only in newer SDKs; when any symbol is missing the DMA output
  *       path stays disabled and dispatch falls back to amlnn_outputs_get.
  * @note Virtual-address mode requires allocation via amlnn_alloc_dma_mem
- *       (nnsdk2.h usage rule); unbind_dma_mem releases every binding of the
- *       context (1-arg form per nnsdk2.h).
+ *       (nnsdk2.h usage rule). External DMA-BUF mode instead passes an fd
+ *       (amlnn_dma_memory::fd, AMLNN_EXT_BUFFER_DMA_BUF) to amlnn_bind_dma_mem
+ *       and does not alloc or free that buffer. unbind_dma_mem releases every
+ *       binding of the context (1-arg form per nnsdk2.h).
  */
 typedef int (*amlnn_alloc_dma_mem_func)(void* context,
                                         amlnn_dma_memory* dma_memory,
@@ -128,8 +129,25 @@ bool IsNnsdk2Available(const AML_NN* aml_nn);
  * @brief True if the optional DMA memory symbols resolved in this table.
  * @note False on older SDKs or when libnnsdk.so is not loaded; callers must
  *       keep the non-DMA output path as fallback.
+ * @note Virtual-address DMA requires alloc/bind/unbind/free.
  */
 bool DmaSymbolsAvailable(const AML_NN* aml_nn);
+
+/**
+ * @brief True if external DMA-BUF bind/unbind symbols resolved.
+ * @note External DMA-BUF mode allocates the fd outside NNSDK, so alloc/free
+ *       are not required. Requirements expose buffer type 103 only when this
+ *       returns true.
+ */
+bool DmaBufBindSymbolsAvailable(const AML_NN* aml_nn);
+
+/**
+ * @brief Query NNSDK2 / driver / delegate versions.
+ * @param[out] version Receives AMLNN_QUERY_SDK_VERSION. Context is not
+ *                     required; the official sample queries with NULL.
+ * @return 0 on success; <0 on failure.
+ */
+int Nnsdk2QuerySdkVersion(const AML_NN* aml_nn, amlnn_sdk_version* version);
 
 /**
  * @brief Query subgraph count via AMLNN_QUERY_SUBGRAPH_NUM.
@@ -141,7 +159,7 @@ int Nnsdk2QuerySubgraphNum(const AML_NN* aml_nn, void* context,
 
 /**
  * @brief Select active subgraph when multi-subgraph APIs are present.
- * @param subgraph_idx Partition index from AmlDispatchInfo.
+ * @param subgraph_idx Partition index from the compiled call-info string.
  * @param subgraph_num Queried count from Nnsdk2QuerySubgraphNum().
  * @return 0 on success / not needed; <0 on select failure.
  * @note Matches NNSDK sample: select then query IO / run.

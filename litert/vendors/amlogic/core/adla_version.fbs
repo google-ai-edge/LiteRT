@@ -1,0 +1,51 @@
+/*
+ * Simplified ADLA loadable schema: only model version/hw_version and
+ * compiler options. Placeholder fields keep the original Model vtable
+ * layout so that compiler_options remains at its original field offset.
+ */
+namespace adla.loadable;
+
+file_identifier "ADLA";
+file_extension "adla";
+
+table Version
+{
+    major_: uint8 = 0;
+    minor_: uint8 = 5;
+    patch_: uint8 = 3;
+}
+
+table HwVersion
+{
+    release: uint8;
+    patch: uint8;
+}
+
+table CompilerOptions
+{
+    branch: string;
+    commit: string;
+    compiler_version: uint32;
+    target_version: uint32;
+}
+
+table Model
+{
+    version: Version;
+    hw_version: HwVersion;
+    reserved_01: uint32;
+    reserved_02: uint32;
+    reserved_03: uint32;
+    reserved_04: uint32;
+    reserved_05: uint32;
+    reserved_06: uint32;
+    reserved_07: uint32;
+    reserved_08: uint32;
+    reserved_09: uint32;
+    reserved_10: uint32;
+    reserved_11: uint32;
+    reserved_12: uint32;
+    compiler_options: CompilerOptions;
+}
+
+root_type Model;

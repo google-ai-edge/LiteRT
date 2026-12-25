@@ -21,15 +21,23 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "flatbuffers/flatbuffers.h"  // from @flatbuffers
 #include "litert/c/internal/litert_abi_header.h"
+#include "litert/c/internal/litert_custom_tensor_buffer_handlers_def.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_custom_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/cc/litert_expected.h"
+#include "litert/vendors/amlogic/core/adla_compiler_version.h"
+#include "litert/vendors/amlogic/core/adla_version_generated.h"
 #include "litert/vendors/amlogic/core/amlogic_dispatch_info.h"
+#include "litert/vendors/amlogic/core/nnsdk_func.h"
+#include "litert/vendors/amlogic/dispatch/amlogic_tensor_buffer.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/amlogic/dispatch/litert_dispatch_invocation_context.h"
 #include "litert/vendors/amlogic/dispatch/registry.h"
@@ -46,6 +54,27 @@ struct AmlogicDispatchLogicTestPeer {
         LiteRtDispatchInvocationContextT::Ptr(
             new LiteRtDispatchInvocationContextT(device_context, num_inputs,
                                                  num_outputs)));
+  }
+
+  // Inject a fake AdlaRuntime so host tests can exercise DMA requirements
+  // and bind/unbind without loading libnnsdk.so.
+  static void SetRuntime(LiteRtDispatchInvocationContextT& context,
+                         std::shared_ptr<AdlaRuntime> runtime) {
+    context.runtime_ = std::move(runtime);
+    context.subgraph_idx_ = 0;
+    if (context.runtime_ != nullptr) {
+      context.runtime_->subgraph_num = 1;
+    }
+  }
+
+  static void SetIoAndHandles(
+      LiteRtDispatchInvocationContextT& context,
+      const std::vector<LiteRtTensorBufferHandle>& inputs,
+      const std::vector<LiteRtTensorBufferHandle>& outputs) {
+    context.v2_io_num_.n_input = static_cast<uint32_t>(inputs.size());
+    context.v2_io_num_.n_output = static_cast<uint32_t>(outputs.size());
+    context.input_buffer_handles_ = inputs;
+    context.output_buffer_handles_ = outputs;
   }
 };
 
@@ -78,23 +107,23 @@ TEST(AmlRegistryTest, SameValueReusesHandle) {
   EXPECT_NE(h2.Value(), h0.Value());
 }
 
-TEST(AmlRegistryTest, SameValueSingleUnregisterFreesSharedSlot) {
+TEST(AmlRegistryTest, SameValueRefCountRequiresMatchingUnregisters) {
   litert::amlogic::Registry<int, int> registry;
   auto h0 = registry.Register(42);
   auto h1 = registry.Register(42);
   ASSERT_TRUE(h0.HasValue() && h1.HasValue());
   EXPECT_EQ(h0.Value(), h1.Value());
 
-  // Intended dedup semantics: one slot per distinct value, so a single
-  // Unregister on the shared handle frees it for every holder. The runtime
-  // caller keeps the register/unregister pairing, so this cannot strand a
-  // holder with a dead handle.
+  // Equal values share a slot. The first Unregister only drops one reference.
   ASSERT_TRUE(registry.Unregister(h0.Value()).HasValue());
-  auto got = registry.Get(h1.Value());
-  EXPECT_EQ(got.Error().Status(), kLiteRtStatusErrorNotFound);
+  auto still_live = registry.Get(h1.Value());
+  ASSERT_TRUE(still_live.HasValue());
+  EXPECT_EQ(*still_live.Value(), 42);
 
-  // Re-registering the value lands on the freed slot; the handle value is
-  // reused, matching the slot-reuse contract of UnregisterFreesSlotForReuse.
+  ASSERT_TRUE(registry.Unregister(h1.Value()).HasValue());
+  auto gone = registry.Get(h0.Value());
+  EXPECT_EQ(gone.Error().Status(), kLiteRtStatusErrorNotFound);
+
   auto again = registry.Register(42);
   ASSERT_TRUE(again.HasValue());
   EXPECT_EQ(again.Value(), h0.Value());
@@ -170,6 +199,158 @@ TEST(AmlParsePartitionCallInfoTest, ParsesValidIndices) {
   EXPECT_EQ(subgraph_idx, 7);
 }
 
+TEST(AmlParseAdlaCompilerVersionTest, ReadsCompiler3Version) {
+  flatbuffers::FlatBufferBuilder fbb;
+  const auto branch = fbb.CreateString("r3.6.x");
+  const auto commit = fbb.CreateString("564b0d00");
+  const auto options = adla::loadable::CreateCompilerOptions(
+      fbb, branch, commit, /*compiler_version=*/0x00030600,
+      /*target_version=*/0x00000400);
+  adla::loadable::ModelBuilder model_builder(fbb);
+  model_builder.add_compiler_options(options);
+  adla::loadable::FinishModelBuffer(fbb, model_builder.Finish());
+
+  AdlaCompilerVersion version;
+  ASSERT_TRUE(ParseAdlaCompilerVersion(fbb.GetBufferPointer(), fbb.GetSize(),
+                                       &version));
+  EXPECT_EQ(version.major, 3);
+  EXPECT_EQ(version.minor, 6);
+  EXPECT_EQ(version.patch, 0);
+  EXPECT_EQ(version.branch, "r3.6.x");
+  EXPECT_EQ(version.commit, "564b0d00");
+}
+
+TEST(AmlParseAdlaCompilerVersionTest, ReadsCompiler361Version) {
+  flatbuffers::FlatBufferBuilder fbb;
+  const auto options = adla::loadable::CreateCompilerOptionsDirect(
+      fbb, "r3.6.1-dev-gcc", "94d63a25", /*compiler_version=*/0x00030601,
+      /*target_version=*/0x00000400);
+  adla::loadable::ModelBuilder model_builder(fbb);
+  model_builder.add_compiler_options(options);
+  adla::loadable::FinishModelBuffer(fbb, model_builder.Finish());
+
+  AdlaCompilerVersion version;
+  ASSERT_TRUE(ParseAdlaCompilerVersion(fbb.GetBufferPointer(), fbb.GetSize(),
+                                       &version));
+  EXPECT_EQ(version.major, 3);
+  EXPECT_EQ(version.minor, 6);
+  EXPECT_EQ(version.patch, 1);
+  EXPECT_EQ(version.branch, "r3.6.1-dev-gcc");
+  EXPECT_EQ(version.commit, "94d63a25");
+}
+
+TEST(AmlParseAdlaCompilerVersionTest, ReadsCompiler353Version) {
+  flatbuffers::FlatBufferBuilder fbb;
+  const auto options = adla::loadable::CreateCompilerOptionsDirect(
+      fbb, "r3.5.x", "deadbeef", /*compiler_version=*/0x00030503,
+      /*target_version=*/0x00000400);
+  adla::loadable::ModelBuilder model_builder(fbb);
+  model_builder.add_compiler_options(options);
+  adla::loadable::FinishModelBuffer(fbb, model_builder.Finish());
+
+  AdlaCompilerVersion version;
+  ASSERT_TRUE(ParseAdlaCompilerVersion(fbb.GetBufferPointer(), fbb.GetSize(),
+                                       &version));
+  EXPECT_EQ(version.major, 3);
+  EXPECT_EQ(version.minor, 5);
+  EXPECT_EQ(version.patch, 3);
+  EXPECT_EQ(version.branch, "r3.5.x");
+}
+
+TEST(AmlParseAdlaCompilerVersionTest, RejectsMissingCompilerOptions) {
+  flatbuffers::FlatBufferBuilder fbb;
+  adla::loadable::ModelBuilder model_builder(fbb);
+  adla::loadable::FinishModelBuffer(fbb, model_builder.Finish());
+
+  AdlaCompilerVersion version;
+  EXPECT_FALSE(ParseAdlaCompilerVersion(fbb.GetBufferPointer(), fbb.GetSize(),
+                                        &version));
+}
+
+TEST(AmlParseAdlaCompilerVersionTest, RejectsInvalidBuffer) {
+  AdlaCompilerVersion version;
+  const uint8_t junk[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  EXPECT_FALSE(ParseAdlaCompilerVersion(junk, sizeof(junk), &version));
+  EXPECT_FALSE(ParseAdlaCompilerVersion(nullptr, 8, &version));
+}
+
+TEST(AmlParseAdlaCompilerVersionTest, RejectsTinyAdlaIdentifier) {
+  AdlaCompilerVersion version;
+  const uint8_t tiny[] = {'T', 'I', 'N', 'Y', 'A', 'D', 'L', 'A',
+                          2,   4,   1,   2,   0,   0,   4,   2};
+  EXPECT_FALSE(ParseAdlaCompilerVersion(tiny, sizeof(tiny), &version));
+}
+
+TEST(AmlNnsdkVersionMatchTest, ParsesSdk2ApiVersionString) {
+  Nnsdk2Version version;
+  ASSERT_TRUE(
+      ParseNnsdk2Version("NNSDK2 Version: v1.1.0, 2026.09", &version));
+  EXPECT_EQ(version.major, 1);
+  EXPECT_EQ(version.minor, 1);
+  EXPECT_EQ(version.patch, 0);
+}
+
+TEST(AmlNnsdkVersionMatchTest, AcceptsAdla360OnNnsdk110) {
+  Nnsdk2Version nnsdk{1, 1, 0};
+  AdlaCompilerVersion adla;
+  adla.major = 3;
+  adla.minor = 6;
+  adla.patch = 0;
+  EXPECT_EQ(CheckAdlaNnsdkCompatibility(nnsdk, adla),
+            AdlaNnsdkMatchResult::kCompatible);
+}
+
+TEST(AmlNnsdkVersionMatchTest, AcceptsAdla361OnNnsdk110) {
+  Nnsdk2Version nnsdk{1, 1, 0};
+  AdlaCompilerVersion adla;
+  adla.major = 3;
+  adla.minor = 6;
+  adla.patch = 1;
+  EXPECT_EQ(CheckAdlaNnsdkCompatibility(nnsdk, adla),
+            AdlaNnsdkMatchResult::kCompatible);
+}
+
+TEST(AmlNnsdkVersionMatchTest, WarnsButAllowsAdla353OnNnsdk110) {
+  Nnsdk2Version nnsdk{1, 1, 0};
+  AdlaCompilerVersion adla;
+  adla.major = 3;
+  adla.minor = 5;
+  adla.patch = 3;
+  EXPECT_EQ(CheckAdlaNnsdkCompatibility(nnsdk, adla),
+            AdlaNnsdkMatchResult::kOldAdlaAllowed);
+}
+
+TEST(AmlNnsdkVersionMatchTest, WarnsButAllowsNewerNnsdk120And130) {
+  AdlaCompilerVersion adla;
+  adla.major = 3;
+  adla.minor = 6;
+  adla.patch = 0;
+  EXPECT_EQ(CheckAdlaNnsdkCompatibility(Nnsdk2Version{1, 2, 0}, adla),
+            AdlaNnsdkMatchResult::kNewerNnsdkAllowed);
+  EXPECT_EQ(CheckAdlaNnsdkCompatibility(Nnsdk2Version{1, 3, 0}, adla),
+            AdlaNnsdkMatchResult::kNewerNnsdkAllowed);
+}
+
+TEST(AmlNnsdkVersionMatchTest, RejectsNewerAdlaThan36x) {
+  Nnsdk2Version nnsdk{1, 1, 0};
+  AdlaCompilerVersion adla;
+  adla.major = 3;
+  adla.minor = 7;
+  adla.patch = 0;
+  EXPECT_EQ(CheckAdlaNnsdkCompatibility(nnsdk, adla),
+            AdlaNnsdkMatchResult::kIncompatibleAdla);
+}
+
+TEST(AmlNnsdkVersionMatchTest, RejectsOlderNnsdkThan110) {
+  Nnsdk2Version nnsdk{1, 0, 0};
+  AdlaCompilerVersion adla;
+  adla.major = 3;
+  adla.minor = 6;
+  adla.patch = 0;
+  EXPECT_EQ(CheckAdlaNnsdkCompatibility(nnsdk, adla),
+            AdlaNnsdkMatchResult::kUnsupportedNnsdk);
+}
+
 TEST(AmlParsePartitionCallInfoTest, RejectsMalformedCallInfo) {
   int subgraph_idx = -7;
   EXPECT_FALSE(ParseAmlogicPartitionCallInfo(nullptr, &subgraph_idx));
@@ -199,15 +380,25 @@ LiteRtTensorBufferType g_fake_buffer_type = kLiteRtTensorBufferTypeHostMemory;
 bool g_fake_has_strides = false;
 void* g_fake_host_addr = reinterpret_cast<void*>(0x1000);
 size_t g_fake_buffer_size = 16;
+HwMemoryHandle g_fake_custom_handle = nullptr;
 
-LiteRtStatus FakeGetTensorBufferType(LiteRtTensorBuffer,
+struct FakeTensorBufferRecord {
+  LiteRtTensorBufferType type = kLiteRtTensorBufferTypeHostMemory;
+  size_t size = 0;
+  HwMemoryHandle custom_handle = nullptr;
+};
+std::unordered_map<LiteRtTensorBuffer, FakeTensorBufferRecord> g_fake_buffers;
+
+LiteRtStatus FakeGetTensorBufferType(LiteRtTensorBuffer buffer,
                                      LiteRtTensorBufferType* type) {
-  *type = g_fake_buffer_type;
+  auto it = g_fake_buffers.find(buffer);
+  *type = it != g_fake_buffers.end() ? it->second.type : g_fake_buffer_type;
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus FakeGetTensorBufferSize(LiteRtTensorBuffer, size_t* size) {
-  *size = g_fake_buffer_size;
+LiteRtStatus FakeGetTensorBufferSize(LiteRtTensorBuffer buffer, size_t* size) {
+  auto it = g_fake_buffers.find(buffer);
+  *size = it != g_fake_buffers.end() ? it->second.size : g_fake_buffer_size;
   return kLiteRtStatusOk;
 }
 
@@ -224,11 +415,29 @@ LiteRtStatus FakeGetTensorBufferHostMemory(LiteRtTensorBuffer, void** addr) {
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus FakeGetTensorBufferCustomHandle(LiteRtTensorBuffer buffer,
+                                             HwMemoryHandle* handle) {
+  if (handle == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  auto it = g_fake_buffers.find(buffer);
+  HwMemoryHandle custom =
+      it != g_fake_buffers.end() ? it->second.custom_handle
+                                 : g_fake_custom_handle;
+  if (custom == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *handle = custom;
+  return kLiteRtStatusOk;
+}
+
 void ResetFakeTensorBuffer() {
   g_fake_buffer_type = kLiteRtTensorBufferTypeHostMemory;
   g_fake_has_strides = false;
   g_fake_host_addr = reinterpret_cast<void*>(0x1000);
   g_fake_buffer_size = 16;
+  g_fake_custom_handle = nullptr;
+  g_fake_buffers.clear();
 }
 
 // Records the arguments of the create_tensor_buffer_requirements callback.
@@ -279,10 +488,7 @@ LiteRtStatus FakeGetEnvironmentOptionsValue(LiteRtEnvironmentOptions,
 class AmlDeviceContextTest : public testing::Test {
  protected:
   void SetUp() override {
-    g_fake_buffer_type = kLiteRtTensorBufferTypeHostMemory;
-    g_fake_has_strides = false;
-    g_fake_host_addr = reinterpret_cast<void*>(0x1000);
-    g_fake_buffer_size = 16;
+    ResetFakeTensorBuffer();
 
     runtime_context_.get_tensor_buffer_type = FakeGetTensorBufferType;
     runtime_context_.get_tensor_buffer_size = FakeGetTensorBufferSize;
@@ -290,6 +496,8 @@ class AmlDeviceContextTest : public testing::Test {
         FakeGetTensorBufferTensorType;
     runtime_context_.get_tensor_buffer_host_memory =
         FakeGetTensorBufferHostMemory;
+    runtime_context_.get_tensor_buffer_custom_tensor_buffer_handle =
+        FakeGetTensorBufferCustomHandle;
   }
 
   LiteRtRuntimeContext runtime_context_{};
@@ -322,11 +530,19 @@ TEST_F(AmlDeviceContextTest, RegisterGetUnregisterCycle) {
   ASSERT_TRUE(got.HasValue());
   EXPECT_EQ(got.Value(), reinterpret_cast<LiteRtTensorBuffer>(&buffer_a_dummy));
 
-  // Re-registering the same buffer must not grow the registry.
+  // Re-registering the same buffer must not grow the registry. The second
+  // Register raises the reference count, so the first Unregister leaves the
+  // slot live and the second Unregister frees it.
   auto again = (*context)->RegisterTensorBuffer(
       reinterpret_cast<LiteRtTensorBuffer>(&buffer_a_dummy));
   ASSERT_TRUE(again.HasValue());
   EXPECT_EQ(again.Value(), handle_a.Value());
+
+  ASSERT_TRUE((*context)->UnregisterTensorBuffer(handle_a.Value()).HasValue());
+  auto still_live = (*context)->GetTensorBuffer(handle_a.Value());
+  ASSERT_TRUE(still_live.HasValue());
+  EXPECT_EQ(still_live.Value(),
+            reinterpret_cast<LiteRtTensorBuffer>(&buffer_a_dummy));
 
   ASSERT_TRUE((*context)->UnregisterTensorBuffer(handle_a.Value()).HasValue());
   auto result_6 = (*context)->GetTensorBuffer(handle_a.Value());
@@ -369,6 +585,24 @@ TEST_F(AmlDeviceContextTest, RejectsNonHostMemoryBuffers) {
   EXPECT_EQ(dma_buf.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
 }
 
+TEST_F(AmlDeviceContextTest, RegistersAmlogicDmaCustomBuffer) {
+  auto context = LiteRtDispatchDeviceContextT::Create(&runtime_context_);
+  ASSERT_TRUE(context.HasValue());
+
+  AmlogicDmaTensorBuffer fake_dma;
+  fake_dma.fd = 7;
+  fake_dma.mapped_addr = reinterpret_cast<void*>(0x2000);
+  fake_dma.size = 4096;
+  g_fake_custom_handle = &fake_dma;
+  g_fake_buffer_type = kAmlogicDmaTensorBufferType;
+  g_fake_buffer_size = 4096;
+
+  int buffer_dummy = 0;
+  auto handle = (*context)->RegisterTensorBuffer(
+      reinterpret_cast<LiteRtTensorBuffer>(&buffer_dummy));
+  ASSERT_TRUE(handle.HasValue());
+}
+
 // ---------------------------------------------------------------------------
 // Invocation context: Create boundary checks (all fail before NNSDK)
 // ---------------------------------------------------------------------------
@@ -383,6 +617,8 @@ class AmlInvocationCreateTest : public testing::Test {
         FakeGetTensorBufferTensorType;
     runtime_context_.get_tensor_buffer_host_memory =
         FakeGetTensorBufferHostMemory;
+    runtime_context_.get_tensor_buffer_custom_tensor_buffer_handle =
+        FakeGetTensorBufferCustomHandle;
     auto device_context =
         LiteRtDispatchDeviceContextT::Create(&runtime_context_);
     ASSERT_TRUE(device_context.HasValue());
@@ -446,6 +682,8 @@ class AmlInvocationAttachTest : public testing::Test {
         FakeGetTensorBufferTensorType;
     runtime_context_.get_tensor_buffer_host_memory =
         FakeGetTensorBufferHostMemory;
+    runtime_context_.get_tensor_buffer_custom_tensor_buffer_handle =
+        FakeGetTensorBufferCustomHandle;
     auto device_context =
         LiteRtDispatchDeviceContextT::Create(&runtime_context_);
     ASSERT_TRUE(device_context.HasValue());
@@ -518,6 +756,25 @@ TEST_F(AmlInvocationAttachTest,
   ASSERT_TRUE(context_->DetachOutput(1, handle).HasValue());
 }
 
+TEST_F(AmlInvocationAttachTest, AttachAmlogicDmaHitsSizeGuard) {
+  AmlogicDmaTensorBuffer fake_dma;
+  fake_dma.fd = 7;
+  fake_dma.mapped_addr = reinterpret_cast<void*>(0x2000);
+  fake_dma.size = 4096;
+  g_fake_custom_handle = &fake_dma;
+  g_fake_buffer_type = kAmlogicDmaTensorBufferType;
+  g_fake_buffer_size = 4096;
+
+  int buffer_dummy = 0;
+  auto registered = device_context_->RegisterTensorBuffer(
+      reinterpret_cast<LiteRtTensorBuffer>(&buffer_dummy));
+  ASSERT_TRUE(registered.HasValue());
+
+  auto input = context_->AttachInput(0, registered.Value());
+  ASSERT_FALSE(input.HasValue());
+  EXPECT_EQ(input.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
+}
+
 TEST_F(AmlInvocationAttachTest, AttachUnknownHandleFailsBeforeIndexWrite) {
   // Handle 99 is not in the device-context registry; the attach must fail on
   // the registry lookup (NotFound), not on the later NNSDK size guard.
@@ -543,6 +800,8 @@ class AmlInvocationRequirementsTest : public testing::Test {
         FakeGetTensorBufferTensorType;
     runtime_context_.get_tensor_buffer_host_memory =
         FakeGetTensorBufferHostMemory;
+    runtime_context_.get_tensor_buffer_custom_tensor_buffer_handle =
+        FakeGetTensorBufferCustomHandle;
     auto device_context =
         LiteRtDispatchDeviceContextT::Create(&runtime_context_);
     ASSERT_TRUE(device_context.HasValue());
@@ -567,30 +826,85 @@ LiteRtRankedTensorType MakeF32Dim4TensorType() {
   return tensor_type;
 }
 
+void ExpectHostMemoryRequirements(size_t tensor_bytes) {
+  ASSERT_EQ(g_fake_requirements_types.size(), 1u);
+  EXPECT_EQ(g_fake_requirements_types.front(), kLiteRtTensorBufferTypeHostMemory);
+  EXPECT_EQ(g_fake_requirements_buffer_size, tensor_bytes);
+  EXPECT_EQ(g_fake_requirements_num_types, 1);
+  EXPECT_EQ(g_fake_requirements_num_strides, 0);
+  EXPECT_EQ(g_fake_requirements_strides, nullptr);
+}
+
 TEST_F(AmlInvocationRequirementsTest, InputRequirementsExposeHostMemoryOnly) {
+  // Bare contexts have no NNSDK runtime, so DMA bind symbols are unavailable
+  // and requirements stay HostMemory-only.
   auto requirements = context_->GetInputRequirements(/*input_index=*/0,
                                                      MakeF32Dim4TensorType());
   ASSERT_TRUE(requirements.HasValue());
+  ExpectHostMemoryRequirements(/*tensor_bytes=*/16);  // f32 x {4}
+}
 
-  EXPECT_EQ(g_fake_requirements_num_types, 1);
-  ASSERT_EQ(g_fake_requirements_types.size(), 1u);
-  EXPECT_EQ(g_fake_requirements_types[0], kLiteRtTensorBufferTypeHostMemory);
-  EXPECT_EQ(g_fake_requirements_buffer_size, 16u);  // f32 x {4}
+int FakeDmaBindOk(void*, amlnn_dma_memory*, amlnn_dma_config*) {
+  return AMLNN_SUCCESS;
+}
+
+int FakeDmaUnbindOk(void*) { return AMLNN_SUCCESS; }
+
+std::shared_ptr<AdlaRuntime> MakeFakeDmaRuntime() {
+  auto runtime = std::make_shared<AdlaRuntime>();
+  runtime->aml_nn.qcontext = reinterpret_cast<void*>(0x1);
+  runtime->aml_nn.nnsdk2_func_ptr.bind_dma_mem = FakeDmaBindOk;
+  runtime->aml_nn.nnsdk2_func_ptr.unbind_dma_mem = FakeDmaUnbindOk;
+  runtime->subgraph_num = 1;
+  return runtime;
+}
+
+void ExpectDmaThenHostMemoryRequirements(size_t tensor_bytes) {
+  ASSERT_EQ(g_fake_requirements_types.size(), 2u);
+  EXPECT_EQ(g_fake_requirements_types[0], kAmlogicDmaTensorBufferType);
+  EXPECT_EQ(g_fake_requirements_types[1], kLiteRtTensorBufferTypeHostMemory);
+  EXPECT_EQ(g_fake_requirements_buffer_size, AmlogicDmaPageAlign(tensor_bytes));
+  EXPECT_EQ(g_fake_requirements_num_types, 2);
   EXPECT_EQ(g_fake_requirements_num_strides, 0);
   EXPECT_EQ(g_fake_requirements_strides, nullptr);
+}
+
+TEST_F(AmlInvocationRequirementsTest,
+       InputRequirementsPutDmaFirstWhenBindSymbolsAvailable) {
+  AmlogicDispatchLogicTestPeer::SetRuntime(*context_, MakeFakeDmaRuntime());
+  auto requirements = context_->GetInputRequirements(/*input_index=*/0,
+                                                     MakeF32Dim4TensorType());
+  ASSERT_TRUE(requirements.HasValue());
+  ExpectDmaThenHostMemoryRequirements(/*tensor_bytes=*/16);
+}
+
+TEST_F(AmlInvocationRequirementsTest,
+       OutputRequirementsPutDmaFirstWhenBindSymbolsAvailable) {
+  AmlogicDispatchLogicTestPeer::SetRuntime(*context_, MakeFakeDmaRuntime());
+  auto requirements = context_->GetOutputRequirements(/*output_index=*/1,
+                                                      MakeF32Dim4TensorType());
+  ASSERT_TRUE(requirements.HasValue());
+  ExpectDmaThenHostMemoryRequirements(/*tensor_bytes=*/16);
+}
+
+TEST(AmlDmaSymbolTest, BindSymbolsRequireBindAndUnbindOnly) {
+  EXPECT_FALSE(aml_nnsdk::DmaBufBindSymbolsAvailable(nullptr));
+  aml_nnsdk::AML_NN aml_nn;
+  EXPECT_FALSE(aml_nnsdk::DmaBufBindSymbolsAvailable(&aml_nn));
+  aml_nn.nnsdk2_func_ptr.bind_dma_mem =
+      reinterpret_cast<aml_nnsdk::amlnn_bind_dma_mem_func>(0x1);
+  EXPECT_FALSE(aml_nnsdk::DmaBufBindSymbolsAvailable(&aml_nn));
+  aml_nn.nnsdk2_func_ptr.unbind_dma_mem =
+      reinterpret_cast<aml_nnsdk::amlnn_unbind_dma_mem_func>(0x1);
+  EXPECT_TRUE(aml_nnsdk::DmaBufBindSymbolsAvailable(&aml_nn));
+  EXPECT_FALSE(aml_nnsdk::DmaSymbolsAvailable(&aml_nn));
 }
 
 TEST_F(AmlInvocationRequirementsTest, OutputRequirementsMatchInputShape) {
   auto requirements = context_->GetOutputRequirements(/*output_index=*/1,
                                                       MakeF32Dim4TensorType());
   ASSERT_TRUE(requirements.HasValue());
-
-  EXPECT_EQ(g_fake_requirements_num_types, 1);
-  ASSERT_EQ(g_fake_requirements_types.size(), 1u);
-  EXPECT_EQ(g_fake_requirements_types[0], kLiteRtTensorBufferTypeHostMemory);
-  EXPECT_EQ(g_fake_requirements_buffer_size, 16u);
-  EXPECT_EQ(g_fake_requirements_num_strides, 0);
-  EXPECT_EQ(g_fake_requirements_strides, nullptr);
+  ExpectHostMemoryRequirements(/*tensor_bytes=*/16);
 }
 
 TEST_F(AmlInvocationRequirementsTest, RejectsStridedTensorType) {
@@ -630,6 +944,194 @@ TEST_F(AmlInvocationRequirementsTest, RequiresRequirementsFactory) {
 }
 
 // ---------------------------------------------------------------------------
+// DMA execute: fake NNSDK bind/unbind/run, no libnnsdk.so
+// ---------------------------------------------------------------------------
+
+int g_fake_bind_calls = 0;
+int g_fake_unbind_calls = 0;
+int g_fake_run_calls = 0;
+int g_fake_bind_fail_on_call = 0;
+bool g_fake_unbind_fail = false;
+bool g_fake_run_fail = false;
+
+void ResetFakeDmaExecute() {
+  g_fake_bind_calls = 0;
+  g_fake_unbind_calls = 0;
+  g_fake_run_calls = 0;
+  g_fake_bind_fail_on_call = 0;
+  g_fake_unbind_fail = false;
+  g_fake_run_fail = false;
+}
+
+int FakeDmaBindTracked(void*, amlnn_dma_memory* dma_memory,
+                       amlnn_dma_config* dma_config) {
+  ++g_fake_bind_calls;
+  if (dma_memory == nullptr || dma_config == nullptr || dma_memory->fd < 0) {
+    return AMLNN_ERR_PARAM_INVALID;
+  }
+  if (g_fake_bind_fail_on_call > 0 &&
+      g_fake_bind_calls == g_fake_bind_fail_on_call) {
+    return AMLNN_ERR_FAIL;
+  }
+  return AMLNN_SUCCESS;
+}
+
+int FakeDmaUnbindTracked(void*) {
+  ++g_fake_unbind_calls;
+  return g_fake_unbind_fail ? AMLNN_ERR_FAIL : AMLNN_SUCCESS;
+}
+
+int FakeDmaRunTracked(void*, amlnn_run_config*) {
+  ++g_fake_run_calls;
+  return g_fake_run_fail ? AMLNN_ERR_FAIL : AMLNN_SUCCESS;
+}
+
+class AmlDmaExecuteTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ResetFakeTensorBuffer();
+    ResetFakeDmaExecute();
+    runtime_context_.get_tensor_buffer_type = FakeGetTensorBufferType;
+    runtime_context_.get_tensor_buffer_size = FakeGetTensorBufferSize;
+    runtime_context_.get_tensor_buffer_tensor_type =
+        FakeGetTensorBufferTensorType;
+    runtime_context_.get_tensor_buffer_host_memory =
+        FakeGetTensorBufferHostMemory;
+    runtime_context_.get_tensor_buffer_custom_tensor_buffer_handle =
+        FakeGetTensorBufferCustomHandle;
+
+    LiteRtInterface raw_handlers = nullptr;
+    ASSERT_EQ(LiteRtDispatchQueryInterface(
+                  kLiteRtInterfaceCustomTensorBufferHandlers,
+                  LiteRtApiVersion{1, 0, 0}, &raw_handlers),
+              kLiteRtStatusOk);
+    handlers_ =
+        static_cast<const LiteRtCustomTensorBufferHandlersDef_V1*>(raw_handlers);
+    ASSERT_NE(handlers_, nullptr);
+
+    LiteRtRankedTensorType tensor_type = MakeF32Dim4TensorType();
+    if (handlers_->create_func(nullptr, nullptr, &tensor_type,
+                               kAmlogicDmaTensorBufferType, /*bytes=*/16,
+                               /*packed_bytes=*/16, &input_info_) !=
+            kLiteRtStatusOk ||
+        handlers_->create_func(nullptr, nullptr, &tensor_type,
+                               kAmlogicDmaTensorBufferType, /*bytes=*/16,
+                               /*packed_bytes=*/16, &output_info_) !=
+            kLiteRtStatusOk) {
+      DestroyCreatedBuffers();
+      GTEST_SKIP() << "DMA heap allocation is unavailable on this host";
+    }
+
+    input_token_ = 1;
+    output_token_ = 2;
+    auto* input_dma =
+        GetAmlogicDmaTensorBuffer(input_info_->memory_handle);
+    auto* output_dma =
+        GetAmlogicDmaTensorBuffer(output_info_->memory_handle);
+    ASSERT_NE(input_dma, nullptr);
+    ASSERT_NE(output_dma, nullptr);
+    g_fake_buffers[reinterpret_cast<LiteRtTensorBuffer>(&input_token_)] = {
+        kAmlogicDmaTensorBufferType, input_dma->size, input_dma};
+    g_fake_buffers[reinterpret_cast<LiteRtTensorBuffer>(&output_token_)] = {
+        kAmlogicDmaTensorBufferType, output_dma->size, output_dma};
+
+    auto device_context =
+        LiteRtDispatchDeviceContextT::Create(&runtime_context_);
+    ASSERT_TRUE(device_context.HasValue());
+    device_context_ = std::move(*device_context);
+
+    auto input_handle = device_context_->RegisterTensorBuffer(
+        reinterpret_cast<LiteRtTensorBuffer>(&input_token_));
+    auto output_handle = device_context_->RegisterTensorBuffer(
+        reinterpret_cast<LiteRtTensorBuffer>(&output_token_));
+    ASSERT_TRUE(input_handle.HasValue());
+    ASSERT_TRUE(output_handle.HasValue());
+
+    auto context = AmlogicDispatchLogicTestPeer::MakeBare(*device_context_,
+                                                          /*num_inputs=*/1,
+                                                          /*num_outputs=*/1);
+    ASSERT_TRUE(context.HasValue());
+    context_ = std::move(*context);
+
+    runtime_ = std::make_shared<AdlaRuntime>();
+    runtime_->aml_nn.qcontext = reinterpret_cast<void*>(0x1);
+    runtime_->aml_nn.nnsdk2_func_ptr.bind_dma_mem = FakeDmaBindTracked;
+    runtime_->aml_nn.nnsdk2_func_ptr.unbind_dma_mem = FakeDmaUnbindTracked;
+    runtime_->aml_nn.nnsdk2_func_ptr.run = FakeDmaRunTracked;
+    AmlogicDispatchLogicTestPeer::SetRuntime(*context_, runtime_);
+    AmlogicDispatchLogicTestPeer::SetIoAndHandles(
+        *context_, {input_handle.Value()}, {output_handle.Value()});
+  }
+
+  void TearDown() override { DestroyCreatedBuffers(); }
+
+  void DestroyCreatedBuffers() {
+    if (handlers_ == nullptr) {
+      return;
+    }
+    if (input_info_ != nullptr) {
+      handlers_->destroy_func(input_info_);
+      input_info_ = nullptr;
+    }
+    if (output_info_ != nullptr) {
+      handlers_->destroy_func(output_info_);
+      output_info_ = nullptr;
+    }
+  }
+
+  LiteRtRuntimeContext runtime_context_{};
+  const LiteRtCustomTensorBufferHandlersDef_V1* handlers_ = nullptr;
+  HwMemoryInfoPtr input_info_ = nullptr;
+  HwMemoryInfoPtr output_info_ = nullptr;
+  int input_token_ = 0;
+  int output_token_ = 0;
+  LiteRtDispatchDeviceContextT::Ptr device_context_;
+  LiteRtDispatchInvocationContextT::Ptr context_;
+  std::shared_ptr<AdlaRuntime> runtime_;
+};
+
+TEST_F(AmlDmaExecuteTest, SuccessBindsRunsAndUnbinds) {
+  auto status = context_->Execute();
+  ASSERT_TRUE(status.HasValue());
+  EXPECT_EQ(g_fake_bind_calls, 2);
+  EXPECT_EQ(g_fake_run_calls, 1);
+  EXPECT_EQ(g_fake_unbind_calls, 1);
+}
+
+TEST_F(AmlDmaExecuteTest, BindFailureReturnsErrorAndUnbinds) {
+  g_fake_bind_fail_on_call = 1;
+  auto status = context_->Execute();
+  ASSERT_FALSE(status.HasValue());
+  EXPECT_EQ(status.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
+  EXPECT_STREQ(status.Error().Message().c_str(), "amlnn_bind_dma_mem fail");
+  EXPECT_EQ(g_fake_bind_calls, 1);
+  EXPECT_EQ(g_fake_run_calls, 0);
+  EXPECT_EQ(g_fake_unbind_calls, 1);
+}
+
+TEST_F(AmlDmaExecuteTest, UnbindFailureReturnsError) {
+  g_fake_unbind_fail = true;
+  auto status = context_->Execute();
+  ASSERT_FALSE(status.HasValue());
+  EXPECT_EQ(status.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
+  EXPECT_STREQ(status.Error().Message().c_str(), "amlnn_unbind_dma_mem fail");
+  EXPECT_EQ(g_fake_bind_calls, 2);
+  EXPECT_EQ(g_fake_run_calls, 1);
+  EXPECT_EQ(g_fake_unbind_calls, 1);
+}
+
+TEST_F(AmlDmaExecuteTest, BindAndUnbindFailureReturnsUnbindError) {
+  g_fake_bind_fail_on_call = 1;
+  g_fake_unbind_fail = true;
+  auto status = context_->Execute();
+  ASSERT_FALSE(status.HasValue());
+  EXPECT_EQ(status.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
+  EXPECT_STREQ(status.Error().Message().c_str(), "amlnn_unbind_dma_mem fail");
+  EXPECT_EQ(g_fake_bind_calls, 1);
+  EXPECT_EQ(g_fake_unbind_calls, 1);
+}
+
+// ---------------------------------------------------------------------------
 // C-API smoke tests over the V1 dispatch interface (all exercised paths stay
 // NNSDK-free)
 // ---------------------------------------------------------------------------
@@ -647,6 +1149,8 @@ class AmlogicDispatchApiSmokeTest : public testing::Test {
         FakeGetTensorBufferTensorType;
     runtime_context_.get_tensor_buffer_host_memory =
         FakeGetTensorBufferHostMemory;
+    runtime_context_.get_tensor_buffer_custom_tensor_buffer_handle =
+        FakeGetTensorBufferCustomHandle;
     // initialize() requires these two to be present even when the caller
     // passes a null environment; they are not invoked in that case.
     runtime_context_.get_environment_options = FakeGetEnvironmentOptions;
@@ -670,6 +1174,71 @@ TEST_F(AmlogicDispatchApiSmokeTest, QueryInterfaceGuards) {
       LiteRtDispatchQueryInterface(kLiteRtInterfaceBasic, {1, 0, 0}, nullptr),
       kLiteRtStatusErrorInvalidArgument);
   EXPECT_TRUE(LITERT_ABI_IS_COMPATIBLE(api_, 1, 0));
+
+  LiteRtInterface raw_handlers = nullptr;
+  ASSERT_EQ(LiteRtDispatchQueryInterface(
+                kLiteRtInterfaceCustomTensorBufferHandlers,
+                LiteRtApiVersion{1, 0, 0}, &raw_handlers),
+            kLiteRtStatusOk);
+  const auto* handlers =
+      static_cast<const LiteRtCustomTensorBufferHandlersDef_V1*>(raw_handlers);
+  ASSERT_NE(handlers, nullptr);
+  EXPECT_TRUE(LITERT_ABI_IS_COMPATIBLE(handlers, 1, 0));
+  EXPECT_EQ(handlers->num_supported_buffer_types, 1u);
+  EXPECT_EQ(handlers->supported_buffer_types[0], kAmlogicDmaTensorBufferType);
+  EXPECT_NE(handlers->create_func, nullptr);
+  EXPECT_NE(handlers->destroy_func, nullptr);
+  EXPECT_NE(handlers->lock_func, nullptr);
+  EXPECT_NE(handlers->unlock_func, nullptr);
+  EXPECT_NE(handlers->clear_func, nullptr);
+  EXPECT_EQ(handlers->import_func, nullptr);
+}
+
+TEST(AmlDmaHandlerTest, CreateLockUnlockDestroy) {
+  LiteRtInterface raw_handlers = nullptr;
+  ASSERT_EQ(LiteRtDispatchQueryInterface(
+                kLiteRtInterfaceCustomTensorBufferHandlers,
+                LiteRtApiVersion{1, 0, 0}, &raw_handlers),
+            kLiteRtStatusOk);
+  const auto* handlers =
+      static_cast<const LiteRtCustomTensorBufferHandlersDef_V1*>(raw_handlers);
+  ASSERT_NE(handlers, nullptr);
+
+  LiteRtRankedTensorType tensor_type{};
+  tensor_type.element_type = kLiteRtElementTypeFloat32;
+  tensor_type.layout.rank = 1;
+  tensor_type.layout.dimensions[0] = 4;
+
+  HwMemoryInfoPtr hw_memory_info = nullptr;
+  const LiteRtStatus create_status = handlers->create_func(
+      nullptr, nullptr, &tensor_type, kAmlogicDmaTensorBufferType,
+      /*bytes=*/16, /*packed_bytes=*/16, &hw_memory_info);
+  if (create_status != kLiteRtStatusOk) {
+    GTEST_SKIP() << "DMA heap allocation is unavailable on this host";
+  }
+  ASSERT_NE(hw_memory_info, nullptr);
+
+  void* host_ptr = nullptr;
+  ASSERT_EQ(handlers->lock_func(hw_memory_info, kLiteRtTensorBufferLockModeWrite,
+                                &host_ptr),
+            kLiteRtStatusOk);
+  ASSERT_NE(host_ptr, nullptr);
+  static_cast<uint8_t*>(host_ptr)[0] = 0x5a;
+  ASSERT_EQ(handlers->unlock_func(hw_memory_info), kLiteRtStatusOk);
+
+  ASSERT_EQ(handlers->lock_func(hw_memory_info, kLiteRtTensorBufferLockModeRead,
+                                &host_ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(static_cast<uint8_t*>(host_ptr)[0], 0x5a);
+  ASSERT_EQ(handlers->unlock_func(hw_memory_info), kLiteRtStatusOk);
+
+  ASSERT_EQ(handlers->clear_func(hw_memory_info), kLiteRtStatusOk);
+  ASSERT_EQ(handlers->lock_func(hw_memory_info, kLiteRtTensorBufferLockModeRead,
+                                &host_ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(static_cast<uint8_t*>(host_ptr)[0], 0);
+  ASSERT_EQ(handlers->unlock_func(hw_memory_info), kLiteRtStatusOk);
+  ASSERT_EQ(handlers->destroy_func(hw_memory_info), kLiteRtStatusOk);
 }
 
 TEST_F(AmlogicDispatchApiSmokeTest, InitializeRequiresRuntimeContext) {
@@ -686,7 +1255,7 @@ TEST_F(AmlogicDispatchApiSmokeTest, InitializeSetsIdentity) {
 
   const char* vendor_id = nullptr;
   ASSERT_EQ(api_->get_vendor_id(&vendor_id), kLiteRtStatusOk);
-  EXPECT_STREQ(vendor_id, "Amlogic");
+  EXPECT_STREQ(vendor_id, "amlogic");
 
   const char* build_id = nullptr;
   ASSERT_EQ(api_->get_build_id(&build_id), kLiteRtStatusOk);

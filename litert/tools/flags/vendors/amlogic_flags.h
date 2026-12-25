@@ -22,6 +22,9 @@
 #include "litert/cc/options/litert_amlogic_options.h"
 
 // Compilation options consumed by the AML compiler plugin.
+// Present only when the tool is built with -DINCLUDE_AMLOGIC_COMPILE_FLAGS.
+
+#ifdef INCLUDE_AMLOGIC_COMPILE_FLAGS
 
 ABSL_DECLARE_FLAG(std::string, amlogic_model_path);
 ABSL_DECLARE_FLAG(std::string, amlogic_model_name);
@@ -33,5 +36,7 @@ namespace litert::amlogic {
 Expected<void> UpdateAmlogicOptionsFromFlags(AmlogicOptions& options);
 
 }  // namespace litert::amlogic
+
+#endif  // INCLUDE_AMLOGIC_COMPILE_FLAGS
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_TOOLS_FLAGS_VENDORS_AML_FLAGS_H_

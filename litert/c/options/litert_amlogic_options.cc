@@ -33,12 +33,6 @@ struct LrtAmlogicOptionsT {
 
 namespace {
 
-// Not OptionsEncoder. This PR's litert_samsung_options.cc uses
-// litert::internal::OptionsEncoder (EncodeInt / EncodeString), which rejects
-// quotes and newlines. That helper is gone on current LiteRT main, where
-// Samsung options are appended as raw strings. Amlogic model_path and
-// model_name must round-trip quotes, newlines and backslashes, so this file
-// follows main: MakeCStringPayload plus the escape helpers below.
 // LiteRT's TOML parser splits on newlines and strips quotes, but does not
 // unescape. Encode the characters that would break a single-line quoted value.
 std::string EscapeTomlString(absl::string_view value) {
@@ -99,7 +93,7 @@ LiteRtStatus UnescapeTomlString(absl::string_view value, std::string* out) {
 
 }  // namespace
 
-const char* LrtAmlogicOptionsGetIdentifier() { return "Amlogic"; }
+const char* LrtAmlogicOptionsGetIdentifier() { return "amlogic"; }
 
 LiteRtStatus LrtCreateAmlogicOptions(LrtAmlogicOptions* options) {
   if (options == nullptr) {
@@ -129,7 +123,7 @@ LiteRtStatus LrtCreateAmlogicOptionsFromToml(const char* toml_payload,
         if (key == "log_level") {
           LITERT_ASSIGN_OR_RETURN(const int64_t parsed,
                                   litert::internal::ParseTomlInt(value));
-          if (parsed < kLrtAmlogicLogOff || parsed > kLrtAmlogicLogLevelDebug) {
+          if (parsed < kLrtAmlogicLogLevelOff || parsed > kLrtAmlogicLogLevelDebug) {
             return kLiteRtStatusErrorInvalidArgument;
           }
           options_ref.log_level =
@@ -184,7 +178,7 @@ LiteRtStatus LrtGetOpaqueAmlogicOptionsData(LrtAmlogicOptions options,
 
 LiteRtStatus LrtAmlogicOptionsSetLogLevel(LrtAmlogicOptions options,
                                           LrtAmlogicOptionsLogLevel log_level) {
-  if (options == nullptr || log_level < kLrtAmlogicLogOff ||
+  if (options == nullptr || log_level < kLrtAmlogicLogLevelOff ||
       log_level > kLrtAmlogicLogLevelDebug) {
     return kLiteRtStatusErrorInvalidArgument;
   }

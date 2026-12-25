@@ -47,7 +47,7 @@ TEST(AmlogicCompilerPluginTest, QueryInterfaceAndManufacturer) {
   const LiteRtCompilerPluginInterface_V1* api = PluginApi();
   ASSERT_NE(api, nullptr);
   EXPECT_TRUE(LITERT_ABI_IS_COMPATIBLE(api, 1, 0));
-  EXPECT_STREQ(api->get_compiler_plugin_soc_manufacturer(), "Amlogic");
+  EXPECT_STREQ(api->get_compiler_plugin_soc_manufacturer(), "amlogic");
 }
 
 TEST(AmlogicCompilerPluginTest, SocModels) {
@@ -75,10 +75,20 @@ TEST(AmlogicCompilerPluginTest, SocModels) {
             kLiteRtStatusErrorInvalidArgument);
 
   const char* sdk_version = nullptr;
-  ASSERT_EQ(api->get_compiler_plugin_sdk_version(plugin, &sdk_version),
-            kLiteRtStatusOk);
-  ASSERT_NE(sdk_version, nullptr);
-  EXPECT_NE(sdk_version[0], '\0');
+  // Non-sticky probe: a missing SDK must not block the compile test later
+  // in this process. When the library loads, the version must be the real
+  // compiler-core string.
+  if (aml_compiler_core::Funcs(/*allow_dlopen=*/true,
+                               /*sticky_failure=*/false) == nullptr) {
+    EXPECT_EQ(api->get_compiler_plugin_sdk_version(plugin, &sdk_version),
+              kLiteRtStatusErrorRuntimeFailure);
+  } else {
+    ASSERT_EQ(api->get_compiler_plugin_sdk_version(plugin, &sdk_version),
+              kLiteRtStatusOk);
+    ASSERT_NE(sdk_version, nullptr);
+    EXPECT_NE(sdk_version[0], '\0');
+    EXPECT_STRNE(sdk_version, "aml-adla");
+  }
 
   EXPECT_EQ(api->check_compiler_compatibility(
                 {LITERT_API_VERSION_MAJOR, LITERT_API_VERSION_MINOR,
