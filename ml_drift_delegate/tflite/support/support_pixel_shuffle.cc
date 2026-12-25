@@ -79,9 +79,9 @@ bool IsPixelShuffleSupported(
   }
 
   // Check shapes
-  if (input.dims->size < 3 || input.dims->size > 5) {
+  if (input.dims->size < 3 || input.dims->size > kMaxSupportedRank) {
     *error = absl::StrCat("Invalid number of input dims: ", input.dims->size,
-                          ", should be between 3 and 5");
+                          ", should be between 3 and ", kMaxSupportedRank);
     return false;
   }
   if (output.dims->size != input.dims->size) {
