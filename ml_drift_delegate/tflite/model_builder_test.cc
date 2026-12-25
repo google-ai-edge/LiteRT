@@ -3453,46 +3453,55 @@ TEST(ArithmeticBinaryElementwiseOperationParserTest,
           .ok());
 }
 
-TEST(ArithmeticBinaryElementwiseOperationParserTest,
-     ConstantInput1DOutputUsesBhwcNotLinear) {
-  auto context =
-      std::make_unique<StubTfLiteContext>(kTfLiteBuiltinAdd,
-                                          /*op_version=*/2,
-                                          /*num_inputs=*/2,
-                                          /*shape=*/std::vector<int>({1}));
-  context->ChangeTensorShape(1, {1});
-  context->ChangeTensorShape(2, {4});
-  context->ChangeTensorShape(3, {4});
-  context->SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
-  for (int i = 0; i < 4; ++i) {
-    context->tensors[2].data.f[i] = static_cast<float>(i);
-  }
-  auto parser = NewOperationParser(context->node(), context->registration());
-  EXPECT_OK(parser->IsSupported(context.get(), context->node(),
-                                context->registration()));
+void ExpectBatchBroadcastConstant(const std::vector<int>& runtime_shape,
+                                  const std::vector<int>& constant_shape,
+                                  const ::ml_drift::BHWDC& expected_shape) {
+  StubTfLiteContext context(kTfLiteBuiltinAdd, /*op_version=*/2,
+                            /*num_inputs=*/2, constant_shape);
+  context.ChangeTensorShape(1, runtime_shape);
+  context.SetTensorType(2, kTfLiteFloat32, kTfLiteMmapRo);
+  float* data = context.tensors[2].data.f;
+  const int count = context.tensors[2].bytes / sizeof(float);
+  std::iota(data, data + count, 0.0f);
 
+  auto parser = NewOperationParser(context.node(), context.registration());
+  ASSERT_OK(
+      parser->IsSupported(&context, context.node(), context.registration()));
   ::ml_drift::GraphFloat32 graph;
   absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
-  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+  ObjectReader reader(&graph, &context, context.node(), &tensor_to_value,
                       /*quant_conversion_map=*/nullptr,
                       /*tensor_to_buffer_id_map=*/nullptr,
                       /*shared_tensor_map=*/nullptr);
-  parser->Parse(context->node(), context->registration(), &graph, &reader);
+  parser->Parse(context.node(), context.registration(), &graph, &reader);
+
   ASSERT_EQ(graph.nodes().size(), 1);
-  EXPECT_EQ(graph.nodes()[0]->operation.type,
-            ToString(::ml_drift::OperationType::kAdd));
+  const auto* add = graph.nodes()[0];
+  EXPECT_EQ(add->operation.type, ToString(::ml_drift::OperationType::kAdd));
   const auto& attr = std::any_cast<const ::ml_drift::ElementwiseAttributes&>(
-      graph.nodes()[0]->operation.attributes);
-  const bool is_linear = std::holds_alternative<
-      ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
-      attr.param);
-  EXPECT_FALSE(is_linear);
-  const auto* t = std::get_if<
-      ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>>(
+      add->operation.attributes);
+  const auto* tensor = std::get_if<
+      ::ml_drift::Tensor<::ml_drift::BHWDC, ::ml_drift::DataType::kFloat32>>(
       &attr.param);
-  ASSERT_TRUE(t);
-  EXPECT_EQ(t->shape, ::ml_drift::BHWC(4, 1, 1, 1));
-  EXPECT_THAT(t->data, ElementsAre(0.0f, 1.0f, 2.0f, 3.0f));
+  ASSERT_NE(tensor, nullptr);
+  EXPECT_EQ(tensor->shape, expected_shape);
+  EXPECT_THAT(tensor->data, ElementsAreArray(data, count));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ConstantInput1DOutputUsesBatchAxis) {
+  ExpectBatchBroadcastConstant({1}, {4}, ::ml_drift::BHWDC(4, 1, 1, 1, 1));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     RowBroadcastOverConstantBatch) {
+  ExpectBatchBroadcastConstant({1, 16}, {85, 16},
+                               ::ml_drift::BHWDC(85, 1, 1, 1, 16));
+}
+
+TEST(ArithmeticBinaryElementwiseOperationParserTest,
+     ScalarBroadcastOverConstantBatch) {
+  ExpectBatchBroadcastConstant({}, {4}, ::ml_drift::BHWDC(4, 1, 1, 1, 1));
 }
 
 TEST(ArithmeticBinaryElementwiseOperationParserTest,
