@@ -1391,6 +1391,155 @@ TEST_F(BlockwiseV2Int2WeightsTest, RowsNotAlignedToBytesSumUnpackedWeights) {
               ElementsAre(6, -12, -6, 0));
 }
 
+class AffineWebGpuWeightsTest : public testing::Test {
+ protected:
+  class RecordingWeightsManager : public WeightsManager {
+   public:
+    int SumRequests() const {
+      return std::count_if(weights_conversion_requests_.begin(),
+                           weights_conversion_requests_.end(),
+                           [](const WeightsConversionRequest& request) {
+                             return request.dst_weights_type ==
+                                    TargetWeightsType::kWeightsSumI;
+                           });
+    }
+  };
+
+  void SetUp() override {
+    gpu_info_.gpu_api = GpuApi::kWebGpu;
+    gpu_info_.nvidia_info.architecture = NvidiaArchitecture::kAmpere;
+    if (!gpu_info_.SupportsAcceleratedDp4a()) {
+      GTEST_SKIP() << "WebGPU dp4a is disabled on this platform";
+    }
+    std::fill_n(scales_->data, 4, 1.0f);
+    quant_.scale = scales_.get();
+    quant_.zero_point = zero_points_.array;
+    tensor_.quantization = {kTfLiteAffineQuantization, &quant_};
+    context_.tensors = &tensor_;
+    context_.tensors_size = 1;
+  }
+
+  void Register(int tokens, const CreateGpuModelInfo& info,
+                SerializationWeightCache* cache = nullptr) {
+    auto g = BuildBatchedFcGraph(OHWI(4, 1, 1, 8),
+                                 OperationType::kFullyConnectedInt8);
+    g.input->tensor.shape.w = tokens;
+    g.output->tensor.shape.w = tokens;
+    auto create = [](TensorDescriptor& td, size_t,
+                     ::litert::ml_drift::ReleaseDataCallback,
+                     std::unique_ptr<GpuSpatialTensor>& out) {
+      out = std::make_unique<FakeGpuSpatialTensor>(td);
+      return absl::OkStatus();
+    };
+    auto bind = [this](const ::litert::ml_drift::SharedTfliteTensor&,
+                       TfLiteTensor& tensor) {
+      tensor.data.int8 = bound_data_;
+      tensor.allocation_type = kTfLiteCustom;
+      return absl::OkStatus();
+    };
+    SharedMemoryManager manager(
+        gpu_info_, info, std::make_unique<GraphFloat32Adapter>(g.graph), create,
+        &context_, weights_map_, params_map_,
+        /*has_prepacked_tflite_tensors=*/false, cache, false, false, false,
+        nullptr, bind, nullptr,
+        [](int) -> absl::StatusOr<uint32_t> { return 42u; });
+    auto conversions = std::make_shared<RecordingWeightsManager>();
+    manager.SetWeightsManager(conversions);
+    absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+    ASSERT_OK(manager.RegisterExternalConstantTensors(
+        g.weights->id, {.tflite_tensor_id = 0, .global_id = 7}, ext));
+    sum_requests_ = conversions->SumRequests();
+    const auto inputs = g.graph.FindInputs(g.fc_node->id);
+    sum_id_ = weights_map_.at(7).weights_sum_i_global_tensor_id;
+    if (sum_id_) {
+      ASSERT_THAT(inputs, SizeIs(5));
+      EXPECT_EQ(ext.at(inputs.back()->id).value, *sum_id_);
+    } else {
+      EXPECT_THAT(inputs, SizeIs(4));
+    }
+  }
+
+  GpuInfo gpu_info_ = MakeDefaultGpuInfo();
+  int8_t weights_[32] = {1, 2, 3};
+  int8_t* bound_data_ = weights_;
+  IntArrayGuard dims_{4, 8};
+  IntArrayGuard zero_points_{0, 0, 0, 0};
+  std::unique_ptr<TfLiteFloatArray, decltype(&TfLiteFloatArrayFree)> scales_{
+      TfLiteFloatArrayCreate(4), &TfLiteFloatArrayFree};
+  TfLiteAffineQuantization quant_ = {};
+  TfLiteTensor tensor_ =
+      MakeConstTensor(kTfLiteInt8, dims_.array, nullptr, sizeof(weights_));
+  TfLiteContext context_ = {};
+  ValueIdToSharedTensorMap weights_map_;
+  ValueIdToSharedTensorMap params_map_;
+  std::optional<uint32_t> sum_id_;
+  int sum_requests_ = 0;
+};
+
+TEST_F(AffineWebGpuWeightsTest, MappedWeightPreparesSumOnFirstSignature) {
+  for (int tokens : {1, 128}) {
+    SCOPED_TRACE(tokens);
+    weights_map_.clear();
+    params_map_.clear();
+    Register(tokens, MakeCreateInfo());
+    EXPECT_TRUE(sum_id_.has_value());
+    EXPECT_EQ(sum_requests_, 1);
+  }
+}
+
+TEST_F(AffineWebGpuWeightsTest, StreamedWeightSkipsSumAcrossSignatures) {
+  for (uintptr_t address : {0, 42}) {
+    SCOPED_TRACE(address);
+    weights_map_.clear();
+    params_map_.clear();
+    bound_data_ = reinterpret_cast<int8_t*>(address);
+    for (int i = 0; i < 2; ++i) {
+      Register(/*tokens=*/128, MakeCreateInfo());
+      EXPECT_FALSE(sum_id_.has_value());
+      EXPECT_EQ(sum_requests_, 0);
+    }
+  }
+}
+
+TEST_F(AffineWebGpuWeightsTest, LaterSignatureRestoresSumInsteadOfConverting) {
+  auto decode = MakeCreateInfo();
+  decode.hints.Add(ModelHints::kDisallow8bitConvs);
+  const std::string dir = ::testing::TempDir();
+  const std::string token = "affine_webgpu_late_sum";
+  constexpr uint64_t kModelId = 17;
+  TensorDescriptor sum(DataType::kInt32, TensorStorageType::kBuffer,
+                       Layout::kLinear);
+  sum.SetBHWCShape(BHWC(1, 1, 1, 4));
+  const int32_t values[] = {6, 0, 0, 0};
+  sum.UploadData(values);
+  {
+    SerializationWeightCache cache;
+    ASSERT_OK(cache.StartBuild(dir, token, kModelId));
+    Register(/*tokens=*/1, decode, &cache);
+    ASSERT_FALSE(sum_id_.has_value());
+    Register(/*tokens=*/128, MakeCreateInfo(), &cache);
+    ASSERT_TRUE(sum_id_.has_value());
+    EXPECT_EQ(sum_requests_, 1);
+    // Stand in for the delegate writing the GPU conversion result.
+    ASSERT_OK(
+        cache.Insert(*sum_id_, /*is_quantization_param_tensor=*/true, sum));
+    ASSERT_OK(cache.StopBuild());
+  }
+  weights_map_.clear();
+  params_map_.clear();
+  SerializationWeightCache cache;
+  ASSERT_OK(cache.Load(dir, token, kModelId));
+  Register(/*tokens=*/1, decode, &cache);
+  ASSERT_FALSE(sum_id_.has_value());
+  Register(/*tokens=*/128, MakeCreateInfo(), &cache);
+  ASSERT_TRUE(sum_id_.has_value());
+  EXPECT_EQ(sum_requests_, 0);
+  ASSERT_TRUE(params_map_.contains(*sum_id_));
+  ASSERT_NE(params_map_.at(*sum_id_).weights, nullptr);
+  EXPECT_THAT(CopyTensorData(*params_map_.at(*sum_id_).weights),
+              ::testing::ElementsAreArray(sum.GetData()));
+}
+
 TEST(SharedMemoryManagerHostTest, IncompatibleDequantForcedModesDoNotAlias) {
   int8_t weights_data[8] = {1, -2, 3, -4, 5, -6, 7, -8};
   IntArrayGuard w_dims{2, 4};
