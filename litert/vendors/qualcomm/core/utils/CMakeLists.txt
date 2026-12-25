@@ -45,6 +45,8 @@ target_link_libraries(qnn_miscs
     PUBLIC
         absl::span
     PRIVATE
+        absl::crc32c
+        absl::string_view
         qnn_log
         qnn_soc_table
 )

@@ -919,5 +919,16 @@ TEST(QualcommOptionsFromFlagsTest, HtpContextInitAcceleration) {
   absl::SetFlag(&FLAGS_qualcomm_htp_context_init_acceleration, false);
 }
 
+TEST(QualcommOptionsFromFlagsTest, HtpConcurrentDeserializationPatchDir) {
+  absl::SetFlag(&FLAGS_qualcomm_htp_concurrent_deserialization_patch_dir,
+                std::string("context.patch"));
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetHtpConcurrentDeserializationPatchDir(),
+            "context.patch");
+  absl::SetFlag(&FLAGS_qualcomm_htp_concurrent_deserialization_patch_dir,
+                std::string());
+}
 }  // namespace
 }  // namespace litert::qualcomm
