@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -32,6 +33,7 @@
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
@@ -47,6 +49,7 @@
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_utils.h"
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api.h"
 #include "litert/vendors/google_tensor/dispatch/sb_api_features.h"
 
@@ -292,6 +295,36 @@ LiteRtStatus LiteRtDispatchDeviceContextT::RegisterTensorBuffer(
       break;
     }
 #endif
+    case kLiteRtTensorBufferTypeGoogleTensorBuffer: {
+#if LITERT_HAS_DMABUF_SUPPORT
+      HwMemoryHandle hw_memory_handle = nullptr;
+      LITERT_RETURN_IF_ERROR(
+          runtime_context_->get_tensor_buffer_custom_tensor_buffer_handle(
+              tensor_buffer, &hw_memory_handle));
+      std::shared_ptr<gt::GoogleTensorBufferCoherencyState> buffer_state =
+          gt::LookupGoogleTensorBufferState(hw_memory_handle);
+      const int dmabuf_fd = gt::GetGoogleTensorBufferStateFd(buffer_state);
+      if (buffer_state == nullptr || dmabuf_fd < 0) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Invalid GoogleTensor buffer handle (fd=%d) on tensor "
+                   "buffer 0x%p",
+                   dmabuf_fd, tensor_buffer);
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      GT_LOG_RETURN_IF_SB_ERROR(
+          thrRegisterBufferDmaBufWithOffset(
+              thr_context_, dmabuf_fd, tensor_buffer_offset,
+              offset_adjusted_size, &tensor_buffer_handle),
+          "Failed to register GoogleTensor dma-buf with SB");
+      {
+        absl::MutexLock lock(google_tensor_buffers_mu_);
+        google_tensor_buffers_[tensor_buffer_handle] = std::move(buffer_state);
+      }
+      break;
+#else
+      return kLiteRtStatusErrorUnsupported;
+#endif  // LITERT_HAS_DMABUF_SUPPORT
+    }
     case kLiteRtTensorBufferTypeHostMemory: {
       void* host_memory_addr;
       LITERT_RETURN_IF_ERROR(runtime_context_->get_tensor_buffer_host_memory(
@@ -317,8 +350,20 @@ LiteRtStatus LiteRtDispatchDeviceContextT::UnregisterTensorBuffer(
   GT_LOG_RETURN_IF_SB_ERROR(
       thrUnregisterBuffer(thr_context_, tensor_buffer_handle),
       "Failed to unregister buffer %" PRIu64 " from SB", tensor_buffer_handle);
+  {
+    absl::MutexLock lock(google_tensor_buffers_mu_);
+    google_tensor_buffers_.erase(tensor_buffer_handle);
+  }
 
   return kLiteRtStatusOk;
+}
+
+std::shared_ptr<gt::GoogleTensorBufferCoherencyState>
+LiteRtDispatchDeviceContextT::GetGoogleTensorBufferState(
+    LiteRtTensorBufferHandle handle) const {
+  absl::MutexLock lock(google_tensor_buffers_mu_);
+  auto it = google_tensor_buffers_.find(handle);
+  return it != google_tensor_buffers_.end() ? it->second : nullptr;
 }
 
 LiteRtStatus LiteRtDispatchDeviceContextT::LoadExecutable(
