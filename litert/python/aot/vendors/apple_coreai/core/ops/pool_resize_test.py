@@ -14,6 +14,7 @@
 
 """Compile-and-run tests for ops.pool_resize, through the default IR passes."""
 
+import re
 from typing import Any
 
 from absl.testing import parameterized
@@ -159,6 +160,8 @@ def _resize_nearest_cases():
   for label, in_hw, size in (
       ("up_2x_integer", (3, 4), (6, 8)),
       ("up_3x2_integer", (2, 3), (6, 6)),
+      ("up_height_only_integer", (2, 3), (6, 3)),
+      ("up_width_only_integer", (2, 3), (2, 9)),
       ("up_fractional", (3, 3), (7, 5)),
       ("up_single_axis_fractional", (3, 4), (3, 7)),
       ("down", (6, 5), (3, 2)),
@@ -628,6 +631,21 @@ class PoolResizeTest(op_test_harness.OpTestCase, parameterized.TestCase):
     self.assert_outputs_close(
         outputs, {"y": test_util.resize_nearest_nhwc(codes, (4, 6))}
     )
+
+  @parameterized.named_parameters(
+      ("both_axes", (2, 3), (6, 6)),
+      ("height_only", (2, 3), (6, 3)),
+      ("width_only", (2, 3), (2, 9)),
+  )
+  def test_resize_nearest_integer_repeat_stays_rank_le_5(self, in_hw, size):
+    x = test_util.rng().uniform(-4, 4, (1, *in_hw, 2)).astype(np.float32)
+    expected = test_util.resize_nearest_nhwc(x, size)
+    model = _resize_model("RESIZE_NEAREST_NEIGHBOR", x.shape, size)
+    compiled = self.compile_model(model, _REGISTRY, transforms=_TRANSFORMS)
+    for tensor_spec in re.findall(r"tensor<([^>]+)>", compiled.module_text):
+      self.assertLessEqual(tensor_spec.count("x"), 5, tensor_spec)
+    outputs = op_test_harness.run_graph(compiled, [x])
+    self.assert_outputs_close(outputs, {"y": expected})
 
   def test_resize_nearest_rejects_both_coordinate_flags(self):
     model = _resize_model(
