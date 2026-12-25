@@ -295,6 +295,36 @@ pytype_strict_contrib_test(
 )
 
 py_library(
+    name = "partition",
+    srcs = ["partition.py"],
+    # copybara:uncomment type_checking = True,
+    deps = [
+        "//litert/python/litert_model",
+        # copybara:uncomment "//third_party/py/flatbuffers",
+        "//tflite/python:schema_py",
+    ],
+)
+
+pytype_strict_contrib_test(
+    name = "partition_test",
+    srcs = ["partition_test.py"],
+    target_compatible_with = _TEST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":compiler",
+        ":options",
+        ":partition",
+        "//litert/python/aot/core:aot_types",
+        "//litert/python/aot/vendors/apple_coreai/core/testing:op_test_harness",
+        "//litert/python/aot/vendors/apple_coreai/core/testing:tflite_model_builder",
+        "//litert/python/litert_model",
+        "//litert/python/litert_wrapper/compiled_model_wrapper:compiled_model",
+        "//tflite/python:schema_py",
+        "//third_party/py/numpy",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_library(
     name = "compiler",
     srcs = ["compiler.py"],
     # copybara:uncomment type_checking = True,
@@ -307,6 +337,7 @@ py_library(
         ":coreai_adapter",
         ":lowering",
         ":options",
+        ":partition",
         ":pipeline",
         ":registry",
         "//litert/python/aot/core:aot_types",
@@ -318,6 +349,8 @@ py_library(
         "//litert/vendors/apple_coreai/tools:aimodel_device_compiler",
         "//litert/vendors/apple_coreai/tools:aimodel_manifest",
         "//litert/vendors/apple_coreai/tools:lcai_writer",
+        "//tflite/python:schema_py",
+        "//third_party/py/numpy",
     ],
 )
 

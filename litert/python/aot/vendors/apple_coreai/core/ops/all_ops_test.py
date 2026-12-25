@@ -76,13 +76,15 @@ _EXPECTED = {
     # shape
     "RESHAPE": ("shape", OP, (), (), (), False, False),
     "TRANSPOSE": ("shape", OP, (1,), (), (), False, True),
-    "SLICE": ("shape", AX, (1, 2), (), (), False, False),
+    "SLICE": ("shape", AX, (2,), (1,), (), False, False),
+    "STRIDED_SLICE": ("shape", AX, (1, 2, 3), (), (), False, False),
     "CONCATENATION": ("shape", AX, (), (), (), False, False),
     "PACK": ("shape", OP, (), (), (), False, False),
     "UNPACK": ("shape", OP, (), (), (), False, False),
     "PAD": ("shape", AX, (1,), (), (), False, False),
     "PADV2": ("shape", AX, (1, 2), (), (), False, False),
     "BROADCAST_TO": ("shape", OP, (1,), (), (), False, False),
+    "GATHER": ("shape", AX, (), (1,), (), False, False),
     "GATHER_ND": ("shape", OP, (), (1,), (), False, False),
     "EMBEDDING_LOOKUP": ("shape", OP, (), (0,), (), False, False),
     "DYNAMIC_UPDATE_SLICE": ("shape", OP, (), (2,), (), False, False),
@@ -135,7 +137,7 @@ class AllOpsTest(googletest.TestCase):
 
   def test_complete_operator_set(self):
     self.assertEqual(set(all_ops.default_registry()), set(_EXPECTED))
-    self.assertLen(all_ops.default_registry(), 79)
+    self.assertLen(all_ops.default_registry(), 81)
 
   def test_every_trait(self):
     families = {}

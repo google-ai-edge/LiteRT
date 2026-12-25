@@ -366,18 +366,48 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
     outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
     self.assert_outputs_close(outputs, {"y": expected})
 
-  def test_slice_rejects_dynamic_bounds(self):
+  def test_slice_dynamic_begin(self):
+    x = np.arange(2 * 5 * 3, dtype=np.float32).reshape(2, 5, 3)
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", x.shape)
+    begin_t = builder.add_input("begin", (3,), ElementType.INT32)
+    size_t = builder.add_constant("size", np.array([2, 2, 3], dtype=np.int32))
+    y = builder.add_output("y", (2, 2, 3))
+    builder.add_operator("SLICE", [x_t, begin_t, size_t], [y])
+    begin_val = np.array([0, 2, 0], dtype=np.int32)
+    outputs = self.compile_and_run(
+        builder.to_bytes(), _REGISTRY, [x, begin_val]
+    )
+    self.assert_outputs_close(outputs, {"y": x[:, 2:4, :]})
+
+  def test_slice_dynamic_begin_rank1_int32(self):
+    x = np.arange(32, dtype=np.int32) + 100
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (32,), ElementType.INT32)
+    begin_t = builder.add_input("begin", (1,), ElementType.INT16)
+    size_t = builder.add_constant("size", np.array([1], dtype=np.int32))
+    y = builder.add_output("y", (1,), ElementType.INT32)
+    builder.add_operator("SLICE", [x_t, begin_t, size_t], [y])
+    outputs = self.compile_and_run(
+        builder.to_bytes(),
+        _REGISTRY,
+        [x, np.array([7], dtype=np.int16)],
+        infer_shapes=False,
+    )
+    self.assert_outputs_close(outputs, {"y": np.array([107], dtype=np.int32)})
+
+  def test_slice_rejects_dynamic_size(self):
     builder = ModelBuilder()
     x = builder.add_input("x", (4,))
-    begin = builder.add_input("begin", (1,), ElementType.INT32)
-    size = builder.add_constant("size", np.array([2], dtype=np.int32))
+    begin = builder.add_constant("begin", np.array([1], dtype=np.int32))
+    size = builder.add_input("size", (1,), ElementType.INT32)
     y = builder.add_output("y", (2,))
     builder.add_operator("SLICE", [x, begin, size], [y])
     self.assert_lowering_fails(
         builder.build(),
         _REGISTRY,
         ValueError,
-        r"\(SLICE\) .* input 1 \(tensor 1 \('begin'\)\) must be a constant",
+        r"\(SLICE\) .* input 2 \(tensor 2 \('size'\)\) must be a constant",
         infer_shapes=False,
     )
 
@@ -409,6 +439,67 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
         _REGISTRY,
         ValueError,
         r"SLICE: begin \[3\] and size \[2\] are out of range",
+        infer_shapes=False,
+    )
+
+  # ---------------------------------------------------- STRIDED_SLICE
+
+  def test_strided_slice_with_strides_and_masks(self):
+    x = _values((2, 6, 4), np.float32)
+    options = schema_fb.StridedSliceOptionsT()
+    options.beginMask = 1  # axis 0: start from 0
+    options.endMask = 4  # axis 2: end at dim
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 6, 4))
+    begin = builder.add_constant("begin", np.array([99, 1, 1], dtype=np.int32))
+    end = builder.add_constant("end", np.array([2, 6, 99], dtype=np.int32))
+    strides = builder.add_constant(
+        "strides", np.array([1, 2, 1], dtype=np.int32)
+    )
+    y = builder.add_output("y", (2, 3, 3))
+    builder.add_operator(
+        "STRIDED_SLICE", [x_t, begin, end, strides], [y], options
+    )
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    self.assert_outputs_close(outputs, {"y": x[:2, 1:6:2, 1:]})
+
+  def test_strided_slice_with_shrink_and_new_axis(self):
+    x = _values((3, 4), np.float32)
+    options = schema_fb.StridedSliceOptionsT()
+    options.shrinkAxisMask = 1  # shrink axis 0 at index 1
+    options.newAxisMask = 2  # insert new axis after shrunk axis 0
+    options.beginMask = 4
+    options.endMask = 4
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (3, 4))
+    begin = builder.add_constant("begin", np.array([1, 0, 0], dtype=np.int32))
+    end = builder.add_constant("end", np.array([2, 0, 4], dtype=np.int32))
+    strides = builder.add_constant(
+        "strides", np.array([1, 1, 1], dtype=np.int32)
+    )
+    y = builder.add_output("y", (1, 4))
+    builder.add_operator(
+        "STRIDED_SLICE", [x_t, begin, end, strides], [y], options
+    )
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    self.assert_outputs_close(outputs, {"y": x[1, np.newaxis, :]})
+
+  def test_strided_slice_rejects_negative_stride(self):
+    options = schema_fb.StridedSliceOptionsT()
+    builder = ModelBuilder()
+    x = builder.add_input("x", (4,))
+    begin = builder.add_constant("begin", np.array([3], dtype=np.int32))
+    end = builder.add_constant("end", np.array([0], dtype=np.int32))
+    strides = builder.add_constant("strides", np.array([-1], dtype=np.int32))
+    y = builder.add_output("y", (3,))
+    builder.add_operator(
+        "STRIDED_SLICE", [x, begin, end, strides], [y], options
+    )
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        UnsupportedConfigurationError,
+        "STRIDED_SLICE: negative stride -1",
         infer_shapes=False,
     )
 
@@ -503,6 +594,17 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
         {"y": expected.astype(np.int8)},
         tolerance=op_test_harness.QUANTIZED_TOLERANCE,
     )
+
+  def test_concatenation_tree_splits_wide_inputs(self):
+    arrays = [np.full((2, 1, 4), float(i), dtype=np.float32) for i in range(18)]
+    builder = ModelBuilder()
+    inputs = [builder.add_input(f"x{i}", (2, 1, 4)) for i in range(18)]
+    y = builder.add_output("y", (2, 18, 4))
+    options = schema_fb.ConcatenationOptionsT()
+    options.axis = 1
+    builder.add_operator("CONCATENATION", inputs, [y], options)
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, arrays)
+    self.assert_outputs_close(outputs, {"y": np.concatenate(arrays, axis=1)})
 
   def test_concatenation_rejects_integer_activation(self):
     builder = ModelBuilder()
@@ -1282,6 +1384,155 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
     expected[1, 1:3] = [-1, -2]
     self.assert_outputs_close(outputs, {"y": expected})
 
+  def test_dynamic_update_slice_single_index_uses_where(self):
+    operand = np.zeros((2, 6, 4), dtype=np.float32)
+    update = np.arange(8, dtype=np.float32).reshape(2, 1, 4) + 1
+    builder = ModelBuilder()
+    inputs = [
+        builder.add_input("operand", (2, 6, 4)),
+        builder.add_input("update", (2, 1, 4)),
+        builder.add_input("start", (3,), ElementType.INT32),
+    ]
+    y = builder.add_output("y", (2, 6, 4))
+    builder.add_operator("DYNAMIC_UPDATE_SLICE", inputs, [y])
+    compiled = self.compile_model(builder.to_bytes(), _REGISTRY)
+    self.assertNotIn("slice_update", compiled.module_text)
+    self.assertIn("broadcasting_where", compiled.module_text)
+    outputs = op_test_harness.run_graph(
+        compiled, [operand, update, np.array([0, 4, 0], dtype=np.int32)]
+    )
+    expected = operand.copy()
+    expected[:, 4:5, :] = update
+    self.assert_outputs_close(outputs, {"y": expected})
+
+  def test_dynamic_update_slice_single_index_fp16_avoids_int16(self):
+    operand = np.zeros((2, 6, 4), dtype=np.float16)
+    update = (np.arange(8, dtype=np.float16) + 1).reshape(2, 1, 4)
+    builder = ModelBuilder()
+    inputs = [
+        builder.add_input("operand", (2, 6, 4), ElementType.FLOAT16),
+        builder.add_input("update", (2, 1, 4), ElementType.FLOAT16),
+        builder.add_input("start", (3,), ElementType.INT32),
+    ]
+    y = builder.add_output("y", (2, 6, 4), ElementType.FLOAT16)
+    builder.add_operator("DYNAMIC_UPDATE_SLICE", inputs, [y])
+    compiled = self.compile_model(builder.to_bytes(), _REGISTRY)
+    self.assertNotIn("slice_update", compiled.module_text)
+    self.assertNotIn("si16", compiled.module_text)
+    self.assertIn("broadcasting_where", compiled.module_text)
+    outputs = op_test_harness.run_graph(
+        compiled, [operand, update, np.array([0, 4, 0], dtype=np.int32)]
+    )
+    expected = operand.copy()
+    expected[:, 4:5, :] = update
+    self.assert_outputs_close(outputs, {"y": expected})
+
+  @parameterized.named_parameters(
+      ("in_range", (2, 6, 4), (2, 1, 4), [0.0, 4.0, 0.0]),
+      ("clamped_negative", (2, 6, 4), (2, 1, 4), [0.0, -3.0, 0.0]),
+      ("clamped_high", (2, 6, 4), (2, 1, 4), [0.0, 99.0, 0.0]),
+      ("multi_axis_in_range", (4, 6, 3), (1, 1, 3), [2.0, 4.0, 0.0]),
+      ("multi_axis_clamped", (4, 6, 3), (1, 1, 3), [10.0, -2.0, 0.0]),
+      ("boundary_dim_2048", (1, 2048, 2), (1, 1, 2), [0.0, 2047.0, 0.0]),
+  )
+  def test_dynamic_update_slice_fp16_start(
+      self, operand_shape, update_shape, start
+  ):
+    operand = np.zeros(operand_shape, dtype=np.float16)
+    update = (
+        np.arange(int(np.prod(update_shape)), dtype=np.float16) + 1
+    ).reshape(update_shape)
+    rank = len(operand_shape)
+    builder = ModelBuilder()
+    inputs = [
+        builder.add_input("operand", operand_shape, ElementType.FLOAT16),
+        builder.add_input("update", update_shape, ElementType.FLOAT16),
+        builder.add_input("start", (rank,), ElementType.FLOAT16),
+    ]
+    y = builder.add_output("y", operand_shape, ElementType.FLOAT16)
+    builder.add_operator("DYNAMIC_UPDATE_SLICE", inputs, [y])
+    compiled = self.compile_model(builder.to_bytes(), _REGISTRY)
+    self.assertNotIn("slice_update", compiled.module_text)
+    self.assertIn("broadcasting_where", compiled.module_text)
+    outputs = op_test_harness.run_graph(
+        compiled, [operand, update, np.array(start, dtype=np.float16)]
+    )
+    expected = operand.copy()
+    slices = tuple(
+        slice(
+            int(np.clip(s, 0, n - u)),
+            int(np.clip(s, 0, n - u)) + u,
+        )
+        for s, u, n in zip(start, update_shape, operand_shape)
+    )
+    expected[slices] = update
+    self.assert_outputs_close(outputs, {"y": expected})
+
+  @parameterized.named_parameters(
+      ("fp32_operand", (2, 6, 4), (2, 1, 4), ElementType.FLOAT32),
+      ("dim_over_2048", (1, 2049, 2), (1, 1, 2), ElementType.FLOAT16),
+      ("multi_element_update", (2, 6, 4), (2, 2, 4), ElementType.FLOAT16),
+  )
+  def test_dynamic_update_slice_fp16_start_rejects_unsupported(
+      self, operand_shape, update_shape, elem_type
+  ):
+    builder = ModelBuilder()
+    inputs = [
+        builder.add_input("operand", operand_shape, elem_type),
+        builder.add_input("update", update_shape, elem_type),
+        builder.add_input("start", (len(operand_shape),), ElementType.FLOAT16),
+    ]
+    y = builder.add_output("y", operand_shape, elem_type)
+    builder.add_operator("DYNAMIC_UPDATE_SLICE", inputs, [y])
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        r"DYNAMIC_UPDATE_SLICE: start_indices must be an integer vector",
+        infer_shapes=False,
+    )
+
+  @parameterized.named_parameters(
+      ("start_zero", 0, False),
+      ("middle", 3, False),
+      ("end", 5, False),
+      ("clamped_high", 99, False),
+      ("packed_start_zero", 0, True),
+      ("packed_middle", 2, True),
+  )
+  def test_dynamic_update_slice_static_single_axis_uses_concat(
+      self, start_pos, via_pack
+  ):
+    operand = np.arange(48, dtype=np.float32).reshape(2, 6, 4)
+    update = np.arange(8, dtype=np.float32).reshape(2, 1, 4) + 100.0
+    builder = ModelBuilder()
+    op_in = builder.add_input("operand", (2, 6, 4))
+    upd_in = builder.add_input("update", (2, 1, 4))
+    if via_pack:
+      c0 = builder.add_constant("c0", np.array(0, dtype=np.int32))
+      c1 = builder.add_constant("c1", np.array(start_pos, dtype=np.int32))
+      c2 = builder.add_constant("c2", np.array(0, dtype=np.int32))
+      start = builder.add_tensor("start", (3,), ElementType.INT32)
+      pack_opts = schema_fb.PackOptionsT()
+      pack_opts.valuesCount = 3
+      pack_opts.axis = 0
+      builder.add_operator("PACK", [c0, c1, c2], [start], pack_opts)
+    else:
+      start = builder.add_constant(
+          "start", np.array([0, start_pos, 0], dtype=np.int32)
+      )
+    y = builder.add_output("y", (2, 6, 4))
+    builder.add_operator("DYNAMIC_UPDATE_SLICE", [op_in, upd_in, start], [y])
+    compiled = self.compile_model(builder.to_bytes(), _REGISTRY)
+    self.assertNotIn("slice_update", compiled.module_text)
+    self.assertNotIn("broadcasting_where", compiled.module_text)
+    self.assertIn("coreai.concat", compiled.module_text)
+    outputs = op_test_harness.run_graph(compiled, [operand, update])
+    clamped = int(np.clip(start_pos, 0, 5))
+    expected = operand.copy()
+    expected[:, clamped : clamped + 1, :] = update
+    self.assert_outputs_close(outputs, {"y": expected})
+
   def test_dynamic_update_slice_rejects_oversized_updates(self):
     builder = ModelBuilder()
     inputs = [
@@ -1712,6 +1963,115 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
         infer_shapes=False,
     )
 
+  def test_strided_slice_ellipsis_offset_and_negative_bounds(self):
+    x = _values((2, 3, 4), np.float32)
+    options = schema_fb.StridedSliceOptionsT()
+    options.ellipsisMask = 1
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 3, 4))
+    b_t = builder.add_constant("begin", np.array([0, -3], dtype=np.int32))
+    e_t = builder.add_constant("end", np.array([0, -1], dtype=np.int32))
+    s_t = builder.add_constant("strides", np.array([1, 1], dtype=np.int32))
+    y = builder.add_output("y", (2, 3, 2))
+    builder.add_operator("STRIDED_SLICE", [x_t, b_t, e_t, s_t], [y], options)
+    outputs = self.compile_and_run(
+        builder.to_bytes(), _REGISTRY, [x], infer_shapes=False
+    )
+    self.assert_outputs_close(outputs, {"y": x[..., -3:-1]})
+
+    offset_opts = schema_fb.StridedSliceOptionsT()
+    offset_opts.offset = True
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 3, 4))
+    b_t = builder.add_constant("begin", np.array([0, 1, 1], dtype=np.int32))
+    e_t = builder.add_constant("end", np.array([2, 2, 2], dtype=np.int32))
+    s_t = builder.add_constant("strides", np.array([1, 1, 1], dtype=np.int32))
+    y = builder.add_output("y", (2, 2, 2))
+    builder.add_operator(
+        "STRIDED_SLICE", [x_t, b_t, e_t, s_t], [y], offset_opts
+    )
+    outputs = self.compile_and_run(
+        builder.to_bytes(), _REGISTRY, [x], infer_shapes=False
+    )
+    self.assert_outputs_close(outputs, {"y": x[0:2, 1:3, 1:3]})
+
+  def test_strided_slice_rejects_mismatched_output_shape(self):
+    options = schema_fb.StridedSliceOptionsT()
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    b_t = builder.add_constant("begin", np.array([0, 0], dtype=np.int32))
+    e_t = builder.add_constant("end", np.array([2, 4], dtype=np.int32))
+    s_t = builder.add_constant("strides", np.array([1, 1], dtype=np.int32))
+    y = builder.add_output("y", (4, 2))
+    builder.add_operator("STRIDED_SLICE", [x_t, b_t, e_t, s_t], [y], options)
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        ValueError,
+        r"STRIDED_SLICE: output shape \[4, 2\] does not match expected shape"
+        r" \[2, 4\]",
+        infer_shapes=False,
+    )
+
+  def test_gather_axis0_and_axis1(self):
+    x = _values((3, 4, 2), np.float32)
+    for axis in (0, 1, -1):
+      with self.subTest(axis=axis):
+        norm_axis = axis % 3
+        idx = (
+            np.array([1, 0], dtype=np.int32)
+            if norm_axis == 2
+            else np.array([2, 0], dtype=np.int32)
+        )
+        options = schema_fb.GatherOptionsT()
+        options.axis = axis
+        expected = np.take(x, idx, axis=norm_axis)
+        builder = ModelBuilder()
+        x_t = builder.add_input("x", (3, 4, 2))
+        idx_t = builder.add_input("idx", (2,), ElementType.INT32)
+        y = builder.add_output("y", expected.shape)
+        builder.add_operator("GATHER", [x_t, idx_t], [y], options)
+        outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x, idx])
+        self.assert_outputs_close(outputs, {"y": expected})
+
+  def test_gather_multidim_scalar_and_int64_indices(self):
+    x = _values((2, 4, 3), np.float32)
+    idx_2d = np.array([[3, 1], [0, 2]], dtype=np.int64)
+    options = schema_fb.GatherOptionsT()
+    options.axis = 1
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4, 3))
+    idx_t = builder.add_input("idx", (2, 2), ElementType.INT64)
+    y = builder.add_output("y", (2, 2, 2, 3))
+    builder.add_operator("GATHER", [x_t, idx_t], [y], options)
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x, idx_2d])
+    self.assert_outputs_close(outputs, {"y": np.take(x, idx_2d, axis=1)})
+
+    scalar_idx = np.array(2, dtype=np.int32)
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4, 3))
+    idx_t = builder.add_constant("idx", scalar_idx)
+    y = builder.add_output("y", (2, 3))
+    builder.add_operator("GATHER", [x_t, idx_t], [y], options)
+    outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [x])
+    self.assert_outputs_close(outputs, {"y": np.take(x, scalar_idx, axis=1)})
+
+  def test_gather_rejects_nonzero_batch_dims(self):
+    options = schema_fb.GatherOptionsT()
+    options.batchDims = 1
+    builder = ModelBuilder()
+    x_t = builder.add_input("x", (2, 4))
+    idx_t = builder.add_input("idx", (2, 1), ElementType.INT32)
+    y = builder.add_output("y", (2, 1))
+    builder.add_operator("GATHER", [x_t, idx_t], [y], options)
+    self.assert_lowering_fails(
+        builder.build(),
+        _REGISTRY,
+        UnsupportedConfigurationError,
+        "GATHER: batch_dims=1 is not supported",
+        infer_shapes=False,
+    )
+
   # ---------------------------------------------------------------- registry
 
   def test_registration_traits(self):
@@ -1721,13 +2081,15 @@ class ShapeTest(op_test_harness.OpTestCase, parameterized.TestCase):
     expected = {
         "RESHAPE": (opaque, (), (), False),
         "TRANSPOSE": (opaque, (1,), (), True),
-        "SLICE": (axis, (1, 2), (), False),
+        "SLICE": (axis, (2,), (1,), False),
+        "STRIDED_SLICE": (axis, (1, 2, 3), (), False),
         "CONCATENATION": (axis, (), (), False),
         "PACK": (opaque, (), (), False),
         "UNPACK": (opaque, (), (), False),
         "PAD": (axis, (1,), (), False),
         "PADV2": (axis, (1, 2), (), False),
         "BROADCAST_TO": (opaque, (1,), (), False),
+        "GATHER": (axis, (), (1,), False),
         "GATHER_ND": (opaque, (), (1,), False),
         "EMBEDDING_LOOKUP": (opaque, (), (0,), False),
         "DYNAMIC_UPDATE_SLICE": (opaque, (), (2,), False),

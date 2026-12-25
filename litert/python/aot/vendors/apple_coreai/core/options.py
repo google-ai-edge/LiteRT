@@ -142,7 +142,7 @@ LOWERING_CHOICES: Mapping[str, tuple[str, ...]] = types.MappingProxyType({
     "DEPTH_TO_SPACE": ("primitive", "composite"),
     "FULLY_CONNECTED": ("matmul", "conv"),
     "BATCH_MATMUL": ("matmul", "conv"),
-    "DEQUANTIZE": ("dequantize", "blockwise_shift_scale"),
+    "DEQUANTIZE": ("dequantize", "blockwise_shift_scale", "materialize"),
     "EMBEDDING_LOOKUP": ("auto", "gather", "one_hot"),
     "STABLEHLO_COMPOSITE:odml.rms_norm": (
         "composite",
@@ -197,6 +197,18 @@ class CompilerOptions:
     fp32_outputs: Where float32 output ports of a float16 graph are converted;
       see `Fp32Outputs`.
     compute_unit: Preferred compute unit; see `ComputeUnit`.
+    partition_cpu_ops: When `True`, keeps GPU-fallback ops (`TOPK_V2`,
+      `ARG_MAX`, dynamic `SLICE`, and large `EMBEDDING_LOOKUP` tables) on LiteRT
+      host CPU and outlines contiguous neural-network blocks into shared ANE
+      `DISPATCH_OP` functions. Applies to unfiltered single-subgraph models and
+      requires `io_dtype=PRESERVE` and `io_layout=PRESERVE`.
+    host_cast_fp32_inputs: When `True` under `precision=FP16` and
+      `io_dtype=PRESERVE`, moves `FLOAT32 -> FLOAT16` input casts (including
+      `TRANSPOSE -> CAST`), `BOOL` inputs (reconstructed via `GREATER(inp, 0.5)`
+      inside CoreAI), and eligible `INT32` `DYNAMIC_UPDATE_SLICE`
+      `start_indices` (single-slice FP16 updates on axes `<= 2048`) onto LiteRT
+      host CPU before `DISPATCH_OP`, avoiding CoreAI Metal GPU input-cast
+      passes.
   """
 
   precision: Precision = Precision.PRESERVE
@@ -211,8 +223,19 @@ class CompilerOptions:
   lowerings: Mapping[str, str] = dataclasses.field(default_factory=dict)
   fp32_outputs: Fp32Outputs = Fp32Outputs.HOST_CAST
   compute_unit: ComputeUnit = ComputeUnit.AUTO
+  partition_cpu_ops: bool = False
+  host_cast_fp32_inputs: bool = False
 
   def __post_init__(self):
+    if not isinstance(self.partition_cpu_ops, bool):
+      raise TypeError(
+          f"partition_cpu_ops must be a bool, got {self.partition_cpu_ops!r}."
+      )
+    if not isinstance(self.host_cast_fp32_inputs, bool):
+      raise TypeError(
+          "host_cast_fp32_inputs must be a bool, got"
+          f" {self.host_cast_fp32_inputs!r}."
+      )
     for name, enum_type in _FIELD_ENUMS.items():
       value = getattr(self, name)
       if value is None and name.startswith("source_"):
@@ -236,6 +259,14 @@ class CompilerOptions:
     object.__setattr__(self, "lowerings", types.MappingProxyType(lowerings))
     if self.io_dtype is IoDType.FP16 and self.precision is not Precision.FP16:
       raise ValueError("io_dtype=fp16 requires precision=fp16.")
+    if self.partition_cpu_ops and (
+        self.io_dtype is not IoDType.PRESERVE
+        or self.io_layout is not LayoutPolicy.PRESERVE
+    ):
+      raise ValueError(
+          "partition_cpu_ops=True requires io_dtype=preserve and"
+          " io_layout=preserve."
+      )
 
   def __deepcopy__(self, memo: dict[int, Any]) -> "CompilerOptions":
     # Immutable, and `deepcopy` rejects the `MappingProxyType` of `lowerings`.

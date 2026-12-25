@@ -68,11 +68,14 @@ import pathlib
 import shutil
 import types
 
+import numpy as np
+
 from litert.python.aot.core import aot_types
 from litert.python.aot.vendors.apple_coreai.core import composites
 from litert.python.aot.vendors.apple_coreai.core import coreai_adapter
 from litert.python.aot.vendors.apple_coreai.core import lowering
 from litert.python.aot.vendors.apple_coreai.core import options as options_lib
+from litert.python.aot.vendors.apple_coreai.core import partition
 from litert.python.aot.vendors.apple_coreai.core import pipeline
 from litert.python.aot.vendors.apple_coreai.core import registry as registry_lib
 from litert.python.aot.vendors.apple_coreai.core.ops import all_ops
@@ -83,6 +86,7 @@ from litert.vendors.apple_coreai.schema import lcai_manifest_schema_py_generated
 from litert.vendors.apple_coreai.tools import aimodel_device_compiler
 from litert.vendors.apple_coreai.tools import aimodel_manifest
 from litert.vendors.apple_coreai.tools import lcai_writer
+from tflite.python import schema_py_generated as schema_fb  # pylint: disable=g-direct-tensorflow-import
 
 ASSET_NAME = "model" + coreai_adapter.ASSET_SUFFIX
 """Name of the `.aimodel` bundle created inside `work_dir`."""
@@ -158,12 +162,15 @@ class SubgraphReport:
   Attributes:
     subgraph_index: Index of the compiled subgraph in the output model: its
       source index, minus the decomposition subgraphs pruned before it.
-    function_name: Name of the compiled function (the dispatch op's asset).
-    num_ops: Number of IR operators in the subgraph (after the transforms).
-    num_ops_offloaded: Number of operators compiled into the bundle; equal to
-      `num_ops` (whole-subgraph offload).
+    function_name: Name of the compiled function (the dispatch op's asset), or
+      the first partition's function name when split into multiple partitions.
+    num_ops: Number of IR operators in the subgraph (after the transforms),
+      including any host casts and CPU fallback ops.
+    num_ops_offloaded: Number of operators compiled into the bundle.
     function: The port contract of the compiled function, in dispatch op port
       order.
+    num_partitions_offloaded: Number of offloaded dispatch partitions in the
+      subgraph.
   """
 
   subgraph_index: int
@@ -171,6 +178,7 @@ class SubgraphReport:
   num_ops: int
   num_ops_offloaded: int
   function: LcaiFunction
+  num_partitions_offloaded: int = 1
 
   @property
   def input_names(self) -> tuple[str, ...]:
@@ -188,7 +196,7 @@ class SubgraphReport:
         subgraph_index=self.subgraph_index,
         num_ops_offloaded=self.num_ops_offloaded,
         num_total_ops=self.num_ops,
-        num_partitions_offloaded=1,
+        num_partitions_offloaded=self.num_partitions_offloaded,
     )
 
 
@@ -203,6 +211,9 @@ class CompileReport:
     soc_model: SoC model recorded in the build stamp.
     bytecode_size: Size of the embedded LCAI container in bytes.
     num_composites: Number of distinct composite graphs in the module.
+    partition_functions: When a single subgraph is partitioned into multiple
+      dispatch functions, all `LcaiFunction` contracts stored in the shared
+      container. Empty for whole-subgraph compilation.
   """
 
   subgraphs: tuple[SubgraphReport, ...]
@@ -211,15 +222,18 @@ class CompileReport:
   soc_model: str
   bytecode_size: int
   num_composites: int
+  partition_functions: tuple[LcaiFunction, ...] = ()
 
   @property
   def function_names(self) -> tuple[str, ...]:
-    """Functions of the compiled bundle, in subgraph index order."""
-    return tuple(subgraph.function_name for subgraph in self.subgraphs)
+    """Functions of the compiled bundle, in subgraph or partition order."""
+    return tuple(function.name for function in self.functions)
 
   @property
   def functions(self) -> tuple[LcaiFunction, ...]:
-    """The port contract recorded in the container, in subgraph order."""
+    """The port contract recorded in the container, in container order."""
+    if self.partition_functions:
+      return self.partition_functions
     return tuple(subgraph.function for subgraph in self.subgraphs)
 
   def partition_stats(self) -> aot_types.PartitionStats:
@@ -239,12 +253,22 @@ class CompileReport:
         f" {self.num_composites} composite graph(s)."
     ]
     for subgraph in self.subgraphs:
-      lines.append(
-          f"  subgraph {subgraph.subgraph_index} -> {subgraph.function_name!r}:"
-          f" {subgraph.num_ops_offloaded}/{subgraph.num_ops} operators"
-          f" offloaded; inputs {list(subgraph.input_names)}; outputs"
-          f" {list(subgraph.output_names)}"
-      )
+      if self.partition_functions:
+        names = [function.name for function in self.partition_functions]
+        lines.append(
+            f"  subgraph {subgraph.subgraph_index} -> {names}:"
+            f" {subgraph.num_ops_offloaded}/{subgraph.num_ops} operators"
+            f" offloaded across {subgraph.num_partitions_offloaded}"
+            " partition(s)"
+        )
+      else:
+        lines.append(
+            f"  subgraph {subgraph.subgraph_index} ->"
+            f" {subgraph.function_name!r}:"
+            f" {subgraph.num_ops_offloaded}/{subgraph.num_ops} operators"
+            f" offloaded; inputs {list(subgraph.input_names)}; outputs"
+            f" {list(subgraph.output_names)}"
+        )
     for message in self.warnings:
       lines.append(f"  warning: {message}")
     return "\n".join(lines)
@@ -458,6 +482,55 @@ def compile_model(
   ir_model = load_model(model)
   decomp_indices = _decomposition_subgraph_indices(ir_model)
   ir_model.infer_shapes()
+  if (
+      options.partition_cpu_ops
+      and signatures is None
+      and subgraph_indices is None
+      and len(ir_model.subgraphs) == 1
+  ):
+    inferred_bytes = ir_model.serialize()
+    orig_fb = schema_fb.ModelT.InitFromObj(
+        schema_fb.Model.GetRootAs(inferred_bytes, 0)
+    )
+    plan = partition.plan_ane_partitions(orig_fb)
+    if plan is not None:
+      sub_bytes = partition.build_ane_subgraphs_model(orig_fb, plan)
+      sub_options = dataclasses.replace(options, partition_cpu_ops=False)
+      sub_result = compile_model(
+          sub_bytes,
+          options=sub_options,
+          registry=registry,
+          work_dir=work_dir,
+          transforms=transforms,
+          soc_model=soc_model,
+      )
+      container, host_cast_inputs, host_cast_outputs = (
+          _extract_partition_artifacts(sub_result.model_bytes, orig_fb, plan)
+      )
+      stamp_soc_model = soc_model or SOC_MODEL
+      stitched_bytes = partition.stitch_dispatched_model(
+          orig_fb,
+          plan,
+          container,
+          host_cast_inputs,
+          host_cast_outputs,
+          SOC_MANUFACTURER,
+          stamp_soc_model,
+          BYTECODE_ALIGNMENT,
+      )
+      return CompileResult(
+          model_bytes=stitched_bytes,
+          report=_build_stitched_report(
+              sub_result.report,
+              plan,
+              host_cast_inputs,
+              host_cast_outputs,
+          ),
+          aimodel_path=sub_result.aimodel_path,
+      )
+    # `serialize()` consumes `ir_model`; reload the shape-inferred model.
+    ir_model = load_model(inferred_bytes)
+    decomp_indices = _decomposition_subgraph_indices(ir_model)
   if registry is None:
     registry = all_ops.default_registry()
   if transforms is None:
@@ -473,6 +546,15 @@ def compile_model(
       _decomp_indices=decomp_indices,
   )
   subgraphs = [ir_model.subgraph(unit.subgraph_index) for unit in units]
+  detach_inputs = (
+      options.host_cast_fp32_inputs
+      and options.fp16_activation
+      and options.io_dtype is options_lib.IoDType.PRESERVE
+  )
+  host_input_casts = [
+      _detach_fp32_input_casts(subgraph) if detach_inputs else ()
+      for subgraph in subgraphs
+  ]
   host_casts = [
       _detach_fp32_output_casts(subgraph)
       if options.host_cast_fp32_outputs
@@ -520,18 +602,19 @@ def compile_model(
 
   reports = []
   buffer_id = ir_model.register_buffer(container)
-  for unit, subgraph, function, cast_positions in zip(
-      units, subgraphs, functions, host_casts, strict=True
+  for unit, subgraph, function, in_cast_positions, cast_positions in zip(
+      units, subgraphs, functions, host_input_casts, host_casts, strict=True
   ):
     num_ops = len(subgraph.ops)
     dispatch_op = subgraph.outline_to_dispatch_op()
     ir_model.attach_asset(dispatch_op, buffer_id, unit.function_name)
+    _attach_host_input_casts(subgraph, dispatch_op, in_cast_positions)
     _attach_host_casts(subgraph, cast_positions)
     reports.append(
         SubgraphReport(
             subgraph_index=unit.subgraph_index,
             function_name=unit.function_name,
-            num_ops=num_ops + len(cast_positions),
+            num_ops=num_ops + len(in_cast_positions) + len(cast_positions),
             num_ops_offloaded=num_ops,
             function=function,
         )
@@ -558,6 +641,97 @@ def compile_model(
       ),
       aimodel_path=asset_path,
   )
+
+
+def _build_stitched_report(
+    sub_report: CompileReport,
+    plan: partition.PartitionPlan,
+    host_cast_inputs: Sequence[Sequence[bool]],
+    host_cast_outputs: Sequence[Sequence[bool]],
+) -> CompileReport:
+  """Builds a single-subgraph `CompileReport` for a stitched partition model."""
+  num_ops_offloaded = sum(sg.num_ops_offloaded for sg in sub_report.subgraphs)
+  num_host_casts = sum(
+      sum(flags) for flags in host_cast_inputs
+  ) + sum(sum(flags) for flags in host_cast_outputs)
+  num_total_ops = (
+      num_ops_offloaded + num_host_casts + len(plan.cpu_op_indices)
+  )
+  stitched_subgraph = SubgraphReport(
+      subgraph_index=MAIN_SUBGRAPH_INDEX,
+      function_name=sub_report.subgraphs[0].function_name,
+      num_ops=num_total_ops,
+      num_ops_offloaded=num_ops_offloaded,
+      function=sub_report.subgraphs[0].function,
+      num_partitions_offloaded=len(plan.ane_clusters),
+  )
+  return CompileReport(
+      subgraphs=(stitched_subgraph,),
+      warnings=sub_report.warnings,
+      soc_manufacturer=sub_report.soc_manufacturer,
+      soc_model=sub_report.soc_model,
+      bytecode_size=sub_report.bytecode_size,
+      num_composites=sub_report.num_composites,
+      partition_functions=sub_report.functions,
+  )
+
+
+def _extract_partition_artifacts(
+    compiled_sub_bytes: bytes,
+    orig_fb: schema_fb.ModelT,
+    plan: partition.PartitionPlan,
+) -> tuple[bytes, list[list[bool]], list[list[bool]]]:
+  """Extracts the shared LCAI container and per-cluster host-cast flags."""
+  sub_ir = ir.Model.load_from_bytes(compiled_sub_bytes)
+  orig_tensors = orig_fb.subgraphs[0].tensors or []
+  container: bytes | None = None
+  host_cast_inputs: list[list[bool]] = []
+  host_cast_outputs: list[list[bool]] = []
+  for sg_idx, cluster in enumerate(plan.ane_clusters):
+    sub_sg = sub_ir.subgraph(sg_idx)
+    dispatch_ops = [op for op in sub_sg.ops if op.is_dispatch_op]
+    if len(dispatch_ops) != 1:
+      raise RuntimeError(
+          f"Expected 1 DISPATCH_OP in subgraph {sg_idx}, got"
+          f" {len(dispatch_ops)}."
+      )
+    disp_op = dispatch_ops[0]
+    if container is None:
+      opts = disp_op.dispatch_options()
+      if opts is None:
+        raise RuntimeError("Compiled partition DISPATCH_OP has no LCAI asset.")
+      container = compiled_sub_bytes[
+          opts.bytecode_offset : opts.bytecode_offset + opts.bytecode_size
+      ]
+    in_flags: list[bool] = []
+    for disp_in, orig_in_idx in zip(
+        disp_op.inputs, cluster.input_tensors, strict=True
+    ):
+      orig_type = int(orig_tensors[orig_in_idx].type)
+      needs_cast = (
+          disp_in.element_type == ir.ElementType.FLOAT16
+          and orig_type in (
+              schema_fb.TensorType.FLOAT32,
+              schema_fb.TensorType.INT32,
+              schema_fb.TensorType.BOOL,
+          )
+      )
+      in_flags.append(needs_cast)
+    host_cast_inputs.append(in_flags)
+    out_flags: list[bool] = []
+    for disp_out, orig_out_idx in zip(
+        disp_op.outputs, cluster.output_tensors, strict=True
+    ):
+      orig_type = int(orig_tensors[orig_out_idx].type)
+      needs_cast = (
+          disp_out.element_type == ir.ElementType.FLOAT16
+          and orig_type == schema_fb.TensorType.FLOAT32
+      )
+      out_flags.append(needs_cast)
+    host_cast_outputs.append(out_flags)
+  if container is None:
+    raise RuntimeError("No LCAI container extracted from compiled partitions.")
+  return container, host_cast_inputs, host_cast_outputs
 
 
 def specialize_dispatch_model(
@@ -658,6 +832,177 @@ def _compile_for_device(
       aimodel_path, bundle_path, soc_model, compute_unit=compute_unit
   )
   return lcai_writer.write_lcai_container(bundle_path, functions)
+
+
+def _is_detachable_fp32_to_fp16_cast(op: ir.Op) -> bool:
+  return (
+      op.code == ir.OpCode.CAST
+      and len(op.inputs) == 1
+      and len(op.outputs) == 1
+      and op.outputs[0].element_type == ir.ElementType.FLOAT16
+      and not op.outputs[0].is_subgraph_output
+  )
+
+
+def _is_fp16_compatible_dus_start(inp: ir.Tensor) -> bool:
+  """Whether `inp` is an `INT32` `DYNAMIC_UPDATE_SLICE` index exact in FP16."""
+  if inp.element_type != ir.ElementType.INT32 or inp.is_subgraph_output:
+    return False
+  users = list(inp.users)
+  if not users:
+    return False
+  for op, pos in users:
+    if op.code != ir.OpCode.DYNAMIC_UPDATE_SLICE or pos != 2:
+      return False
+    if len(op.inputs) < 3:
+      return False
+    operand, update = op.inputs[0], op.inputs[1]
+    if operand.element_type != ir.ElementType.FLOAT16:
+      return False
+    op_shape = operand.shape
+    upd_shape = update.shape
+    if (
+        op_shape is None
+        or upd_shape is None
+        or len(op_shape) != len(upd_shape)
+        or inp.shape != (len(op_shape),)
+    ):
+      return False
+    updated_axes = [
+        i for i, (u, n) in enumerate(zip(upd_shape, op_shape)) if u < n
+    ]
+    if not updated_axes:
+      return False
+    if any(s <= 0 for s in upd_shape):
+      return False
+    if not all(upd_shape[i] == 1 and op_shape[i] <= 2048 for i in updated_axes):
+      return False
+  return True
+
+
+def _detach_input_cast(inp: ir.Tensor) -> ir.ElementType | None:
+  """Moves non-`FLOAT16` input conversions out of the CoreAI graph.
+
+  Handles:
+  - `FLOAT32 -> CAST(f16)` and `FLOAT32 -> TRANSPOSE -> CAST(f16)`
+  - `BOOL` inputs (replaced by `GREATER(inp_f16, 0.5)` inside the ANE graph)
+  - `INT32` `DYNAMIC_UPDATE_SLICE` start indices for FP16 single-slice updates
+    on axes of size <= 2048 (exact in `FLOAT16`).
+
+  Args:
+    inp: Subgraph input tensor to inspect and rewrite in place.
+
+  Returns:
+    The original `ir.ElementType` if `inp` was narrowed to `FLOAT16`, otherwise
+    `None`.
+  """
+  if inp.is_subgraph_output:
+    return None
+  orig_type = inp.element_type
+  users = [op for op, _ in inp.users]
+  if not users:
+    return None
+
+  if orig_type == ir.ElementType.BOOL:
+    subgraph = inp.subgraph
+    inp.set_element_type(ir.ElementType.FLOAT16)
+    half = ir_utils.add_constant(
+        subgraph,
+        np.array(0.5, dtype=np.float16),
+        name=ir_utils.derived_name(inp, "half"),
+    )
+    bool_out = subgraph.add_tensor(
+        shape=ir_utils.shape(inp),
+        element_type=ir.ElementType.BOOL,
+        name=ir_utils.derived_name(inp, "bool"),
+    )
+    subgraph.replace_all_uses(inp, bool_out)
+    subgraph.add_op(ir.OpCode.GREATER, [inp, half], [bool_out], index=0)
+    return orig_type
+
+  if _is_fp16_compatible_dus_start(inp):
+    inp.set_element_type(ir.ElementType.FLOAT16)
+    return orig_type
+
+  if orig_type != ir.ElementType.FLOAT32:
+    return None
+  direct_casts: list[ir.Op] = []
+  transposed_casts: list[tuple[ir.Tensor, list[ir.Op]]] = []
+  for op in users:
+    if _is_detachable_fp32_to_fp16_cast(op):
+      direct_casts.append(op)
+      continue
+    if (
+        op.code == ir.OpCode.TRANSPOSE
+        and op.inputs
+        and op.inputs[0] == inp
+        and len(op.outputs) == 1
+        and op.outputs[0].element_type == ir.ElementType.FLOAT32
+        and not op.outputs[0].is_subgraph_output
+    ):
+      t_out = op.outputs[0]
+      t_users = [u for u, _ in t_out.users]
+      if t_users and all(_is_detachable_fp32_to_fp16_cast(u) for u in t_users):
+        transposed_casts.append((t_out, t_users))
+        continue
+    return None
+  subgraph = inp.subgraph
+  inp.set_element_type(ir.ElementType.FLOAT16)
+  for op in direct_casts:
+    cast_out = op.outputs[0]
+    subgraph.replace_all_uses(cast_out, inp)
+    subgraph.remove_op(op)
+    subgraph.remove_tensor(cast_out)
+  for t_out, t_users in transposed_casts:
+    t_out.set_element_type(ir.ElementType.FLOAT16)
+    for op in t_users:
+      cast_out = op.outputs[0]
+      subgraph.replace_all_uses(cast_out, t_out)
+      subgraph.remove_op(op)
+      subgraph.remove_tensor(cast_out)
+  return orig_type
+
+
+def _detach_fp32_input_casts(
+    subgraph: ir.Subgraph,
+) -> tuple[tuple[int, ir.ElementType], ...]:
+  """Makes eligible non-float16 input ports accept float16."""
+  inputs = subgraph.inputs
+  detached: dict[ir.Tensor, ir.ElementType] = {}
+  for inp in dict.fromkeys(inputs):
+    orig_type = _detach_input_cast(inp)
+    if orig_type is not None:
+      detached[inp] = orig_type
+  return tuple(
+      (position, detached[inp])
+      for position, inp in enumerate(inputs)
+      if inp in detached
+  )
+
+
+def _attach_host_input_casts(
+    subgraph: ir.Subgraph,
+    dispatch_op: ir.Op,
+    positions: Sequence[tuple[int, ir.ElementType]],
+) -> None:
+  """Restores original input port dtypes by inserting host `CAST(-> fp16)`."""
+  inputs = subgraph.inputs
+  seen: set[ir.Tensor] = set()
+  for position, orig_type in positions:
+    inp = inputs[position]
+    if inp in seen:
+      continue
+    seen.add(inp)
+    inp.set_element_type(orig_type)
+    fp16 = subgraph.add_tensor(
+        shape=ir_utils.shape(inp),
+        element_type=ir.ElementType.FLOAT16,
+        name=ir_utils.derived_name(inp, "fp16"),
+    )
+    subgraph.add_op(ir.OpCode.CAST, [inp], [fp16], index=0)
+    for idx, t in enumerate(dispatch_op.inputs):
+      if t == inp:
+        dispatch_op.set_input(idx, fp16)
 
 
 def _detach_cast(output: ir.Tensor) -> bool:
