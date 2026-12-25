@@ -129,9 +129,14 @@ def _make_target_ref(name):
     return ":{}".format(name)
 
 def commandline_flag_copts():
+    """Preserves command-line flag names on Android, macOS, and opt-in iOS builds."""
+    full_api_copts = ["-DGOOGLE_COMMANDLINEFLAGS_FULL_API=1"] + if_oss(
+        ["-DABSL_FLAGS_STRIP_NAMES=0"],
+    )
     return select({
-        "//litert:android": ["-DGOOGLE_COMMANDLINEFLAGS_FULL_API=1"] + if_oss(["-DABSL_FLAGS_STRIP_NAMES=0"]),
-        "//litert:macos": ["-DGOOGLE_COMMANDLINEFLAGS_FULL_API=1"] + if_oss(["-DABSL_FLAGS_STRIP_NAMES=0"]),
+        "//litert:android": full_api_copts,
+        "//litert/build_common:ios_commandline_flags_enabled": full_api_copts,
+        "//litert:macos": full_api_copts,
         "//conditions:default": [],
     })
 

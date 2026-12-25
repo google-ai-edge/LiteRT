@@ -141,8 +141,8 @@ as `AGNOSTIC`.
 
 | Operators | Class | Parameters / notes |
 |---|---|---|
-| `SLICE`, `PAD`, `PADV2`, `REVERSE_V2`, `CUMSUM`, `TILE`, `CONCATENATION` | `AXIS` | `SLICE (1, 2)`, `PAD (1,)`, `PADV2 (1, 2)`, `REVERSE_V2`/`CUMSUM`/`TILE (1,)`. |
-| `TRANSPOSE` | `OPAQUE` | `(1,)`, `natively_quantized`. |
+| `SLICE`, `PAD`, `PADV2`, `REVERSE_V2`, `CUMSUM`, `TILE`, `CONCATENATION` | `AXIS` | `SLICE (1, 2)` (simplifies non-native rank > 4 slices to rank ≤ 4; see below), `PAD (1,)`, `PADV2 (1, 2)`, `REVERSE_V2`/`CUMSUM`/`TILE (1,)`. |
+| `TRANSPOSE` | `OPAQUE` | `(1,)`, `natively_quantized`; simplifies non-quantized non-native rank > 4 transposes to rank ≤ 4 (or pure reshape). |
 | `RESHAPE`, `PACK`, `UNPACK` | `OPAQUE` | The `RESHAPE` target comes from a constant operand, then `new_shape`, then the output shape. |
 | `BROADCAST_TO`, `ONE_HOT` | `OPAQUE` | `(1,)`. |
 | `GATHER_ND`, `EMBEDDING_LOOKUP`, `DYNAMIC_UPDATE_SLICE` | `OPAQUE` | Index operands are narrowable: `(1,)`, `(0,)`, `(2,)`. |
@@ -179,8 +179,8 @@ composite attributes (`registry.composite_attributes`; default `1e-6`; must
 be finite and positive; other attributes are rejected). `scale` must match
 the last dimension of `x`, with unit leading dimensions. Besides converter
 output, the pattern pass in `core/transforms` folds unfused last-axis RMSNorm
-chains into this composite when it is registered and not configured for
-`decomposition`.
+and expanded LayerNorm chains into this composite when it is registered and not
+configured for `decomposition`.
 
 The default registry holds 79 operators.
 
@@ -281,6 +281,18 @@ the default) selects:
   (runtime, dequantized, or grouped weights, graph inputs), needs no new IR
   vocabulary, and stays a `reshape`/`transpose` that CoreAI can fold into a
   constant filter.
+- **ANE-friendly high-rank `TRANSPOSE` and `SLICE`.** ANE natively supports up
+  to 4D tensors and 5D tensors whose leading batch dimension stays 1, whereas
+  rank-6 ops and rank-5 ops with `in_shape[0] != 1` or `target_shape[0] != 1`
+  fall off ANE. For non-quantized rank > 4 `TRANSPOSE`, `shape.py` drops unit
+  axes and merges adjacent contiguous axis runs: unit-only permutations collapse
+  directly to `common.reshape`, and non-native rank > 4 transposes whose
+  reduced rank is at most 4 emit `reshape → transpose → reshape` (preserving
+  native 5D `[1, ...]` transposes for `MPSGraph` fusion). Non-native rank > 4
+  `SLICE` similarly drops full unit axes and coalesces contiguous full runs into
+  a rank ≤ 4 slice wrapped in `common.reshape` (or returns the input directly on
+  a full slice). Both derive `target_shape` from the input shape and constant
+  parameters so `LoweringContext` output-shape validation still runs.
 - **Float16 embedding lookups can run on ANE.** `coreai.gather_nd` takes
   integer indices and cannot run on ANE. A finite rank-2 `FLOAT16` constant
   table instead selects rows with exact float16 one-hot masks: factored into

@@ -118,12 +118,15 @@ library links the CoreAI framework; its minimum OS version is 27.0).
       --apple_coreai_compute_unit=neural_engine
     ```
 
-Apple CoreAI runtime options (both runners):
+Apple CoreAI runtime options (both runners; on iOS, pass
+`--//litert/build_common:enable_ios_commandline_flags=true` when building so
+`commandline_flag_copts()` preserves flag names):
 
 | Flag                                    | Meaning                                  |
 | --------------------------------------- | ---------------------------------------- |
 | `--apple_coreai_compute_unit`           | `auto` (default), `cpu`, `gpu` or `neural_engine`. |
 | `--apple_coreai_model_cache_directory`  | Where the bundle is extracted; default: the system temporary directory. |
+| `--apple_coreai_keep_model_cache`       | Keep the extracted `.aimodel` and specialized CoreAI cache entry across runs. |
 
 Debugging switches of the dispatch library, set through `AppleCoreAiOptions`:
 `SetUseRuntimeOwnedBuffers(true)` offers runtime-owned (IOSurface-backed)
