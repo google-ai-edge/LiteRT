@@ -877,6 +877,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:gpu_operation",
         "//tflite/delegates/gpu/common/task:util",
         "//tflite/delegates/gpu/common/task:work_group_picking",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
     ],
 )
