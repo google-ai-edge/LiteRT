@@ -11,10 +11,17 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -194,7 +201,8 @@ LiteRtStatus Requirements(LiteRtDispatchInvocationContext context, int index,
   std::vector<LiteRtTensorBufferType> types;
   if (r.ahb && context->state->runtime->get_tensor_buffer_ahwb)
     types.push_back(kLiteRtTensorBufferTypeAhwb);
-  if (r.dma_buf && context->state->runtime->get_tensor_buffer_dma_buf_buffer)
+  if (LITERT_HAS_DMABUF_SUPPORT && r.dma_buf &&
+      context->state->runtime->get_tensor_buffer_dma_buf_buffer)
     types.push_back(kLiteRtTensorBufferTypeDmaBuf);
   types.push_back(kLiteRtTensorBufferTypeHostMemory);
   return context->state->runtime->create_tensor_buffer_requirements(
@@ -305,6 +313,10 @@ LiteRtStatus InvocationContextCreate(const LiteRtRuntimeContext*,
   context->outputs.resize(num_outputs);
   const bool dump_timings = device->state->dump_op_timings;
   VulkanInvocation::CreateOptions invocation_options;
+  const char* allow_emulation =
+      std::getenv("LITERT_ARM_VULKAN_ML_ALLOW_EMULATION");
+  invocation_options.allow_emulation =
+      allow_emulation && std::strcmp(allow_emulation, "1") == 0;
   invocation_options.dump_timings = dump_timings;
   std::string error;
   context->invocation =

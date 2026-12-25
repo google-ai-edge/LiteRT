@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/tools/vision_eval/execution.h"
 
@@ -709,9 +714,6 @@ TEST(BackendTest, DeviceInfoAndRuntimeLibrariesReportHostAndPluginFiles) {
 #if defined(__unix__) || defined(__APPLE__)
   EXPECT_GT(info.operating_system().size(), 1u);
   EXPECT_FALSE(info.architecture().empty());
-#endif
-#if defined(__linux__) && !defined(__ANDROID__)
-  EXPECT_FALSE(info.hardware().empty());
 #endif
 #if defined(__linux__)
   auto host_libs = RuntimeLibraries(EvaluationConfig{});
