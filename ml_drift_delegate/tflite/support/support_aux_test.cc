@@ -14,6 +14,8 @@
 
 #include "ml_drift_delegate/tflite/support/support_aux.h"
 
+#include <cstdint>
+#include <limits>
 #include <string>
 
 #include "testing/base/public/gmock.h"
@@ -238,6 +240,166 @@ TEST(SupportAuxTest, ValidateTensorIds) {
   EXPECT_FALSE(
       ValidateTensorId(context, kTfLiteOptionalTensor, "test_tensor", error));
   EXPECT_THAT(error, HasSubstr("Invalid tensor ID for test_tensor: -1"));
+}
+
+TEST(SupportAuxTest, CheckFloat32SourceTensor) {
+  TfLiteTensor tensor = {};
+  TfLiteIntArray* dims = TfLiteIntArrayCreate(1);
+  dims->data[0] = 2;
+  tensor.dims = dims;
+
+  // Null data / non-null sparsity / null dims / byte size mismatch.
+  float f32_data[2] = {1.0f, 2.0f};
+  tensor.type = kTfLiteFloat32;
+  tensor.bytes = sizeof(f32_data);
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  tensor.data.f = f32_data;
+  EXPECT_OK(CheckFloat32SourceTensor(tensor));
+
+  TfLiteSparsity sparsity = {};
+  tensor.sparsity = &sparsity;
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  tensor.sparsity = nullptr;
+
+  tensor.bytes = sizeof(float);  // Too small.
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  tensor.bytes = sizeof(f32_data) * 2;  // Too large.
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Integer types require kTfLiteAffineQuantization with valid scale.
+  int32_t i32_data[2] = {1, 2};
+  tensor.type = kTfLiteInt32;
+  tensor.data.i32 = i32_data;
+  tensor.bytes = sizeof(i32_data);
+  tensor.quantization = {kTfLiteNoQuantization, nullptr};
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  TfLiteAffineQuantization quant_params = {};
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.5f;
+  tensor.quantization = {kTfLiteAffineQuantization, &quant_params};
+  EXPECT_OK(CheckFloat32SourceTensor(tensor));
+
+  // Per-channel quantization requires zero_point and matching dimension.
+  TfLiteFloatArrayFree(quant_params.scale);
+  quant_params.scale = TfLiteFloatArrayCreate(2);
+  quant_params.scale->data[0] = 0.5f;
+  quant_params.scale->data[1] = 0.25f;
+  quant_params.quantized_dimension = 0;
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  quant_params.zero_point = TfLiteIntArrayCreate(2);
+  quant_params.zero_point->data[0] = 0;
+  quant_params.zero_point->data[1] = 0;
+  EXPECT_OK(CheckFloat32SourceTensor(tensor));
+
+  TfLiteFloatArrayFree(quant_params.scale);
+  TfLiteIntArrayFree(quant_params.zero_point);
+  TfLiteIntArrayFree(dims);
+}
+
+TEST(SupportAuxTest, CheckFloat32SourceTensorRejectsInvalidDimsAndEmptyPc) {
+  float f32_data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  TfLiteTensor tensor = {};
+  tensor.type = kTfLiteFloat32;
+  tensor.data.f = f32_data;
+  tensor.bytes = sizeof(f32_data);
+
+  // Null dims and negative rank are rejected.
+  tensor.dims = nullptr;
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  TfLiteIntArray neg_rank = {-1};
+  tensor.dims = &neg_rank;
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Even count of negative dims ({-2, -2}, naive product == 4) is rejected.
+  TfLiteIntArray* neg_dims = TfLiteIntArrayCreate(2);
+  neg_dims->data[0] = -2;
+  neg_dims->data[1] = -2;
+  tensor.dims = neg_dims;
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  TfLiteIntArrayFree(neg_dims);
+
+  // Zero dim followed by negative dim ({0, -1}) is rejected.
+  TfLiteIntArray* zero_neg_dims = TfLiteIntArrayCreate(2);
+  zero_neg_dims->data[0] = 0;
+  zero_neg_dims->data[1] = -1;
+  tensor.dims = zero_neg_dims;
+  tensor.bytes = 0;
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  TfLiteIntArrayFree(zero_neg_dims);
+
+  // Element count overflow is rejected.
+  TfLiteIntArray* overflow_dims = TfLiteIntArrayCreate(3);
+  overflow_dims->data[0] = std::numeric_limits<int>::max();
+  overflow_dims->data[1] = std::numeric_limits<int>::max();
+  overflow_dims->data[2] = std::numeric_limits<int>::max();
+  tensor.dims = overflow_dims;
+  tensor.bytes = sizeof(f32_data);
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  TfLiteIntArrayFree(overflow_dims);
+
+  // Packed INT4 requires ceil(elements / 2) bytes.
+  int8_t i4_data[2] = {0, 0};
+  TfLiteIntArray* odd_dims = TfLiteIntArrayCreate(1);
+  odd_dims->data[0] = 3;
+  TfLiteAffineQuantization quant_params = {};
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.5f;
+  tensor.type = kTfLiteInt4;
+  tensor.data.int8 = i4_data;
+  tensor.dims = odd_dims;
+  tensor.quantization = {kTfLiteAffineQuantization, &quant_params};
+  tensor.bytes = 1;  // Too small for 3 int4 elements.
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  tensor.bytes = 2;
+  EXPECT_OK(CheckFloat32SourceTensor(tensor));
+  TfLiteIntArrayFree(odd_dims);
+
+  // Zero-element per-channel quantized tensor ({0, 2}) is rejected because
+  // PerChannelDequantize unconditionally indexes element 0.
+  int8_t i8_dummy = 0;
+  TfLiteIntArray* empty_pc_dims = TfLiteIntArrayCreate(2);
+  empty_pc_dims->data[0] = 0;
+  empty_pc_dims->data[1] = 2;
+  TfLiteFloatArrayFree(quant_params.scale);
+  quant_params.scale = TfLiteFloatArrayCreate(2);
+  quant_params.scale->data[0] = 0.5f;
+  quant_params.scale->data[1] = 0.25f;
+  quant_params.zero_point = TfLiteIntArrayCreate(2);
+  quant_params.zero_point->data[0] = 0;
+  quant_params.zero_point->data[1] = 0;
+  quant_params.quantized_dimension = 1;
+  tensor.type = kTfLiteInt8;
+  tensor.data.int8 = &i8_dummy;
+  tensor.dims = empty_pc_dims;
+  tensor.bytes = 0;
+  EXPECT_THAT(CheckFloat32SourceTensor(tensor),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Zero-element per-tensor quantized tensor remains valid.
+  TfLiteFloatArrayFree(quant_params.scale);
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.5f;
+  EXPECT_OK(CheckFloat32SourceTensor(tensor));
+
+  TfLiteFloatArrayFree(quant_params.scale);
+  TfLiteIntArrayFree(quant_params.zero_point);
+  TfLiteIntArrayFree(empty_pc_dims);
 }
 
 }  // namespace

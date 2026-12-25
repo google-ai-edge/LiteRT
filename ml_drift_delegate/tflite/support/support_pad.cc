@@ -283,6 +283,12 @@ bool IsPadSupported(const TfLiteContext* absl_nonnull context,
           "constant_values tensor data is missing or has unexpected byte size.";
       return false;
     }
+    if (const absl::Status float_status =
+            CheckFloat32SourceTensor(const_val_tensor);
+        !float_status.ok()) {
+      *error = float_status.message();
+      return false;
+    }
     const absl::Status const_val_status =
         CheckPopulateTensor<::ml_drift::Scalar, ::ml_drift::DataType::kFloat32>(
             &const_val_tensor);
