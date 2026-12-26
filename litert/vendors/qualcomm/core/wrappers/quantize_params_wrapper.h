@@ -4,12 +4,13 @@
 #ifndef ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_WRAPPERS_QUANTIZE_PARAMS_WRAPPER_H_
 #define ODML_LITERT_LITERT_VENDORS_QUALCOMM_CORE_WRAPPERS_QUANTIZE_PARAMS_WRAPPER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <variant>
 #include <vector>
 
-#include "absl/types/span.h"  // from @com_google_absl
 #include "QnnTypes.h"  // from @qairt
+#include "absl/types/span.h"  // from @com_google_absl
 
 namespace qnn {
 
@@ -168,10 +169,55 @@ class BwAxisScaleOffsetQuantizeParamsWrapper final {
   Qnn_QuantizeParams_t qnn_quantize_param_ = QNN_QUANTIZE_PARAMS_INIT;
 };
 
+class BwFloatBlockQuantizeParamsWrapper final {
+ public:
+  explicit BwFloatBlockQuantizeParamsWrapper(
+      std::uint32_t bitwidth, absl::Span<const std::uint32_t> block_sizes,
+      absl::Span<const float> scales, absl::Span<const float> zero_points);
+
+  BwFloatBlockQuantizeParamsWrapper(
+      const BwFloatBlockQuantizeParamsWrapper& rhs);
+
+  BwFloatBlockQuantizeParamsWrapper& operator=(
+      const BwFloatBlockQuantizeParamsWrapper& rhs);
+
+  BwFloatBlockQuantizeParamsWrapper(
+      BwFloatBlockQuantizeParamsWrapper&& rhs) noexcept;
+
+  BwFloatBlockQuantizeParamsWrapper& operator=(
+      BwFloatBlockQuantizeParamsWrapper&& rhs) noexcept;
+
+  ~BwFloatBlockQuantizeParamsWrapper() = default;
+
+  bool operator==(const BwFloatBlockQuantizeParamsWrapper& other) const;
+
+  void CloneTo(Qnn_QuantizeParams_t& dst);
+
+  std::uint32_t GetBitwidth() const {
+    return qnn_quantize_param_.bwFloatBlockEncoding.bitwidth;
+  }
+
+  void SetBitwidth(std::uint32_t bitwidth) {
+    qnn_quantize_param_.bwFloatBlockEncoding.bitwidth = bitwidth;
+  }
+
+  const std::vector<std::uint32_t>& GetBlockSizes() const {
+    return block_sizes_;
+  }
+
+  std::size_t GetNumBlocks() const { return float_scale_offsets_.size(); }
+
+ private:
+  std::vector<std::uint32_t> block_sizes_;
+  std::vector<Qnn_FloatScaleOffset_t> float_scale_offsets_;
+  Qnn_QuantizeParams_t qnn_quantize_param_ = QNN_QUANTIZE_PARAMS_INIT;
+};
+
 using QuantizeParamsWrapperVariant = std::variant<
     UndefinedQuantizeParamsWrapper, ScaleOffsetQuantizeParamsWrapper,
     AxisScaleOffsetQuantizeParamsWrapper,
-    BwAxisScaleOffsetQuantizeParamsWrapper, BwScaleOffsetQuantizeParamsWrapper>;
+    BwAxisScaleOffsetQuantizeParamsWrapper, BwScaleOffsetQuantizeParamsWrapper,
+    BwFloatBlockQuantizeParamsWrapper>;
 
 }  // namespace qnn
 

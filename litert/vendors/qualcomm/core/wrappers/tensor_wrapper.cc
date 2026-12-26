@@ -7,11 +7,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -97,13 +99,55 @@ TensorWrapper::TensorWrapper(
   // quantization
   if (IsQuantBitwidth(kQuantBitWidth4)) {
     QNN_LOG_DEBUG("4-bit Qunat, converting data to 8-bit for QNN.");
-    auto int8_data = UnpackInt4Data(data, bytes);
-    // Set copy_data to true to prevent loss of int8_data.
-    SetDataBy(GetTensorBytes(), int8_data.data(), true);
+    const auto tensor_bytes_opt = TryGetTensorBytes();
+    if (!tensor_bytes_opt.has_value()) {
+      QNN_LOG_ERROR("4-bit tensor byte size overflows size_t.");
+      std::abort();
+    }
+    const size_t tensor_bytes = *tensor_bytes_opt;
+    const size_t required_packed_bytes =
+        tensor_bytes / 2 + (tensor_bytes % 2 != 0 ? 1 : 0);
+    if (bytes < required_packed_bytes ||
+        required_packed_bytes > std::numeric_limits<std::uint32_t>::max() / 2 ||
+        (required_packed_bytes > 0 && data == nullptr)) {
+      QNN_LOG_ERROR(
+          "Invalid 4-bit packed buffer size (%u bytes, required %zu bytes).",
+          bytes, required_packed_bytes);
+      std::abort();
+    }
+    if (tensor_bytes == 0) {
+      SetDataBy(0, nullptr, /*copy_data=*/true);
+    } else {
+      auto int8_data = UnpackInt4Data(data, required_packed_bytes);
+      // Set copy_data to true to prevent loss of int8_data.
+      SetDataBy(static_cast<std::uint32_t>(int8_data.size()), int8_data.data(),
+                true);
+    }
   } else if (IsQuantBitwidth(kQuantBitWidth2)) {
     QNN_LOG_DEBUG("2-bit Qunat, converting data to 8-bit for QNN.");
-    auto int8_data = UnpackInt2Data(data, bytes);
-    SetDataBy(GetTensorBytes(), int8_data.data(), true);
+    const auto tensor_bytes_opt = TryGetTensorBytes();
+    if (!tensor_bytes_opt.has_value()) {
+      QNN_LOG_ERROR("2-bit tensor byte size overflows size_t.");
+      std::abort();
+    }
+    const size_t tensor_bytes = *tensor_bytes_opt;
+    const size_t required_packed_bytes =
+        tensor_bytes / 4 + (tensor_bytes % 4 != 0 ? 1 : 0);
+    if (bytes < required_packed_bytes ||
+        required_packed_bytes > std::numeric_limits<std::uint32_t>::max() / 4 ||
+        (required_packed_bytes > 0 && data == nullptr)) {
+      QNN_LOG_ERROR(
+          "Invalid 2-bit packed buffer size (%u bytes, required %zu bytes).",
+          bytes, required_packed_bytes);
+      std::abort();
+    }
+    if (tensor_bytes == 0) {
+      SetDataBy(0, nullptr, /*copy_data=*/true);
+    } else {
+      auto int8_data = UnpackInt2Data(data, required_packed_bytes);
+      SetDataBy(static_cast<std::uint32_t>(int8_data.size()), int8_data.data(),
+                true);
+    }
   } else {
     SetDataBy(bytes, data, copy_data);
   }
@@ -198,8 +242,33 @@ std::uint32_t TensorWrapper::GetTensorNumElements() const {
                                1, std::multiplies<>());
 }
 
+std::optional<size_t> TensorWrapper::TryGetTensorBytes() const {
+  if (dimensions_.empty()) {
+    return 0;
+  }
+  size_t bytes = GetDataTypeSize(GetDataType());
+  if (bytes == 0) {
+    return 0;
+  }
+  for (const std::uint32_t dim : dimensions_) {
+    if (dim == 0) {
+      return 0;
+    }
+    if (dim > std::numeric_limits<size_t>::max() / bytes) {
+      return std::nullopt;
+    }
+    bytes *= dim;
+  }
+  return bytes;
+}
+
 size_t TensorWrapper::GetTensorBytes() const {
-  return GetDataTypeSize(GetDataType()) * GetTensorNumElements();
+  const auto bytes = TryGetTensorBytes();
+  if (!bytes.has_value()) {
+    QNN_LOG_ERROR("Tensor byte size overflows size_t.");
+    return 0;
+  }
+  return *bytes;
 }
 
 bool TensorWrapper::IsPerTensorQuantWithOffsetDiff(
@@ -248,20 +317,42 @@ bool TensorWrapper::IsPerTensorQuantWithOffsetDiff(
 
 void TensorWrapper::SetDataBy(std::uint32_t bytes, const void* data,
                               bool copy_data) {
-  if (bytes != GetTensorBytes()) {
+  const auto tensor_bytes_opt = TryGetTensorBytes();
+  if (!tensor_bytes_opt.has_value()) {
+    QNN_LOG_ERROR("Tensor byte size overflows size_t; refusing SetDataBy.");
+    std::abort();
+  }
+  const size_t tensor_bytes = *tensor_bytes_opt;
+  if (bytes < tensor_bytes) {
+    QNN_LOG_ERROR(
+        "Buffer size (%u) is smaller than tensor byte size (%zu); refusing to "
+        "read past buffer.",
+        bytes, tensor_bytes);
+    std::abort();
+  }
+  if (bytes > tensor_bytes) {
     QNN_LOG_WARNING(
-        "Bytes: %d != GetTensorBytes(): %d, use GetTensorBytes() instead.",
-        bytes, GetTensorBytes());
-    bytes = GetTensorBytes();
+        "Bytes: %u > GetTensorBytes(): %zu, clamping to GetTensorBytes().",
+        bytes, tensor_bytes);
+    bytes = static_cast<std::uint32_t>(tensor_bytes);
+  }
+  if (bytes > 0 && data == nullptr) {
+    QNN_LOG_ERROR("Null data pointer with non-zero byte size (%u).", bytes);
+    std::abort();
   }
   if (copy_data) {
     owned_data_.resize(bytes);
-    std::memcpy(owned_data_.data(), reinterpret_cast<const char*>(data), bytes);
+    if (bytes > 0) {
+      std::memcpy(owned_data_.data(), reinterpret_cast<const char*>(data),
+                  bytes);
+    }
     qnn_tensor_.v2.clientBuf.dataSize = owned_data_.size();
-    qnn_tensor_.v2.clientBuf.data = owned_data_.data();
+    qnn_tensor_.v2.clientBuf.data =
+        owned_data_.empty() ? nullptr : owned_data_.data();
   } else {
     qnn_tensor_.v2.clientBuf.dataSize = bytes;
-    qnn_tensor_.v2.clientBuf.data = const_cast<void*>(data);
+    qnn_tensor_.v2.clientBuf.data =
+        bytes > 0 ? const_cast<void*>(data) : nullptr;
   }
 }
 
@@ -336,6 +427,10 @@ bool TensorWrapper::IsQuantBitwidth(std::uint32_t bitwidth) const {
                  std::get_if<BwAxisScaleOffsetQuantizeParamsWrapper>(
                      &quantize_params_)) {
     return wrapper->GetBitwidth() == bitwidth;
+  } else if (const auto* wrapper =
+                 std::get_if<BwFloatBlockQuantizeParamsWrapper>(
+                     &quantize_params_)) {
+    return wrapper->GetBitwidth() == bitwidth;
   }
   return false;
 }
@@ -348,6 +443,9 @@ void TensorWrapper::SetQuantBitwidth(std::uint32_t bitwidth) {
   } else if (auto* wrapper =
                  std::get_if<BwAxisScaleOffsetQuantizeParamsWrapper>(
                      &quantize_params_)) {
+    wrapper->SetBitwidth(bitwidth);
+  } else if (auto* wrapper = std::get_if<BwFloatBlockQuantizeParamsWrapper>(
+                 &quantize_params_)) {
     wrapper->SetBitwidth(bitwidth);
   } else {
     QNN_LOG_WARNING(
@@ -388,6 +486,9 @@ std::string TensorWrapper::ToString() const {
     out << " per-channel-quant";
   } else if (IsPerTensorQuant()) {
     out << " per-tensor-quant";
+  } else if (std::holds_alternative<BwFloatBlockQuantizeParamsWrapper>(
+                 quantize_params_)) {
+    out << " block-quant";
   } else if (IsQuant()) {
     out << " quant";
   } else {
