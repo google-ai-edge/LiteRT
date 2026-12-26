@@ -282,6 +282,7 @@ cc_library(
         ":gl_errors",
         "//tflite/delegates/gpu/common:status",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 

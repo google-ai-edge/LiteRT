@@ -16,10 +16,11 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_DELEGATES_GPU_GL_GL_CALL_H_
 #define TENSORFLOW_LITE_DELEGATES_GPU_GL_GL_CALL_H_
 
-#include <string>
 #include <type_traits>
+#include <utility>
 
 #include "absl/base/attributes.h"
+#include "absl/strings/string_view.h"
 #include "tflite/delegates/gpu/common/status.h"
 #include "tflite/delegates/gpu/gl/gl_errors.h"
 
@@ -50,38 +51,53 @@ namespace gl {
 
 namespace gl_call_internal {
 
+// True for function pointers and function references (such as `*fn_ptr`), and
+// false for unparenthesized direct function names, whose `decltype` is a
+// non-reference function type.
+template <typename T>
+inline constexpr bool kIsIndirectFunction =
+    (std::is_pointer_v<std::remove_reference_t<T>> &&
+     std::is_function_v<std::remove_pointer_t<std::remove_reference_t<T>>>) ||
+    (std::is_reference_v<T> && std::is_function_v<std::remove_reference_t<T>>);
+
+// Invokes a dynamically loaded GL/EGL function pointer with CFI disabled.
+template <typename F, typename... Params>
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI decltype(auto) InvokeIndirect(
+    F func, Params&&... params) {
+  static_assert(
+      std::is_pointer_v<F> && std::is_function_v<std::remove_pointer_t<F>>,
+      "InvokeIndirect only accepts function pointers.");
+  return func(std::forward<Params>(params)...);
+}
+
 // For GL functions with a return value.
 template <typename T>
 struct Caller {
   template <typename F, typename ErrorF, typename... Params>
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status operator()(
-      const std::string& context, F func, ErrorF error_func, T* result,
-      Params&&... params) {
+  absl::Status operator()(absl::string_view context, F func, ErrorF error_func,
+                          T* result, Params&&... params) {
     *result = func(std::forward<Params>(params)...);
     const auto status = error_func();
     if (status.ok()) return absl::OkStatus();
-    return absl::Status(status.code(),
-                        std::string(status.message()) + ": " + context);
+    return AnnotateGlError(status, context);
   }
 };
 
 // For GL functions without a return value.
-template<>
+template <>
 struct Caller<void> {
   template <typename F, typename ErrorF, typename... Params>
-  ABSL_ATTRIBUTE_NO_SANITIZE_CFI absl::Status operator()(
-      const std::string& context, F func, ErrorF error_func,
-      Params&&... params) {
+  absl::Status operator()(absl::string_view context, F func, ErrorF error_func,
+                          Params&&... params) {
     func(std::forward<Params>(params)...);
     const auto status = error_func();
     if (status.ok()) return absl::OkStatus();
-    return absl::Status(status.code(),
-                        std::string(status.message()) + ": " + context);
+    return AnnotateGlError(status, context);
   }
 };
 
 template <typename F, typename ErrorF, typename ResultT, typename... ParamsT>
-absl::Status CallAndCheckError(const std::string& context, F func,
+absl::Status CallAndCheckError(absl::string_view context, F func,
                                ErrorF error_func, ResultT* result,
                                ParamsT&&... params) {
   return Caller<ResultT>()(context, func, error_func, result,
@@ -89,7 +105,7 @@ absl::Status CallAndCheckError(const std::string& context, F func,
 }
 
 template <typename F, typename ErrorF, typename... Params>
-absl::Status CallAndCheckError(const std::string& context, F func,
+absl::Status CallAndCheckError(absl::string_view context, F func,
                                ErrorF error_func, Params&&... params) {
   return Caller<void>()(context, func, error_func,
                         std::forward<Params>(params)...);
@@ -104,14 +120,32 @@ absl::Status CallAndCheckError(const std::string& context, F func,
 #define TFLITE_GPU_FILE_LINE \
   __FILE__ ":" TFLITE_GPU_INTERNAL_STRINGIFY(__LINE__)
 
-#define TFLITE_GPU_CALL_GL(method, ...)                   \
-  ::tflite::gpu::gl::gl_call_internal::CallAndCheckError( \
-      #method " in " TFLITE_GPU_FILE_LINE, method,        \
+#define TFLITE_GPU_CALL_GL(method, ...)                               \
+  ::tflite::gpu::gl::gl_call_internal::CallAndCheckError(             \
+      #method " in " TFLITE_GPU_FILE_LINE,                            \
+      [&](auto&&... args) -> decltype(auto) {                         \
+        if constexpr (::tflite::gpu::gl::gl_call_internal::           \
+                          kIsIndirectFunction<decltype(method)>) {    \
+          return ::tflite::gpu::gl::gl_call_internal::InvokeIndirect( \
+              (method), std::forward<decltype(args)>(args)...);       \
+        } else {                                                      \
+          return (method)(std::forward<decltype(args)>(args)...);     \
+        }                                                             \
+      },                                                              \
       ::tflite::gpu::gl::GetOpenGlErrors, __VA_ARGS__)
 
-#define TFLITE_GPU_CALL_EGL(method, ...)                  \
-  ::tflite::gpu::gl::gl_call_internal::CallAndCheckError( \
-      #method " in " TFLITE_GPU_FILE_LINE, method,        \
+#define TFLITE_GPU_CALL_EGL(method, ...)                              \
+  ::tflite::gpu::gl::gl_call_internal::CallAndCheckError(             \
+      #method " in " TFLITE_GPU_FILE_LINE,                            \
+      [&](auto&&... args) -> decltype(auto) {                         \
+        if constexpr (::tflite::gpu::gl::gl_call_internal::           \
+                          kIsIndirectFunction<decltype(method)>) {    \
+          return ::tflite::gpu::gl::gl_call_internal::InvokeIndirect( \
+              (method), std::forward<decltype(args)>(args)...);       \
+        } else {                                                      \
+          return (method)(std::forward<decltype(args)>(args)...);     \
+        }                                                             \
+      },                                                              \
       ::tflite::gpu::gl::GetEglError, __VA_ARGS__)
 
 }  // namespace gl

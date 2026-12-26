@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef TENSORFLOW_LITE_DELEGATES_GPU_GL_GL_ERRORS_H_
 #define TENSORFLOW_LITE_DELEGATES_GPU_GL_GL_ERRORS_H_
 
+#include "absl/strings/string_view.h"
 #include "tflite/delegates/gpu/common/status.h"
 
 namespace tflite {
@@ -27,6 +28,10 @@ absl::Status GetOpenGlErrors();
 
 // @return the error of the last called EGL function in the current thread.
 absl::Status GetEglError();
+
+// Appends `context` to a non-OK status message.
+absl::Status AnnotateGlError(const absl::Status& status,
+                             absl::string_view context);
 
 }  // namespace gl
 }  // namespace gpu

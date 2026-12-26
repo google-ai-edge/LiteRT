@@ -18,7 +18,9 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
 #include "tflite/delegates/gpu/common/status.h"
 #include "tflite/delegates/gpu/gl/portable_egl.h"
 #include "tflite/delegates/gpu/gl/portable_gl31.h"
@@ -141,6 +143,15 @@ absl::Status GetEglError() {
           "continue rendering.");
   }
   return absl::UnknownError("EGL error: " + std::to_string(error));
+}
+
+absl::Status AnnotateGlError(const absl::Status& status,
+                             absl::string_view context) {
+  if (status.ok()) {
+    return status;
+  }
+  return absl::Status(status.code(),
+                      absl::StrCat(status.message(), ": ", context));
 }
 
 }  // namespace gl
