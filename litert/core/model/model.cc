@@ -308,6 +308,7 @@ litert::Expected<LiteRtModelT> LiteRtModelT::Yank(
 
   LiteRtModelT res;
   res.TransferSubgraphsFrom(std::move(yanked));
+  res.PopulateSignaturesFromSubgraphs();
 
   // Copy op codes.
   const auto& op_codes = litert::internal::GetTflOpCodes(*this);
