@@ -259,6 +259,81 @@ TEST(MaximumOpTest, Int32WithBroadcastTest5D) {
       data2, {1, 0, -1, -2, 2, 2});
 }
 
+// A model that lets each tensor carry its own quantization parameters and
+// that can stop short of allocation, so a Prepare-time rejection is
+// observable.
+class QuantizedMaxMinOpModel : public SingleOpModel {
+ public:
+  QuantizedMaxMinOpModel(tflite::BuiltinOperator op, const TensorData& input1,
+                         const TensorData& input2, const TensorData& output,
+                         bool allocate_and_delegate = true) {
+    input1_ = AddInput(input1);
+    input2_ = AddInput(input2);
+    output_ = AddOutput(output);
+    SetBuiltinOp(op, BuiltinOptions_MaximumMinimumOptions,
+                 CreateMaximumMinimumOptions(builder_).Union());
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false, allocate_and_delegate);
+  }
+
+  template <typename T>
+  void SetInput1(const std::vector<T>& data) {
+    PopulateTensor(input1_, data);
+  }
+  template <typename T>
+  void SetInput2(const std::vector<T>& data) {
+    PopulateTensor(input2_, data);
+  }
+  template <typename T>
+  std::vector<T> GetOutput() {
+    return ExtractVector<T>(output_);
+  }
+
+ private:
+  int input1_;
+  int input2_;
+  int output_;
+};
+
+// MAXIMUM and MINIMUM compare the stored integers. Without the same-scale
+// check the kernel used to answer with whichever element was larger as a
+// stored value: input1 holding 10.0 at scale 0.1 is stored as 100, input2
+// holding 50.0 at scale 1.0 is stored as 50, and MAXIMUM returned the 100.
+// The converter never emits that graph, so reject it in Prepare instead of
+// returning a wrong number.
+TEST(MaxMinOpTest, QuantizedMismatchedScalesAreRejected) {
+  for (const auto op : {BuiltinOperator_MAXIMUM, BuiltinOperator_MINIMUM}) {
+    QuantizedMaxMinOpModel m(op,
+                             /*input1=*/{TensorType_INT8, {1}, 0, 0, 0.1f, 0},
+                             /*input2=*/{TensorType_INT8, {1}, 0, 0, 1.0f, 0},
+                             /*output=*/{TensorType_INT8, {1}, 0, 0, 1.0f, 0},
+                             /*allocate_and_delegate=*/false);
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(MaxMinOpTest, QuantizedMismatchedZeroPointsAreRejected) {
+  QuantizedMaxMinOpModel m(BuiltinOperator_MAXIMUM,
+                           /*input1=*/{TensorType_INT8, {1}, 0, 0, 0.5f, -1},
+                           /*input2=*/{TensorType_INT8, {1}, 0, 0, 0.5f, 0},
+                           /*output=*/{TensorType_INT8, {1}, 0, 0, 0.5f, 0},
+                           /*allocate_and_delegate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+// The check must not reject the graphs the converter does emit, where every
+// tensor shares the one scale and zero point.
+TEST(MaxMinOpTest, QuantizedMatchingScalesStillWork) {
+  QuantizedMaxMinOpModel m(BuiltinOperator_MAXIMUM,
+                           /*input1=*/{TensorType_INT8, {2}, 0, 0, 0.5f, 0},
+                           /*input2=*/{TensorType_INT8, {2}, 0, 0, 0.5f, 0},
+                           /*output=*/{TensorType_INT8, {2}, 0, 0, 0.5f, 0});
+  m.SetInput1<int8_t>({100, 20});
+  m.SetInput2<int8_t>({50, 60});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int8_t>(), ElementsAreArray({100, 60}));
+}
 
 }  // namespace
 }  // namespace tflite
