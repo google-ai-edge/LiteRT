@@ -152,8 +152,11 @@ def hidden_test_tags():
 #             "mac_bin": [":" + mac_bin_name],
 #         }
 #         mac_exec_args = list(exec_args)
+#         if aot_models and runtime_aot_models:
+#             fail("Cannot specify both aot_models and runtime_aot_models on macOS.")
 #         if aot_models:
 #             mac_files["aot_models"] = [aot_models]
+#         if aot_models or runtime_aot_models:
 #             mac_exec_args.append("--aot_models_dir=$$(aot_models)")
 #         mac_extra_model_tags = []
 #         for i, m in enumerate(data + extra_models):
@@ -165,6 +168,8 @@ def hidden_test_tags():
 #         mac_params = {
 #             "options": " ".join(mac_exec_args).replace("\\'", "'"),
 #         }
+#         if runtime_aot_models:
+#             mac_params["dir_tags"] = "aot_models"
 #         if libs:
 #             mac_dylib_target = libs[0]
 #             if backend_id == "apple_coreai":

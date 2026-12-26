@@ -334,9 +334,7 @@ def litert_define_ats(
                     fail("mode = 'aot' does not support URL model providers in extra_models.")
                 aot_models = None
                 if resolved_models.cns_models:
-                    if platform == "macos":
-                        fail("mode = 'aot' on macOS does not yet support CNS extra_models.")
-                    aot_models_dir = "/data/local/tmp/runfiles/user/tmp/litert_aot_models"
+                    aot_models_dir = None if platform == "macos" else "/data/local/tmp/runfiles/user/tmp/litert_aot_models"
                     aot_extra_models = _filter_cns_models(resolved_models.cns_models, effective_dont_register)
                     aot_data = resolved_models.data
                     aot_local_suffix = None
