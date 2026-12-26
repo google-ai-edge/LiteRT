@@ -21,6 +21,7 @@
 #include <memory>
 #include <utility>
 
+#include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -49,6 +50,38 @@
 
 namespace litert {
 namespace internal {
+
+namespace {
+
+// Outlined to keep cold `std::string`/`Expected` construction and
+// `GetOpenGlErrors()` handling out of `GlBuffer::CopyFrom`.
+ABSL_ATTRIBUTE_NOINLINE Expected<void> MakeGlCopyError(LiteRtStatus status,
+                                                       const char* message) {
+  return Unexpected(status, message);
+}
+
+#if LITERT_HAS_OPENGL_SUPPORT
+ABSL_ATTRIBUTE_NOINLINE void ClearGlErrors() {
+  ::ml_drift::gl::GetOpenGlErrors().IgnoreError();
+}
+
+ABSL_ATTRIBUTE_NOINLINE Expected<void> CheckGlError(const char* action) {
+  absl::Status status = ::ml_drift::gl::GetOpenGlErrors();
+  if (!status.ok()) {
+    return Unexpected(
+        kLiteRtStatusErrorRuntimeFailure,
+        absl::StrCat("Failed to ", action, ": ", status.message()));
+  }
+  return {};
+}
+
+ABSL_ATTRIBUTE_NOINLINE void UnbindGlBuffer(GLenum target) {
+  glBindBuffer(target, 0);
+  ClearGlErrors();
+}
+#endif  // LITERT_HAS_OPENGL_SUPPORT
+
+}  // namespace
 
 #if LITERT_HAS_AHWB_SUPPORT && LITERT_HAS_OPENGL_SUPPORT
 
@@ -350,40 +383,40 @@ Expected<void> GlBuffer::CopyFrom(GlBuffer& src, size_t size_bytes) {
   if (&src == this) {
     absl::MutexLock lock(&mutex_);
     if (!is_valid_id(id_)) {
-      return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                        "Cannot copy invalid GL buffer");
+      return MakeGlCopyError(kLiteRtStatusErrorInvalidArgument,
+                             "Cannot copy invalid GL buffer");
     }
     if (size_bytes > size_bytes_) {
-      return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                        "GL buffer copy size exceeds buffer bounds");
+      return MakeGlCopyError(kLiteRtStatusErrorInvalidArgument,
+                             "GL buffer copy size exceeds buffer bounds");
     }
-    return Expected<void>();
+    return {};
   }
   if (gpu_env_ != src.gpu_env_) {
-    return Unexpected(kLiteRtStatusErrorUnsupported,
-                      "Cross-environment GL buffer copy is unsupported");
+    return MakeGlCopyError(kLiteRtStatusErrorUnsupported,
+                           "Cross-environment GL buffer copy is unsupported");
   }
   // Acquire both mutexes in pointer-address order to avoid AB/BA deadlock.
   const bool lock_dst_first = std::less<absl::Mutex*>{}(&mutex_, &src.mutex_);
   absl::MutexLock first_lock(lock_dst_first ? &mutex_ : &src.mutex_);
   absl::MutexLock second_lock(lock_dst_first ? &src.mutex_ : &mutex_);
   if (!is_valid_id(id_) || !is_valid_id(src.id_)) {
-    return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                      "Cannot copy invalid GL buffer");
+    return MakeGlCopyError(kLiteRtStatusErrorInvalidArgument,
+                           "Cannot copy invalid GL buffer");
   }
   if (size_bytes > size_bytes_ || size_bytes > src.size_bytes_) {
-    return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                      "GL buffer copy size exceeds buffer bounds");
+    return MakeGlCopyError(kLiteRtStatusErrorInvalidArgument,
+                           "GL buffer copy size exceeds buffer bounds");
   }
   if ((id_ == src.id_ && offset_ == src.offset_) || size_bytes == 0) {
-    return Expected<void>();
+    return {};
   }
   const bool overlaps = offset_ >= src.offset_
                             ? (offset_ - src.offset_ < size_bytes)
                             : (src.offset_ - offset_ < size_bytes);
   if (id_ == src.id_ && overlaps) {
-    return Unexpected(kLiteRtStatusErrorUnsupported,
-                      "Overlapping GL subbuffer copy is unsupported");
+    return MakeGlCopyError(kLiteRtStatusErrorUnsupported,
+                           "Overlapping GL subbuffer copy is unsupported");
   }
   const auto max_gl_size =
       static_cast<size_t>(std::numeric_limits<GLsizeiptr>::max());
@@ -392,78 +425,68 @@ Expected<void> GlBuffer::CopyFrom(GlBuffer& src, size_t size_bytes) {
   if (size_bytes > max_gl_size || size_bytes > max_gl_offset ||
       offset_ > max_gl_offset - size_bytes ||
       src.offset_ > max_gl_offset - size_bytes) {
-    return Unexpected(kLiteRtStatusErrorInvalidArgument,
-                      "GL buffer copy range overflows GLintptr/GLsizeiptr");
+    return MakeGlCopyError(
+        kLiteRtStatusErrorInvalidArgument,
+        "GL buffer copy range overflows GLintptr/GLsizeiptr");
   }
   if (gpu_env_ == nullptr) {
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      "Cannot copy GL buffer without a GPU environment");
+    return MakeGlCopyError(kLiteRtStatusErrorRuntimeFailure,
+                           "Cannot copy GL buffer without a GPU environment");
   }
   const EGLContext current_context = eglGetCurrentContext();
   const EGLDisplay current_display = eglGetCurrentDisplay();
   if (current_context == EGL_NO_CONTEXT) {
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      "Cannot copy GL buffer without a current EGL context");
+    return MakeGlCopyError(
+        kLiteRtStatusErrorRuntimeFailure,
+        "Cannot copy GL buffer without a current EGL context");
   }
   if (gpu_env_->GetEglContext() != LITE_RT_EGL_NO_CONTEXT &&
       current_context != gpu_env_->GetEglContext()) {
-    return Unexpected(
+    return MakeGlCopyError(
         kLiteRtStatusErrorRuntimeFailure,
         "Current EGL context does not match GL buffer environment");
   }
   if (gpu_env_->GetEglDisplay() != LITE_RT_EGL_NO_DISPLAY &&
       current_display != gpu_env_->GetEglDisplay()) {
-    return Unexpected(
+    return MakeGlCopyError(
         kLiteRtStatusErrorRuntimeFailure,
         "Current EGL display does not match GL buffer environment");
   }
   // Intentionally ignore errors here to ensure visibility of prior writes and
   // clear any stale GL error before checking glBindBuffer/glCopyBufferSubData.
-  ML_DRIFT_CALL_GL(glMemoryBarrier, GL_BUFFER_UPDATE_BARRIER_BIT).IgnoreError();
-  absl::Status bind_src_status =
-      ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_READ_BUFFER, src.id_);
-  if (!bind_src_status.ok()) {
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      absl::StrCat("Failed to bind source GL buffer: ",
-                                   bind_src_status.message()));
+  // Call GL functions directly instead of ML_DRIFT_CALL_GL to avoid stamping
+  // out a template instantiation and heap-allocated file:line string per site.
+  glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+  ClearGlErrors();
+  glBindBuffer(GL_COPY_READ_BUFFER, src.id_);
+  LITERT_RETURN_IF_ERROR(CheckGlError("bind source GL buffer"));
+  glBindBuffer(GL_COPY_WRITE_BUFFER, id_);
+  Expected<void> copy_status = CheckGlError("bind destination GL buffer");
+  const bool dst_bound = copy_status.HasValue();
+  if (dst_bound) {
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                        static_cast<GLintptr>(src.offset_),
+                        static_cast<GLintptr>(offset_),
+                        static_cast<GLsizeiptr>(size_bytes));
+    copy_status = CheckGlError("copy GL buffer");
   }
-  absl::Status bind_dst_status =
-      ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_WRITE_BUFFER, id_);
-  if (!bind_dst_status.ok()) {
-    ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_READ_BUFFER, 0).IgnoreError();
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      absl::StrCat("Failed to bind destination GL buffer: ",
-                                   bind_dst_status.message()));
+  UnbindGlBuffer(GL_COPY_READ_BUFFER);
+  if (dst_bound) {
+    UnbindGlBuffer(GL_COPY_WRITE_BUFFER);
   }
-  absl::Status status = ML_DRIFT_CALL_GL(
-      glCopyBufferSubData, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
-      static_cast<GLintptr>(src.offset_), static_cast<GLintptr>(offset_),
-      static_cast<GLsizeiptr>(size_bytes));
-  ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_READ_BUFFER, 0).IgnoreError();
-  ML_DRIFT_CALL_GL(glBindBuffer, GL_COPY_WRITE_BUFFER, 0).IgnoreError();
-  if (!status.ok()) {
-    return Unexpected(
-        kLiteRtStatusErrorRuntimeFailure,
-        absl::StrCat("Failed to copy GL buffer: ", status.message()));
+  if (!copy_status) {
+    return copy_status;
   }
 #if LITERT_HAS_AHWB_SUPPORT
   if (ahwb_ != nullptr || src.ahwb_ != nullptr) {
-    // Call glFinish() directly because ML_DRIFT_CALL_GL requires at least one
-    // variadic argument.
     glFinish();
-    absl::Status finish_status = ::ml_drift::gl::GetOpenGlErrors();
-    if (!finish_status.ok()) {
-      return Unexpected(
-          kLiteRtStatusErrorRuntimeFailure,
-          absl::StrCat("Failed to finish GL copy for AHWB buffer: ",
-                       finish_status.message()));
-    }
+    LITERT_RETURN_IF_ERROR(CheckGlError("finish GL copy for AHWB buffer"));
   }
 #endif  // LITERT_HAS_AHWB_SUPPORT
   return Expected<void>();
 #else
-  return Unexpected(kLiteRtStatusErrorUnsupported,
-                    "GlBuffer::CopyFrom() is not supported");
+  return MakeGlCopyError(kLiteRtStatusErrorUnsupported,
+                         "GlBuffer::CopyFrom() is not supported");
 #endif  // LITERT_HAS_OPENGL_SUPPORT
 }
 
