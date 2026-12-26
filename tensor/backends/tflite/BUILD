@@ -25,6 +25,8 @@ cc_library(
     srcs = ["arithmetic_tflite.cc"],
     hdrs = ["arithmetic_tflite.h"],
     deps = [
+        "//tensor",
+        "//tensor:arithmetic",
         "//tensor:arithmetic_graph",
         "//tensor:datatypes",
         "//tensor/internal:graph",
@@ -37,6 +39,22 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:source_location",
+    ],
+)
+
+cc_test(
+    name = "arithmetic_tflite_test",
+    srcs = ["arithmetic_tflite_test.cc"],
+    deps = [
+        ":arithmetic_tflite",
+        "//tensor",
+        "//tensor:datatypes",
+        "//tensor/backends/xnnpack:arithmetic",
+        "//tensor/backends/xnnpack:conversion",
+        "//tensor/internal:graph",
+        "//tensor/utils:matchers",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -88,10 +106,12 @@ cc_test(
         "//tensor:buffer",
         "//tensor:datatypes",
         "//tensor/backends/testing:numerical_test_suite",
+        "//tensor/examples/ops/transformer:transformer_ops",
         "//tensor/internal:graph",
         "//tensor/internal:graph_traversal",
         "//tensor/internal:matchers",
         "//tensor/internal:type_id",
+        "//tensor/models/common:transformer_blocks",
         "//tensor/utils:macros",
         "//tensor/utils:matchers",
         "//tflite:framework",

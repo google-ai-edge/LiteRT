@@ -15,6 +15,8 @@ limitations under the License.
 #include "tensor/backends/tflite/arithmetic_tflite.h"
 
 #include <cstddef>
+#include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,13 +25,58 @@ limitations under the License.
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/types/source_location.h"  // from @com_google_absl
+#include "tensor/arithmetic.h"
 #include "tensor/arithmetic_graph.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
+#include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
 #include "tflite/schema/mutable/schema_generated.h"
 
 namespace litert::tensor {
+namespace {
+
+std::optional<tflite::BuiltinOperator> ClampBuiltin(float min, float max) {
+  if (min == -1.0f && max == 1.0f) return tflite::BuiltinOperator_RELU_N1_TO_1;
+  if (min == 0.0f) {
+    if (max == 1.0f) return tflite::BuiltinOperator_RELU_0_TO_1;
+    if (max == 6.0f) return tflite::BuiltinOperator_RELU6;
+    if (max == std::numeric_limits<float>::infinity()) {
+      return tflite::BuiltinOperator_RELU;
+    }
+  }
+  return std::nullopt;
+}
+
+bool IsClampType(Type type) {
+  return type == Type::kFP32 || type == Type::kFP16;
+}
+
+}  // namespace
+
+Tensor<TfLiteMixinTag> Clamp(Tensor<TfLiteMixinTag> input, float min, float max,
+                             absl::SourceLocation loc) {
+  if (!input.GetStatus().ok() || !(min <= max)) {
+    return Clamp<TfLiteMixinTag>(input, min, max, loc);
+  }
+  const Type type = input.GetType();
+  // Leave unsupported types to the mixin without converting the bounds.
+  if (!IsClampType(type) ||
+      (type == Type::kFP32 && ClampBuiltin(min, max).has_value())) {
+    return Clamp<TfLiteMixinTag>(input, min, max, loc);
+  }
+  // Use one element at the input rank so non-scalar bounds have a saved
+  // shape vector. A vector initializer also preserves rank zero.
+  const Shape shape(input.GetShape().size(), 1);
+  auto bound = [&](float value) {
+    return Tensor<TfLiteMixinTag>(
+        {.type = type, .shape = shape, .buffer = std::vector<float>{value}},
+        loc);
+  };
+  return Minimum(Maximum(input, bound(min), loc), bound(max), loc);
+}
+
 absl::StatusOr<::tflite::TensorType> ToTfLite(const Type type) {
   switch (type) {
     case Type::kUnknown:
@@ -182,6 +229,31 @@ absl::StatusOr<TfLiteOpBuildInfo>
 OpMixin<Relu0To1Operation, TfLiteMixinTag>::ToTfLite(
     const graph::Operation& op) const {
   return TfLiteOpBuildInfo(::tflite::BuiltinOperator_RELU_0_TO_1);
+}
+
+absl::StatusOr<TfLiteOpBuildInfo>
+OpMixin<ClampOperation, TfLiteMixinTag>::ToTfLite(
+    const graph::Operation& op) const {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& input, GetInfo(op.inputs[0]));
+  if (input.quantization) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "TFLite Clamp does not support input quantization parameters on %s.",
+        ToString(input.type)));
+  }
+  if (!IsClampType(input.type)) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("TFLite Clamp requires FP32 or FP16 input, got %s.",
+                        ToString(input.type)));
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(const auto& data, op.As<ClampOperation>());
+  if (auto code = ClampBuiltin(data.min, data.max)) {
+    return TfLiteOpBuildInfo(*code);
+  }
+  return absl::UnimplementedError(absl::StrFormat(
+      "No single TFLite builtin implements Clamp [%.9g, %.9g]. Include "
+      "tensor/backends/tflite/arithmetic_tflite.h and call Clamp(x, min, max) "
+      "on a Tensor<TfLiteMixinTag> without explicit template arguments.",
+      data.min, data.max));
 }
 
 absl::StatusOr<TfLiteOpBuildInfo>
