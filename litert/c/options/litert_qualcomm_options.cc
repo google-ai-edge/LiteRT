@@ -129,6 +129,7 @@ struct LrtQualcommOptionsT {
       graph_io_tensor_mem_type;
   std::optional<std::string> schematic_dir;
   std::optional<CustomOpPackage> custom_op_package;
+  std::optional<std::string> custom_op_override_ops;
   std::optional<LrtQualcommOptionsLpaiTarget> lpai_target;
   std::optional<std::uint32_t> lpai_fps;
   std::optional<std::uint32_t> lpai_ftrt_ratio;
@@ -343,6 +344,9 @@ LiteRtStatus LrtCreateQualcommOptionsFromToml(const char* toml_payload,
           if (status == kLiteRtStatusOk) {
             parsed_options->custom_op_package = package;
           }
+        } else if (key == "custom_op_override_ops") {
+          status = LrtQualcommOptionsSetCustomOpOverrideOps(
+              parsed_options, std::string(value).c_str());
         } else if (key == "lpai_target") {
           auto v = litert::internal::ParseTomlInt(value);
           if (!v) return litert::ToLiteRtStatus(v.Error().StatusCC());
@@ -581,6 +585,11 @@ LiteRtStatus LrtGetOpaqueQualcommOptionsData(LrtQualcommOptions options,
                      ";dispatch_package_path:", package.dispatch_package_path,
                      ";target:", package.target, ";")));
   }
+  if (options->custom_op_override_ops.has_value() &&
+      !options->custom_op_override_ops->empty()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeString("custom_op_override_ops",
+                                                *options->custom_op_override_ops));
+  }
   if (options->lpai_target.has_value()) {
     LITERT_RETURN_IF_ERROR(encoder.EncodeInt(
         "lpai_target", static_cast<int>(*options->lpai_target)));
@@ -769,6 +778,26 @@ LiteRtStatus LrtQualcommOptionsGetCustomOpPackage(
   *compile_package_path = package.compile_package_path.c_str();
   *dispatch_package_path = package.dispatch_package_path.c_str();
   *target = package.target.c_str();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsSetCustomOpOverrideOps(
+    LrtQualcommOptions options, const char* op_types) {
+  if (options == nullptr || op_types == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->custom_op_override_ops = op_types;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtQualcommOptionsGetCustomOpOverrideOps(
+    LrtQualcommOptions options, const char** op_types) {
+  if (options == nullptr || op_types == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *op_types = options->custom_op_override_ops.has_value()
+                  ? options->custom_op_override_ops->c_str()
+                  : "";
   return kLiteRtStatusOk;
 }
 

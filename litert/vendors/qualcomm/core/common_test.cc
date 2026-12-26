@@ -407,6 +407,18 @@ TEST(QnnOptionTest, SetCustomOpPackage) {
   EXPECT_EQ(package.target, target);
 }
 
+TEST(QnnOptionTest, SetCustomOpOverrideOpTypes) {
+  Options options;
+  EXPECT_TRUE(options.GetCustomOpOverrideOpTypes().empty());
+
+  options.SetCustomOpOverrideOpTypes({"Softmax", "Conv2d"});
+
+  const auto& names = options.GetCustomOpOverrideOpTypes();
+  EXPECT_EQ(names.size(), 2);
+  EXPECT_TRUE(names.contains("Softmax"));
+  EXPECT_TRUE(names.contains("Conv2d"));
+}
+
 TEST(QnnOptionTest, SetGpuPrecision) {
   Options options;
   options.SetGpuPrecision(GpuPrecision::kHybrid);

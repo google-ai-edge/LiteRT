@@ -1779,6 +1779,26 @@ LiteRtStatus BuildDetectionPostprocessCustomOp(
                                             op_wrappers);
 }
 
+LiteRtStatus BuildBuiltinAsCustomOp(
+    std::vector<::qnn::TensorWrapperRef>& input_tensors,
+    std::vector<::qnn::TensorWrapperRef>& output_tensors,
+    std::vector<::qnn::OpWrapper>& op_wrappers,
+    const ::qnn::CustomOpPackage& custom_op_package,
+    absl::string_view op_type) {
+  if (custom_op_package.name.empty()) {
+    LITERT_LOG(LITERT_ERROR,
+               "Custom op package name is required for built-in op override.");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  op_wrappers.emplace_back(::qnn::CreateCustomOp(
+      custom_op_package.name.c_str(), op_type.data(),
+      std::vector<::qnn::ConstTensorWrapperRef>(input_tensors.begin(),
+                                                input_tensors.end()),
+      std::vector<::qnn::ConstTensorWrapperRef>(output_tensors.begin(),
+                                                output_tensors.end())));
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus BuildCustomOp(const litert::compiler::Op& litert_op,
                            ::qnn::TensorPool& tensor_pool,
                            std::vector<::qnn::TensorWrapperRef>& input_tensors,
@@ -1859,6 +1879,12 @@ LiteRtStatus ConvertOp(const ::qnn::Options& options,
                        size_t op_index, ::qnn::SdkVersion sdk_version) {
   const auto& builders = GetOpBuilders();
   const auto op_code = litert_op.Code();
+  const auto& custom_op_package = options.GetCustomOpPackage();
+  const auto op_type = GetTfliteOpName(op_code);
+  if (options.GetCustomOpOverrideOpTypes().contains(op_type)) {
+    return BuildBuiltinAsCustomOp(input_tensors, output_tensors, op_wrappers,
+                                  custom_op_package, op_type);
+  }
   if (op_code < builders.size() && builders[op_code]) {
     return builders[op_code](litert_op, tensor_pool, input_tensors,
                              output_tensors, op_wrappers,
@@ -1867,7 +1893,7 @@ LiteRtStatus ConvertOp(const ::qnn::Options& options,
   }
   if (op_code == kLiteRtOpCodeTflCustom) {
     return BuildCustomOp(litert_op, tensor_pool, input_tensors, output_tensors,
-                         op_wrappers, options.GetCustomOpPackage());
+                         op_wrappers, custom_op_package);
   }
   LITERT_LOG(LITERT_ERROR, "%s",
              DescribeUnsupportedOp(op_index, litert_op).c_str());
@@ -1950,6 +1976,7 @@ LiteRtStatus MapGraph(const LiteRtCompilerContext* ctx, QnnManager& qnn,
   std::vector<::qnn::OpWrapper> graph_op_wrappers;
   std::ostringstream dump;
   auto ops = graph_mapper.Graph().Ops();
+  const auto& custom_op_package = options.GetCustomOpPackage();
   for (size_t id = 0; id < ops.size(); ++id) {
     const auto& op = ops.at(id);
     std::vector<::qnn::TensorWrapperRef> input_tensors;
@@ -1991,6 +2018,15 @@ LiteRtStatus MapGraph(const LiteRtCompilerContext* ctx, QnnManager& qnn,
     // Move op_wrappers to graph_op_wrappers.
     std::move(op_wrappers.begin(), op_wrappers.end(),
               std::back_inserter(graph_op_wrappers));
+  }
+  const auto custom_ops_converted =
+      std::count_if(graph_op_wrappers.begin(), graph_op_wrappers.end(),
+                    [](const auto& op) { return op.IsCustomPackage(); });
+  if (!custom_op_package.name.empty() && custom_ops_converted == 0) {
+    LITERT_LOG(LITERT_WARNING,
+               "custom_op_package '%s' was set but no ops were converted to "
+               "custom ops.",
+               custom_op_package.name.c_str());
   }
   // TODO (jiunkaiy): Set this graph-to-graph transformation as a compile flag.
   const ::qnn::G2GConfig g2g_option = ::qnn::G2GConfig::kMHAOptPrefill;

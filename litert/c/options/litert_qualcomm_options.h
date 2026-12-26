@@ -509,6 +509,13 @@ LiteRtStatus LrtQualcommOptionsGetCustomOpPackage(
     const char** interface_provider, const char** compile_package_path,
     const char** dispatch_package_path, const char** target);
 
+// Comma-separated TFLite op types to redirect through the custom op package.
+LiteRtStatus LrtQualcommOptionsSetCustomOpOverrideOps(
+    LrtQualcommOptions options, const char* op_types);
+
+LiteRtStatus LrtQualcommOptionsGetCustomOpOverrideOps(
+    LrtQualcommOptions options, const char** op_types);
+
 // LPAI OPTIONS ////////////////////////////////////////////////////////////////
 
 typedef enum LrtQualcommOptionsLpaiTarget {

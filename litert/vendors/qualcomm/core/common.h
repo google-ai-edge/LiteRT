@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "QnnLog.h"  // from @qairt
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 
 // c++ enum and wrapper without dependency.
@@ -289,6 +290,9 @@ class Options {
                           absl::string_view target);
   const CustomOpPackage& GetCustomOpPackage() const;
 
+  void SetCustomOpOverrideOpTypes(absl::flat_hash_set<std::string> op_types);
+  const absl::flat_hash_set<std::string>& GetCustomOpOverrideOpTypes() const;
+
   // LPAI options.
   void SetLpaiTarget(LpaiTarget lpai_target);
   LpaiTarget GetLpaiTarget() const;
@@ -361,8 +365,8 @@ class Options {
   GraphIOTensorMemType graph_io_tensor_mem_type_ =
       GraphIOTensorMemType::kMemHandle;
   std::string schematic_dir_;
-  // Currently we only support one custom op package.
   CustomOpPackage custom_op_package_;
+  absl::flat_hash_set<std::string> custom_op_override_op_types_;
   LpaiTarget lpai_target_ = LpaiTarget::kAdsp;
   std::uint32_t lpai_fps_ = 1;  // QNN_LPAI_GRAPH_DEFAULT_FPS
   std::uint32_t lpai_ftrt_ratio_ = 10;  // QNN_LPAI_GRAPH_DEFAULT_FTRT_RATIO
