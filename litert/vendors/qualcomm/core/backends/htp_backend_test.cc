@@ -3,13 +3,14 @@
 
 #include "litert/vendors/qualcomm/core/backends/htp_backend.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
-#include <thread>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,9 @@
 #include "QnnTypes.h"  // from @qairt
 #include <gtest/gtest.h>
 #include "absl/base/no_destructor.h"  // from @com_google_absl
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "litert/vendors/qualcomm/core/backends/backend_utils.h"
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/core/schema/soc_table.h"
@@ -1163,6 +1167,240 @@ TEST_F(HtpBackendDefaultGraphConfigTest, ValuesReflectOptions) {
   const QnnGraph_Config_t* prio = FindPriority(ext);
   ASSERT_NE(prio, nullptr);
   EXPECT_EQ(prio->priority, QNN_PRIORITY_HIGH);
+}
+
+// Thread-safe fake HTP infrastructure for host-runnable concurrency & lazy-init
+// tests (independent of dynamic libQnnHtp.so availability).
+struct FakeHtpPerfState {
+  bool HasUpVote() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    return upvote_calls >= 1;
+  }
+
+  absl::Mutex mutex;
+  std::optional<uint32_t> created_device_id ABSL_GUARDED_BY(mutex);
+  int create_calls ABSL_GUARDED_BY(mutex) = 0;
+  int destroy_calls ABSL_GUARDED_BY(mutex) = 0;
+  int upvote_calls ABSL_GUARDED_BY(mutex) = 0;
+  int downvote_calls ABSL_GUARDED_BY(mutex) = 0;
+  QnnHtpPerfInfrastructure_DcvsV3_t last_dcvs ABSL_GUARDED_BY(mutex){};
+  bool has_dcvs ABSL_GUARDED_BY(mutex) = false;
+  bool last_is_downvote ABSL_GUARDED_BY(mutex) = false;
+  struct _QnnDevice_Infrastructure_t infra{};
+};
+
+FakeHtpPerfState*& ActiveFakeHtpPerfState() {
+  static FakeHtpPerfState* state = nullptr;
+  return state;
+}
+
+Qnn_ErrorHandle_t FakeHtpCreatePowerConfigId(uint32_t device_id, uint32_t,
+                                             uint32_t* power_config_id) {
+  auto* state = ActiveFakeHtpPerfState();
+  absl::MutexLock lock(state->mutex);
+  state->created_device_id = device_id;
+  ++state->create_calls;
+  *power_config_id = 42;
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t FakeHtpDestroyPowerConfigId(uint32_t) {
+  auto* state = ActiveFakeHtpPerfState();
+  absl::MutexLock lock(state->mutex);
+  ++state->destroy_calls;
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t FakeHtpSetPowerConfig(
+    uint32_t, const QnnHtpPerfInfrastructure_PowerConfig_t** power_configs) {
+  auto* state = ActiveFakeHtpPerfState();
+  absl::MutexLock lock(state->mutex);
+  if (power_configs != nullptr) {
+    for (size_t i = 0; power_configs[i] != nullptr; ++i) {
+      if (power_configs[i]->option ==
+          QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3) {
+        state->last_dcvs = power_configs[i]->dcvsV3Config;
+        state->has_dcvs = true;
+        state->last_is_downvote =
+            state->last_dcvs.sleepLatency == PowerConfig::kSleepMaxLatency;
+        if (state->last_is_downvote) {
+          ++state->downvote_calls;
+        } else {
+          ++state->upvote_calls;
+        }
+      }
+    }
+  }
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t FakeHtpGetInfrastructure(
+    const QnnDevice_Infrastructure_t* infra) {
+  *const_cast<QnnDevice_Infrastructure_t*>(infra) =
+      &ActiveFakeHtpPerfState()->infra;
+  return QNN_SUCCESS;
+}
+
+struct ScopedFakeHtpPerfState {
+  explicit ScopedFakeHtpPerfState(QNN_INTERFACE_VER_TYPE& api) {
+    state.infra.infraType = QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF;
+    state.infra.perfInfra.createPowerConfigId = FakeHtpCreatePowerConfigId;
+    state.infra.perfInfra.destroyPowerConfigId = FakeHtpDestroyPowerConfigId;
+    state.infra.perfInfra.setPowerConfig = FakeHtpSetPowerConfig;
+    ActiveFakeHtpPerfState() = &state;
+
+    platform_info_available = true;
+    test_device_platform_info.v1.hwDevices = test_device_hardware_devices;
+    api.backendCreate = MockBackendCreateNoConfigs;
+    api.backendFree = MockBackendFree;
+    api.deviceGetPlatformInfo = MockDeviceGetPlatformInfo;
+    api.deviceFreePlatformInfo = MockDeviceFreePlatformInfo;
+    api.deviceCreate = MockDeviceCreate;
+    api.deviceFree = MockDeviceFree;
+    api.deviceGetInfrastructure = FakeHtpGetInfrastructure;
+  }
+
+  ~ScopedFakeHtpPerfState() { ActiveFakeHtpPerfState() = nullptr; }
+
+  FakeHtpPerfState state;
+};
+
+TEST(HtpBackendConcurrencyTest, LazySetPerformanceModePreservesInitDeviceId) {
+  QNN_INTERFACE_VER_TYPE api{};
+  ScopedFakeHtpPerfState fake(api);
+
+  Options init_options;
+  init_options.SetLogLevel(LogLevel::kOff);
+  init_options.SetHtpDeviceId(2);
+  init_options.SetHtpPerformanceMode(HtpPerformanceMode::kDefault);
+
+  HtpBackend backend(&api);
+#if defined(__x86_64__) || defined(_M_X64)
+  ASSERT_TRUE(backend.Init(init_options, kFp16SocInfo));
+#else
+  ASSERT_TRUE(backend.Init(init_options, std::nullopt));
+#endif
+  {
+    absl::MutexLock lock(fake.state.mutex);
+    EXPECT_EQ(fake.state.create_calls, 0);
+  }
+
+  // Re-init options leave HtpDeviceId at 0; lazy HtpPerfControl creation must
+  // still use init-time device_id=2.
+  Options reinit_options;
+  reinit_options.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
+  reinit_options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kManual);
+  EXPECT_TRUE(backend.SetPerformanceMode(reinit_options));
+
+  absl::MutexLock lock(fake.state.mutex);
+  EXPECT_EQ(fake.state.create_calls, 1);
+  ASSERT_TRUE(fake.state.created_device_id.has_value());
+  EXPECT_EQ(*fake.state.created_device_id, 2u);
+  EXPECT_TRUE(fake.state.has_dcvs);
+  EXPECT_FALSE(fake.state.last_is_downvote);
+  EXPECT_EQ(fake.state.last_dcvs.busVoltageCornerTarget,
+            DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER);
+}
+
+TEST(HtpBackendConcurrencyTest,
+     AutoToManualCancelsPendingDownvoteAndAppliesManualUpVote) {
+  QNN_INTERFACE_VER_TYPE api{};
+  ScopedFakeHtpPerfState fake(api);
+
+  Options auto_burst;
+  auto_burst.SetLogLevel(LogLevel::kOff);
+  auto_burst.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
+  auto_burst.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kAuto);
+
+  HtpBackend backend(&api);
+#if defined(__x86_64__) || defined(_M_X64)
+  ASSERT_TRUE(backend.Init(auto_burst, kFp16SocInfo));
+#else
+  ASSERT_TRUE(backend.Init(auto_burst, std::nullopt));
+#endif
+
+  backend.ScheduleUpVote();
+  {
+    absl::MutexLock lock(fake.state.mutex);
+    ASSERT_TRUE(fake.state.mutex.AwaitWithTimeout(
+        absl::Condition(&fake.state, &FakeHtpPerfState::HasUpVote),
+        absl::Seconds(2)));
+  }
+
+  backend.ScheduleDownVote();  // Debounced 300ms in burst mode.
+
+  Options manual_burst = auto_burst;
+  manual_burst.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kManual);
+  EXPECT_TRUE(backend.SetPerformanceMode(manual_burst));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  absl::MutexLock lock(fake.state.mutex);
+  EXPECT_EQ(fake.state.downvote_calls, 0);
+  EXPECT_GE(fake.state.upvote_calls, 2);
+  EXPECT_FALSE(fake.state.last_is_downvote);
+  EXPECT_EQ(fake.state.last_dcvs.busVoltageCornerTarget,
+            DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER);
+}
+
+TEST(HtpBackendConcurrencyTest, ConcurrentSetPerformanceModeAndVotingThread) {
+  QNN_INTERFACE_VER_TYPE api{};
+  ScopedFakeHtpPerfState fake(api);
+
+  {
+    Options init_options;
+    init_options.SetLogLevel(LogLevel::kOff);
+    init_options.SetHtpPerformanceMode(HtpPerformanceMode::kPowerSaver);
+    init_options.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kAuto);
+
+    HtpBackend backend(&api);
+#if defined(__x86_64__) || defined(_M_X64)
+    ASSERT_TRUE(backend.Init(init_options, kFp16SocInfo));
+#else
+    ASSERT_TRUE(backend.Init(init_options, std::nullopt));
+#endif
+
+    std::atomic<bool> stop{false};
+    std::thread voter([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        backend.ScheduleUpVote();
+        backend.ScheduleDownVote();
+        std::this_thread::yield();
+      }
+    });
+
+    std::thread reconfigurer([&]() {
+      const HtpPerformanceMode modes[] = {
+          HtpPerformanceMode::kPowerSaver,
+          HtpPerformanceMode::kBalanced,
+          HtpPerformanceMode::kBurst,
+          HtpPerformanceMode::kDefault,
+      };
+      for (int i = 0; i < 40; ++i) {
+        Options opt;
+        opt.SetHtpPerformanceMode(modes[i % 4]);
+        opt.SetHtpPerfCtrlMode((i % 2 == 0) ? HtpPerfCtrlMode::kAuto
+                                            : HtpPerfCtrlMode::kManual);
+        EXPECT_TRUE(backend.SetPerformanceMode(opt));
+      }
+    });
+
+    reconfigurer.join();
+    stop.store(true, std::memory_order_release);
+    voter.join();
+
+    Options final_manual_burst;
+    final_manual_burst.SetHtpPerformanceMode(HtpPerformanceMode::kBurst);
+    final_manual_burst.SetHtpPerfCtrlMode(HtpPerfCtrlMode::kManual);
+    ASSERT_TRUE(backend.SetPerformanceMode(final_manual_burst));
+
+    absl::MutexLock lock(fake.state.mutex);
+    EXPECT_FALSE(fake.state.last_is_downvote);
+    EXPECT_EQ(fake.state.last_dcvs.busVoltageCornerTarget,
+              DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER);
+  }
+
+  absl::MutexLock lock(fake.state.mutex);
+  EXPECT_EQ(fake.state.destroy_calls, 1);
+  EXPECT_TRUE(fake.state.last_is_downvote);
 }
 
 }  // namespace
