@@ -14,6 +14,8 @@
 
 #include "litert/experimental/custom_ops/gated_delta_net/gated_delta_update_tflite_op.h"
 
+#include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "litert/experimental/custom_ops/gated_delta_net/gated_delta_update_impl.h"
@@ -82,12 +84,59 @@ TfLiteStatus PrepareGatedDeltaUpdate(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, k_t->type, kTfLiteFloat32);
   TF_LITE_ENSURE_EQ(context, v_t->type, kTfLiteFloat32);
   TF_LITE_ENSURE_EQ(context, rec_state->type, kTfLiteFloat32);
+
+  // EvalGatedDeltaUpdate indexes every operand with strides derived from the
+  // B / H / H_k / N / D_k / D_v scalars taken from q_t and v_t, so each
+  // operand must hold exactly the number of elements those strides produce.
+  const TfLiteTensor* beta_t = tflite::GetInput(context, node, 3);
+  const TfLiteTensor* g_t = tflite::GetInput(context, node, 4);
+  TF_LITE_ENSURE(context, q_t->dims->size >= 4 && k_t->dims->size >= 4 &&
+                              v_t->dims->size >= 4 &&
+                              rec_state->dims->size >= 4);
+  const int B = v_t->dims->data[0];
+  const int H = v_t->dims->data[1];
+  const int H_k = q_t->dims->data[1];
+  const int N = v_t->dims->data[2];
+  const int D_k = q_t->dims->data[3];
+  const int D_v = v_t->dims->data[3];
+  TF_LITE_ENSURE(context, B > 0 && H > 0 && H_k > 0 && N > 0 && D_k > 0 &&
+                              D_v > 0 && H % H_k == 0);
+  // 64-bit products, so the recurrent-state extent B * H * D_k * D_v is not
+  // truncated for real decoder geometries before it is compared against the
+  // declared tensor extents.
+  const int64_t expected_q_64 = static_cast<int64_t>(B) * H_k * N * D_k;
+  const int64_t expected_v_64 = static_cast<int64_t>(B) * H * N * D_v;
+  const int64_t expected_scalar_64 = static_cast<int64_t>(B) * H * N;
+  const int64_t expected_rec_64 = static_cast<int64_t>(B) * H * D_k * D_v;
+  const int64_t max_flat = std::numeric_limits<int>::max();
+  TF_LITE_ENSURE(context, expected_q_64 <= max_flat &&
+                              expected_v_64 <= max_flat &&
+                              expected_scalar_64 <= max_flat &&
+                              expected_rec_64 <= max_flat);
+  const int expected_q = static_cast<int>(expected_q_64);
+  const int expected_v = static_cast<int>(expected_v_64);
+  const int expected_scalar = static_cast<int>(expected_scalar_64);
+  const int expected_rec = static_cast<int>(expected_rec_64);
+  TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(q_t).FlatSize(),
+                    expected_q);
+  TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(k_t).FlatSize(),
+                    expected_q);
+  TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(v_t).FlatSize(),
+                    expected_v);
+  TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(beta_t).FlatSize(),
+                    expected_scalar);
+  TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(g_t).FlatSize(),
+                    expected_scalar);
+  TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(rec_state).FlatSize(),
+                    expected_rec);
+  TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(new_rec).FlatSize(),
+                    expected_rec);
   if (node->inputs->size == 7) {
     const TfLiteTensor* valid_len = tflite::GetInput(context, node, 6);
     TF_LITE_ENSURE(context, valid_len->type == kTfLiteInt32 ||
                                 valid_len->type == kTfLiteFloat32);
     TF_LITE_ENSURE_EQ(context, tflite::GetTensorShape(valid_len).FlatSize(),
-                      v_t->dims->data[0]);
+                      B);
   }
 
   TfLiteIntArray* out_shape0 = TfLiteIntArrayCopy(v_t->dims);
