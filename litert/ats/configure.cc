@@ -539,7 +539,8 @@ Expected<AtsConf> AtsConf::ParseFlagsAndDoSetup() {
 
 Expected<LiteRtModelT::Ptr> AtsConf::LoadAotModel(
     absl::string_view name) const {
-  if (const size_t pos = name.rfind('/'); pos != absl::string_view::npos) {
+  if (const size_t pos = name.find_last_of("/\\");
+      pos != absl::string_view::npos) {
     name.remove_prefix(pos + 1);
   }
   std::string file_name =

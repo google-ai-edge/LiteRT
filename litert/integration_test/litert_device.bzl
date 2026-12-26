@@ -31,7 +31,7 @@ load("//litert/integration_test:litert_device_common.bzl", "device_rlocation", "
 load("//litert/integration_test:litert_device_script.bzl", "litert_device_script")
 
 # copybara:uncomment_begin(google-only)
-# load("//litert/integration_test/google:mobile_gtest.bzl", "android_device_gtest")
+# load("//litert/integration_test/google:mobile_gtest.bzl", "android_device_gtest", "zip_flat_dir")
 # load("//litert/vendors/apple_coreai/build_defs:xcode27_platform_data.bzl", "xcode27_platform_data")
 # copybara:uncomment_end
 
@@ -247,6 +247,21 @@ def hidden_test_tags():
 #             )
 #             windows_files["extra_files"] = [":" + windows_libs_name]
 #
+#         if aot_models and runtime_aot_models:
+#             fail("aot_models and runtime_aot_models cannot both be set.")
+#         if aot_models:
+#             # Zip build-time AOT directories (e.g. 5k+ SingleOps .tflite files) so
+#             # AiEdgeWindowsModelEval transfers one archive and extracts it into
+#             # staged_dirs\aot_models via dir_tags.
+#             aot_zip_name = "{}_aot_models_zip".format(name)
+#             zip_flat_dir(
+#                 name = aot_zip_name,
+#                 testonly = True,
+#                 src = aot_models,
+#                 tags = hidden_test_tags(),
+#             )
+#             windows_files["aot_models"] = [":" + aot_zip_name]
+#
 #         # Strip bash quotes and caret-escape cmd.exe metacharacters for AiEdgeWindowsModelEval's cmd.exe /s /c "..." wrapper.
 #         windows_exec_args = []
 #         for arg in exec_args:
@@ -254,6 +269,8 @@ def hidden_test_tags():
 #             for ch in ("&", "|", "<", ">", "(", ")"):
 #                 arg = arg.replace(ch, "^" + ch)
 #             windows_exec_args.append(arg)
+#         if aot_models or runtime_aot_models:
+#             windows_exec_args.append("--aot_models_dir=$$(aot_models)")
 #         windows_extra_model_tags = []
 #         for i, m in enumerate(data + extra_models):
 #             tag = "extra_model_{}".format(i)
@@ -265,6 +282,8 @@ def hidden_test_tags():
 #         windows_params = {
 #             "options": " ".join(windows_exec_args),
 #         }
+#         if aot_models or runtime_aot_models:
+#             windows_params["dir_tags"] = "aot_models"
 #         mobile_test(
 #             tags = hidden_test_tags(),
 #             name = name,
@@ -366,7 +385,7 @@ def litert_device_exec(
         runtime_aot_models: If True, configures the Mobile Harness target to push runtime-supplied
             `aot_models` files (e.g., via `--file_aot_models=...`) to the device.
         aot_models: Optional build-time compiled AOT model directory target passed via
-            `--aot_models_dir` on non-Android platforms (e.g. macOS).
+            `--aot_models_dir` on non-Android platforms (e.g. macOS, Windows).
         dimensions: Optional Mobile Harness device dimensions dict or device target label string
             overriding backend default.
         test_timeout_sec: Optional per-test execution timeout in seconds for remote device runs
