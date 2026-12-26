@@ -152,6 +152,7 @@ constexpr LiteRtOpCode kSupportedOps[] = {
     kLiteRtOpCodeTflNotEqual,
     kLiteRtOpCodeShloComposite,
     kLiteRtOpCodeTflL2Normalization,
+    kLiteRtOpCodeTflExp,
 };
 // LINT.ThenChange(./MediaTek_Neuro_Compiler.md:supported_ops)
 // clang-format on
