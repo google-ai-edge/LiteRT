@@ -4298,5 +4298,186 @@ TEST(CompiledModelTest, HostMemoryUndersizedFallsBackToCpuAllocation) {
   LiteRtDestroyModel(model);
   LiteRtDestroyEnvironment(env_ptr);
 }
+
+TEST(CompiledModelTest,
+     SteadyStateHardwareBufferBindingCacheAndRebindInvalidation) {
+  LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                              LiteRtEnvironmentT::CreateWithOptions({}));
+  LiteRtEnvironmentT* env_ptr = env.release();
+
+  ASSERT_EQ(
+      LiteRtRegisterTensorBufferHandlers(
+          env_ptr, kLiteRtTensorBufferTypeUserCustomBuffer, CreateCustomMemory,
+          DestroyCustomMemory, LockCustomMemory, UnlockCustomMemory,
+          /*clear_func=*/nullptr, /*import_func=*/nullptr,
+          kLiteRtEnvOptionTagNull, kLiteRtEnvOptionTagNull),
+      kLiteRtStatusOk);
+
+  std::string path = testing::GetTestFilePath(kModelFileName);
+  LiteRtModel model;
+  ASSERT_EQ(LiteRtCreateModelFromFile(env_ptr, path.c_str(), &model),
+            kLiteRtStatusOk);
+
+  absl::Span<LiteRtSignature> signatures = model->Signatures();
+  ASSERT_EQ(signatures.size(), 1);
+  absl::string_view signature_key = signatures[0]->Key();
+
+  LiteRtOptions jit_compilation_options;
+  ASSERT_EQ(LiteRtCreateOptions(&jit_compilation_options), kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtSetOptionsHardwareAccelerators(jit_compilation_options,
+                                                 kLiteRtHwAcceleratorCpu),
+            kLiteRtStatusOk);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtCompiledModelT::Ptr compiled_model,
+      LiteRtCompiledModelT::Create(env_ptr, model, jit_compilation_options));
+  LiteRtDestroyOptions(jit_compilation_options);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto interp,
+                              GetInterpreter(compiled_model.get()));
+  TfLiteRegistration delegate_kernel_reg = {};
+  delegate_kernel_reg.invoke = [](TfLiteContext* context,
+                                  TfLiteNode* node) -> TfLiteStatus {
+    auto buffer_context = LiteRtExternalLiteRtBufferContextT::GetInstance(
+        reinterpret_cast<TfLiteOpaqueContext*>(context));
+    if (!buffer_context.HasValue()) {
+      return kTfLiteError;
+    }
+    TfLiteTensor* in0 = &context->tensors[node->inputs->data[0]];
+    TfLiteTensor* in1 = &context->tensors[node->inputs->data[1]];
+    TfLiteTensor* out0 = &context->tensors[node->outputs->data[0]];
+    auto b_in0 = (*buffer_context)->GetTensorBuffer(in0);
+    auto b_in1 = (*buffer_context)->GetTensorBuffer(in1);
+    auto b_out0 = (*buffer_context)->GetTensorBuffer(out0);
+    if (!b_in0.HasValue() || !b_in1.HasValue() || !b_out0.HasValue()) {
+      return kTfLiteError;
+    }
+    void* p_in0 = nullptr;
+    void* p_in1 = nullptr;
+    void* p_out0 = nullptr;
+    if (LiteRtLockTensorBuffer(b_in0->get(), &p_in0,
+                               kLiteRtTensorBufferLockModeRead) !=
+            kLiteRtStatusOk ||
+        LiteRtLockTensorBuffer(b_in1->get(), &p_in1,
+                               kLiteRtTensorBufferLockModeRead) !=
+            kLiteRtStatusOk ||
+        LiteRtLockTensorBuffer(b_out0->get(), &p_out0,
+                               kLiteRtTensorBufferLockModeWrite) !=
+            kLiteRtStatusOk) {
+      return kTfLiteError;
+    }
+    const float* f0 = static_cast<const float*>(p_in0);
+    const float* f1 = static_cast<const float*>(p_in1);
+    float* fo = static_cast<float*>(p_out0);
+    for (size_t i = 0; i < kTestOutputSize; ++i) {
+      fo[i] = f0[i] + f1[i];
+    }
+    LiteRtUnlockTensorBuffer(b_out0->get());
+    LiteRtUnlockTensorBuffer(b_in1->get());
+    LiteRtUnlockTensorBuffer(b_in0->get());
+    return kTfLiteOk;
+  };
+  TfLiteDelegate delegate = TfLiteDelegateCreate();
+  delegate.data_ = &delegate_kernel_reg;
+  delegate.Prepare = [](TfLiteContext* context,
+                        TfLiteDelegate* delegate) -> TfLiteStatus {
+    TfLiteIntArray* plan = nullptr;
+    if (context->GetExecutionPlan(context, &plan) != kTfLiteOk) {
+      return kTfLiteError;
+    }
+    return context->ReplaceNodeSubsetsWithDelegateKernels(
+        context, *static_cast<TfLiteRegistration*>(delegate->data_), plan,
+        delegate);
+  };
+  ASSERT_EQ(interp->ModifyGraphWithDelegate(&delegate), kTfLiteOk);
+
+  const LiteRtTensorBufferType kCustomType =
+      kLiteRtTensorBufferTypeUserCustomBuffer;
+  for (TfLiteTensor* t :
+       {interp->input_tensor(0), interp->input_tensor(1),
+        interp->output_tensor(0)}) {
+    LiteRtTensorBufferRequirements reqs;
+    ASSERT_EQ(LiteRtCreateTensorBufferRequirements(
+                  /*num_supported_tensor_buffer_types=*/1, &kCustomType,
+                  /*buffer_size=*/sizeof(float) * kTestOutputSize,
+                  /*num_strides=*/0, /*strides=*/nullptr, &reqs),
+              kLiteRtStatusOk);
+    ASSERT_EQ(compiled_model->GetBufferContext()->RegisterBufferRequirements(
+                  t, LiteRtTensorBufferRequirementsPtr(reqs)),
+              kLiteRtStatusOk);
+  }
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<LiteRtTensorBuffer> hw_inputs,
+      CreateInputBuffersFromRequirements(env_ptr, *model, signature_key,
+                                         *compiled_model));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<LiteRtTensorBuffer> hw_outputs_1,
+      CreateOutputBuffersOfType(env_ptr, *model, signature_key, kCustomType,
+                                sizeof(float) * kTestOutputSize));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<LiteRtTensorBuffer> hw_outputs_2,
+      CreateOutputBuffersOfType(env_ptr, *model, signature_key, kCustomType,
+                                sizeof(float) * kTestOutputSize));
+
+  TensorBuffer::WrapCObject(hw_inputs[0], OwnHandle::kNo)
+      .Write<float>(absl::MakeConstSpan(kTestInput0Tensor, kTestInput0Size));
+  TensorBuffer::WrapCObject(hw_inputs[1], OwnHandle::kNo)
+      .Write<float>(absl::MakeConstSpan(kTestInput1Tensor, kTestInput1Size));
+
+  bool async = false;
+  LITERT_ASSERT_OK(
+      compiled_model->Run(signature_key, hw_inputs, hw_outputs_1, async));
+  const uint64_t gen_after_first_run =
+      compiled_model->GetBufferContext()->registration_generation();
+  EXPECT_GT(gen_after_first_run, 0u);
+
+  // Steady-state Run #2 with identical buffers must skip re-registration
+  // (leaving registration_generation unchanged) while still observing in-place
+  // buffer data updates via GetTensorBuffer() L1 cache.
+  const float kUpdatedInput0[] = {10.0f, 20.0f};
+  const float kExpectedUpdated[] = {10.0f + kTestInput1Tensor[0],
+                                    20.0f + kTestInput1Tensor[1]};
+  TensorBuffer::WrapCObject(hw_inputs[0], OwnHandle::kNo)
+      .Write<float>(absl::MakeConstSpan(kUpdatedInput0, kTestInput0Size));
+  LITERT_ASSERT_OK(
+      compiled_model->Run(signature_key, hw_inputs, hw_outputs_1, async));
+  EXPECT_EQ(compiled_model->GetBufferContext()->registration_generation(),
+            gen_after_first_run);
+  {
+    float out_vals[kTestOutputSize] = {};
+    ASSERT_TRUE(TensorBuffer::WrapCObject(hw_outputs_1[0], OwnHandle::kNo)
+                    .Read<float>(absl::MakeSpan(out_vals, kTestOutputSize)));
+    EXPECT_THAT(out_vals, Pointwise(FloatNear(1e-5), kExpectedUpdated));
+  }
+
+  // Rebinding output to hw_outputs_2 must invalidate the steady-state cache and
+  // advance registration_generation without overwriting hw_outputs_1.
+  const float kThirdInput0[] = {100.0f, 200.0f};
+  const float kExpectedThird[] = {100.0f + kTestInput1Tensor[0],
+                                  200.0f + kTestInput1Tensor[1]};
+  TensorBuffer::WrapCObject(hw_inputs[0], OwnHandle::kNo)
+      .Write<float>(absl::MakeConstSpan(kThirdInput0, kTestInput0Size));
+  LITERT_ASSERT_OK(
+      compiled_model->Run(signature_key, hw_inputs, hw_outputs_2, async));
+  EXPECT_GT(compiled_model->GetBufferContext()->registration_generation(),
+            gen_after_first_run);
+  {
+    float out_vals_2[kTestOutputSize] = {};
+    ASSERT_TRUE(TensorBuffer::WrapCObject(hw_outputs_2[0], OwnHandle::kNo)
+                    .Read<float>(absl::MakeSpan(out_vals_2, kTestOutputSize)));
+    EXPECT_THAT(out_vals_2, Pointwise(FloatNear(1e-5), kExpectedThird));
+
+    float out_vals_1[kTestOutputSize] = {};
+    ASSERT_TRUE(TensorBuffer::WrapCObject(hw_outputs_1[0], OwnHandle::kNo)
+                    .Read<float>(absl::MakeSpan(out_vals_1, kTestOutputSize)));
+    EXPECT_THAT(out_vals_1, Pointwise(FloatNear(1e-5), kExpectedUpdated));
+  }
+
+  for (auto& buf : hw_inputs) LiteRtDestroyTensorBuffer(buf);
+  for (auto& buf : hw_outputs_1) LiteRtDestroyTensorBuffer(buf);
+  for (auto& buf : hw_outputs_2) LiteRtDestroyTensorBuffer(buf);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(env_ptr);
+}
 }  // namespace
 }  // namespace litert
