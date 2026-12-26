@@ -332,11 +332,20 @@ LiteRtDispatchInvocationContextT::GetTensorBufferRequirements(
 
   static constexpr std::array<const LiteRtTensorBufferType, 1>
       kRawTensorBufferTypes = {kLiteRtTensorBufferTypeHostMemory};
+#if LITERT_HAS_AHWB_SUPPORT
+  static constexpr std::array<const LiteRtTensorBufferType, 3>
+      kMemHandleTensorBufferTypes = {
+          kLiteRtTensorBufferTypeFastRpc,
+          kLiteRtTensorBufferTypeDmaBuf,
+          kLiteRtTensorBufferTypeAhwb,
+      };
+#else
   static constexpr std::array<const LiteRtTensorBufferType, 2>
       kMemHandleTensorBufferTypes = {
           kLiteRtTensorBufferTypeFastRpc,
           kLiteRtTensorBufferTypeDmaBuf,
       };
+#endif  // LITERT_HAS_AHWB_SUPPORT
   // QnnGpu imports the DMA-BUF fd as OpenCL memory and rejects
   // QNN_MEM_TYPE_ION (i.e. FastRPC-backed buffers), so advertise only
   // DMA-BUF for the GPU backend.
