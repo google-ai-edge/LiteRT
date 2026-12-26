@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/conv2d.h"
 
@@ -27,6 +32,7 @@
 #include "litert/vendors/arm_vulkan_ml/compiler/emission.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/quantization.h"
 #include "spirv/unified1/spirv.hpp"  // from @arm_vulkan_ml_dep_spirv_headers
+#include "tflite/kernels/internal/quantization_util.h"
 namespace litert::arm_vulkan_ml {
 namespace {
 Conv2dSpec Fixture() {
@@ -236,6 +242,52 @@ TEST(Conv2d, RejectsUnsafeOrInconsistentMetadata) {
   s = Fixture();
   s.stride[0] = 0;
   EXPECT_FALSE(AnalyzeConv2d(s, reason));
+}
+
+TEST(Conv2d, AcceptsMismatchedScaleForZeroBias) {
+  auto spec = Fixture();
+  spec.bias[1] = 0;
+  spec.bias_scales[1] *= 2;
+  std::string reason;
+  const auto plan = AnalyzeConv2d(spec, reason);
+  ASSERT_TRUE(plan) << reason;
+  EXPECT_EQ(plan->spec.bias[1], 0);
+}
+
+TEST(Conv2d, ClearsUnsafeChannelWithIneffectiveMultiplier) {
+  auto spec = Fixture();
+  spec.bias[2] = INT32_MIN;
+  std::string reason;
+  const auto plan = AnalyzeConv2d(spec, reason);
+  ASSERT_TRUE(plan) << reason;
+  EXPECT_EQ(plan->spec.bias[2], 0);
+  EXPECT_EQ(plan->accumulator_ranges[2].minimum, 0);
+  EXPECT_EQ(plan->accumulator_ranges[2].maximum, 0);
+  EXPECT_EQ((std::vector<int8_t>(plan->spec.weights.begin() + 36,
+                                 plan->spec.weights.end())),
+            std::vector<int8_t>(18, 0));
+  EXPECT_EQ(plan->spec.weights[35], 2);
+}
+
+TEST(Conv2d, PreservesMultiplierRoundedUpAtUnderflowBoundary) {
+  auto spec = Fixture();
+  spec.input_scale = 1.0f + 0x1p-23f;
+  spec.output_scale = 1.0f;
+  spec.weight_scales[0] = (1.0f - 0x1p-23f) * 0x1p-32f;
+  for (size_t i = 0; i < spec.bias_scales.size(); ++i) {
+    spec.bias_scales[i] = spec.input_scale * spec.weight_scales[i];
+  }
+  spec.bias[0] = INT32_MAX;
+  const double scale = spec.bias_scales[0] / spec.output_scale;
+  ASSERT_LT(scale, 0x1p-32);
+  int32_t multiplier;
+  int shift;
+  tflite::QuantizeMultiplier(scale, &multiplier, &shift);
+  ASSERT_NE(multiplier, 0);
+  ASSERT_EQ(shift, -31);
+  std::string reason;
+  EXPECT_FALSE(AnalyzeConv2d(spec, reason));
+  EXPECT_NE(reason.find("range safety"), std::string::npos);
 }
 
 TEST(Conv2d,

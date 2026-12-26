@@ -30,6 +30,7 @@ cc_library(
     ],
     deps = [
         ":quantization",
+        "//tflite/kernels/internal:quantization_util",
         "@arm_vulkan_ml_dep_spirv_headers//:spirv_cpp_headers",
         "@tosa_for_spirv_codegen",
     ],
@@ -226,6 +227,7 @@ cc_test(
     deps = [
         ":conv2d",
         ":quantization",
+        "//tflite/kernels/internal:quantization_util",
         "@arm_vulkan_ml_dep_spirv_headers//:spirv_cpp_headers",
         "@com_google_googletest//:gtest_main",
         "@tosa_for_spirv_codegen",
@@ -264,6 +266,7 @@ litert_dynamic_lib(
         "//litert/c:litert_builder_header",
         "//litert/c:litert_common",
         "//litert/c:litert_model",
+        "//litert/c:litert_op_code",
         "//litert/c/internal:litert_compiler_context",
         "//litert/c/internal:litert_logging",
         "//litert/c/options:litert_arm_vulkan_ml_options",
@@ -275,6 +278,10 @@ litert_dynamic_lib(
         "//litert/cc/internal:litert_opaque_options_wrapper",
         "//litert/cc/internal:litert_options_wrapper",
         "//litert/cc/options:litert_arm_vulkan_ml_options",
+        "//litert/compiler/cc:litert_builder",
+        "//litert/compiler/cc:litert_matchers",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
         "//litert/vendors/arm_vulkan_ml/common:arm_vulkan_ml_jit_executable",
         "//litert/vendors/c:litert_compiler_plugin_api",
         "@com_google_absl//absl/time",
@@ -295,7 +302,10 @@ sh_test(
 cc_test(
     name = "compiler_plugin_test",
     srcs = ["compiler_plugin_test.cc"],
-    data = ["//litert/test:tflite_test_data"],
+    data = [
+        ":compiler_plugin_so",
+        "//litert/test:tflite_test_data",
+    ],
     linkstatic = True,
     tags = [
         # Tests with ungrte deps do not currently work on forge.
@@ -320,12 +330,17 @@ cc_test(
         "//litert/cc:litert_options",
         "//litert/cc/internal:litert_extended_model",
         "//litert/cc/options:litert_arm_vulkan_ml_options",
+        "//litert/compiler/plugin:compiler_plugin",
         "//litert/core/model",
+        "//litert/core/model:model_serialize",
+        "//litert/test:common",
         "//litert/test:load_test_model",
         "//litert/test:matchers",
         "//litert/vendors/c:litert_compiler_plugin",
         "//litert/vendors/c:litert_compiler_plugin_api",
         "//litert/vendors/cc:litert_compiler_plugin",
+        "//tflite:framework",
+        "//tflite/kernels:reference_ops",
         "//tflite/schema:schema_fbs",
     ],
 )

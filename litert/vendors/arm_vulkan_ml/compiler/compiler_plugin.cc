@@ -13,11 +13,16 @@
 // limitations under the License.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
-// <open-source-office@arm.com> SPDX-License-Identifier: Apache-2.0
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 //
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +33,7 @@
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model.h"
+#include "litert/c/litert_op_code.h"
 #include "litert/c/options/litert_arm_vulkan_ml_options.h"
 #include "litert/cc/internal/litert_context_wrapper.h"
 #include "litert/cc/internal/litert_extended_model.h"
@@ -37,6 +43,10 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/options/litert_arm_vulkan_ml_options.h"
+#include "litert/compiler/cc/litert_builder.h"
+#include "litert/compiler/cc/litert_matchers.h"
+#include "litert/compiler/cc/litert_model.h"
+#include "litert/compiler/cc/litert_op_options.h"
 #include "litert/vendors/arm_vulkan_ml/common/arm_vulkan_ml_jit_executable.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/op_registry.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
@@ -49,6 +59,124 @@ namespace {
 
 constexpr char kPluginManufacturer[] = "ArmVulkanML";
 constexpr char kDefaultSocModel[] = "Generic";
+
+template <size_t N>
+std::optional<std::array<int32_t, N>>
+ReadShapeInts(const litert::compiler::Tensor &tensor, size_t rank) {
+  const auto type = tensor.RankedTensorType();
+  if (!type || !tensor.IsConstant() || tensor.HasQuantization() ||
+      type->ElementType() != litert::ElementType::Int32 ||
+      type->Layout().HasStrides()) {
+    return std::nullopt;
+  }
+  const auto dims = type->Layout().Dimensions();
+  const auto bytes = tensor.Weights().Bytes();
+  if (dims.size() != rank ||
+      (rank == 1 && dims[0] != static_cast<int32_t>(N)) ||
+      bytes.size() != N * sizeof(int32_t)) {
+    return std::nullopt;
+  }
+  std::array<int32_t, N> result;
+  std::memcpy(result.data(), bytes.data(), bytes.size());
+  return result;
+}
+
+bool HasFixedChannelCount(const litert::compiler::Tensor &tensor,
+                          int32_t channels) {
+  using namespace litert::compiler;
+  Tensor depthwise, filter, axes;
+  const auto convolution = m_CaptureOrSameAs(
+      &depthwise,
+      m_Op<kLiteRtOpCodeTflDepthwiseConv2d>(
+          m_Any(), m_CaptureOrSameAs(&filter, m_IsConstant()), m_Any()));
+  const auto activation =
+      m_Op<kLiteRtOpCodeTflLogistic>(m_CaptureOrSameAs(&depthwise, m_Any()));
+  const auto mean =
+      m_AllOf(m_Op<kLiteRtOpCodeTflMean>(
+                  m_Op<kLiteRtOpCodeTflMul>(convolution, activation),
+                  m_CaptureOrSameAs(&axes, m_Any())),
+              m_Options<MeanOptions>(
+                  [](const auto &options) { return !options.keep_dims; }));
+  if (!mean.Match(tensor) ||
+      ReadShapeInts<2>(axes, 1) != std::array<int32_t, 2>{1, 2}) {
+    return false;
+  }
+  const auto type = filter.RankedTensorType();
+  if (!type)
+    return false;
+  const auto dims = type->Layout().Dimensions();
+  return dims.size() == 4 && dims[3] == channels;
+}
+
+LiteRtStatus FoldReshapeShape(const LiteRtCompilerContext *context,
+                             LiteRtBuilder builder_handle, LiteRtOp handle) {
+  using namespace litert::compiler;
+  const Op reshape(context, handle);
+  Op pack, slice, shape;
+  Tensor source;
+  const auto query = m_CaptureOrSameAs(
+      &shape, m_Op<kLiteRtOpCodeTflShape>(m_CaptureOrSameAs(&source, m_Any())));
+  const auto shrink = m_CaptureOrSameAs(
+      &slice, m_Op<kLiteRtOpCodeTflStridedSlice>(
+                  query, m_Any(), m_Any(), m_Any()));
+  const auto chain = m_Op<kLiteRtOpCodeTflReshape>(
+      m_Any(),
+      m_CaptureOrSameAs(&pack, m_Op<kLiteRtOpCodeTflPack>(
+                                  shrink, m_Any(), m_Any(), m_Any())));
+  if (!chain.Match(reshape))
+    return kLiteRtStatusPatternNoMatch;
+
+  const auto shape_input = *reshape.Input(1);
+  const std::array controls{shape_input, *pack.Input(0), *slice.Input(0)};
+  for (const auto &control : controls) {
+    const auto type = control.RankedTensorType();
+    if (!type || type->ElementType() != litert::ElementType::Int32 ||
+        type->Layout().HasStrides() || control.HasQuantization() ||
+        control.Uses().size() != 1 ||
+        control.IsSubgraphOutput(builder_handle)) {
+      return kLiteRtStatusPatternNoMatch;
+    }
+  }
+  const auto pack_options = GetOptionsAs<PackOptions>(context, pack.Get());
+  const auto options = GetOptionsAs<StridedSliceOptions>(context, slice.Get());
+  const auto begin = ReadShapeInts<1>(*slice.Input(1), 1);
+  const auto end = ReadShapeInts<1>(*slice.Input(2), 1);
+  const auto stride = ReadShapeInts<1>(*slice.Input(3), 1);
+  if (!pack_options || (pack_options->axis != 0 && pack_options->axis != -1) ||
+      !options || options->begin_mask || options->ellipsis_mask ||
+      options->new_axis_mask || options->shrink_axis_mask != 1 ||
+      options->offset || begin != std::array<int32_t, 1>{0} || !end ||
+      stride != std::array<int32_t, 1>{1}) {
+    return kLiteRtStatusPatternNoMatch;
+  }
+
+  const auto packed_type = shape_input.RankedTensorType();
+  const auto packed_dims = packed_type->Layout().Dimensions();
+  const auto channels = ReadShapeInts<1>(*pack.Input(3), 0);
+  // Spatial mean produces [batch, channels] with channels fixed by the
+  // depthwise filter. The reshape can infer batch from its element count.
+  if (packed_dims.size() != 1 || packed_dims[0] != 4 ||
+      source.Get() != reshape.Input(0)->Get() ||
+      ReadShapeInts<1>(*pack.Input(1), 0) != std::array<int32_t, 1>{1} ||
+      ReadShapeInts<1>(*pack.Input(2), 0) != std::array<int32_t, 1>{1} ||
+      !channels || (*channels)[0] <= 0 ||
+      !HasFixedChannelCount(source, (*channels)[0])) {
+    return kLiteRtStatusPatternNoMatch;
+  }
+
+  const Builder builder(context, builder_handle);
+  const auto spec = RankedTensorSpecBuilder(*packed_type)
+                        .WithTensorName(std::string(shape_input.Name()))
+                        .Build();
+  LITERT_ASSIGN_OR_RETURN(auto constant, builder.BuildTensor(spec));
+  const std::array<int32_t, 4> values{-1, 1, 1, (*channels)[0]};
+  LITERT_RETURN_IF_ERROR(builder.BuildWeights<int32_t>(values, constant));
+  LITERT_RETURN_IF_ERROR(builder.SetOpInput(reshape, 1, constant));
+  for (const auto &op : {pack, slice, shape}) {
+    LITERT_RETURN_IF_ERROR(builder.EraseOp(op));
+  }
+  return kLiteRtStatusOk;
+}
 
 }  // namespace
 
@@ -430,8 +558,9 @@ LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
       num_patterns == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  *transformations = nullptr;
-  *num_patterns = 0;
+  static LiteRtTransformation fold_shape{FoldReshapeShape, "FoldReshapeShape"};
+  *transformations = &fold_shape;
+  *num_patterns = 1;
   return kLiteRtStatusOk;
 }
 
