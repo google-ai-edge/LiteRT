@@ -65,15 +65,20 @@ class CastBf16OpsToF32 : public RewritePattern {
 
  private:
   LogicalResult match(Operation& op) const {
-    // Skip cast ops, constants, zero-operand ops, terminators, return-like ops,
-    // region-bearing ops (e.g. tfl.while, tfl.if), and call ops to prevent type
-    // mismatches with nested block arguments or function signatures.
+    // Skip cast ops, resource variable access ops (to preserve BF16 variable
+    // storage like constants and var_handle), constants, zero-operand ops,
+    // terminators, return-like ops, region-bearing ops (e.g. tfl.while,
+    // tfl.if), and call ops to prevent type mismatches with nested block
+    // arguments or function signatures.
     //
     // stablehlo.composite is also skipped: its operand/result types must stay
     // in sync with its decomposition function's signature, which this pass does
     // not rewrite. It is matched by name because this pass intentionally does
     // not depend on the StableHLO dialect.
-    if (isa<mlir::litert_compiler::tfl::CastOp>(op) || op.hasTrait<OpTrait::ConstantLike>() ||
+    if (isa<mlir::litert_compiler::tfl::CastOp,
+            mlir::litert_compiler::tfl::ReadVariableOp,
+            mlir::litert_compiler::tfl::AssignVariableOp>(op) ||
+        op.hasTrait<OpTrait::ConstantLike>() ||
         op.getName().hasTrait<OpTrait::ZeroOperands>() ||
         op.hasTrait<OpTrait::IsTerminator>() ||
         op.hasTrait<OpTrait::ReturnLike>() || op.getNumRegions() > 0 ||
