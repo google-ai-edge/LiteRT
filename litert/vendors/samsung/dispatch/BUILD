@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//litert/build_common:litert_build_defs.bzl", "litert_dynamic_lib")
 load("//litert/build_common:special_rule.bzl", "litert_android_linkopts")
@@ -22,10 +24,9 @@ package(
     default_visibility = ["//visibility:private"],
 )
 
-litert_dynamic_lib(
-    name = "dispatch_api",
+cc_library(
+    name = "dispatch_api_cc",
     srcs = [
-        "dispatch_api.cc",
         "enn_manager.cc",
         "litert_dispatch_device_context.cc",
         "litert_dispatch_invocation_context.cc",
@@ -38,6 +39,28 @@ litert_dynamic_lib(
         "litert_dispatch_invocation_context.h",
         "litert_weight_binary_manager.h",
     ],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_header",
+        "//litert/c:litert_tensor_buffer_header",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_logging",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_scheduling_info",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc:litert_ranked_tensor_type",
+        "//litert/cc/internal:litert_shared_library",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "//litert/vendors/samsung/schema:litert_samsung_header",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+litert_dynamic_lib(
+    name = "dispatch_api",
+    srcs = ["dispatch_api.cc"],
     copts = [
         "-Os",
         "-fno-exceptions",
@@ -49,31 +72,28 @@ litert_dynamic_lib(
     export_litert_only = True,
     linkopts = litert_android_linkopts() + [
         "-Wl,-soname=libLiteRtDispatch_Samsung.so",
-        "-Wl,-lc++abi",  # copybara:comment
-    ],
+    ] + select({
+        "//litert:android": ["-Wl,-lc++abi"],
+        "//conditions:default": [],
+    }),
     shared_lib_name = "dispatch_api_so",
     so_name = "libLiteRtDispatch_Samsung.so",
     visibility = ["//litert:litert_public"],
     deps = [
+        ":dispatch_api_cc",
         "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_environment_options_header",
-        "//litert/c:litert_model_header",
         "//litert/c:litert_model_types",
         "//litert/c:litert_opaque_options_header",
         "//litert/c:litert_options_header",
-        "//litert/c:litert_tensor_buffer_header",
-        "//litert/c:litert_tensor_buffer_types",
         "//litert/c/internal:litert_logging",
         "//litert/c/internal:litert_logging_helper_with_runtime_context",
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/c/internal:litert_scheduling_info",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
-        "//litert/cc:litert_ranked_tensor_type",
-        "//litert/cc/internal:litert_shared_library",
         "//litert/vendors/c:litert_dispatch_c_api",
-        "//litert/vendors/samsung/schema:litert_samsung_header",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/strings:string_view",
     ],
@@ -88,5 +108,26 @@ sh_test(
     ],
     data = [
         ":dispatch_api_so",
+    ],
+)
+
+cc_test(
+    name = "litert_dispatch_invocation_context_test",
+    size = "small",
+    srcs = ["litert_dispatch_invocation_context_test.cc"],
+    # Samsung dispatch uses POSIX APIs (<unistd.h>).
+    target_compatible_with = select({
+        "//litert:android": [],
+        "//litert:linux": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dispatch_api_cc",
+        "//litert/c:litert_common",
+        "//litert/cc:litert_expected",
+        "//litert/test:matchers",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_googletest//:gtest_main",
     ],
 )
