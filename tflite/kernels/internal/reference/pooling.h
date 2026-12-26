@@ -16,6 +16,7 @@ limitations under the License.
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_POOLING_H_
 
 #include <algorithm>
+#include <cmath>
 
 #include "tflite/kernels/internal/common.h"
 #include "tflite/kernels/internal/cppmath.h"
@@ -229,9 +230,11 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
                  ++filter_x) {
               const int in_x = in_x_origin + filter_x;
               const int in_y = in_y_origin + filter_y;
-              max = std::max(
-                  max,
-                  input_data[Offset(input_shape, batch, in_y, in_x, channel)]);
+              const float value =
+                  input_data[Offset(input_shape, batch, in_y, in_x, channel)];
+              // NaN propagates: a NaN input replaces any number, and once
+              // max is NaN no later value replaces it.
+              if (std::isnan(value) || value > max) max = value;
             }
           }
           output_data[Offset(output_shape, batch, out_y, out_x, channel)] =
