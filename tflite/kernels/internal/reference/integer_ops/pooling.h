@@ -140,11 +140,12 @@ inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
   }
 }
 
-inline bool AveragePool(const PoolParams& params,
-                        const RuntimeShape& input_shape,
-                        const int16_t* input_data,
-                        const RuntimeShape& output_shape,
-                        int16_t* output_data) {
+template <typename Accumulator>
+inline bool AveragePoolInt16(const PoolParams& params,
+                             const RuntimeShape& input_shape,
+                             const int16_t* input_data,
+                             const RuntimeShape& output_shape,
+                             int16_t* output_data) {
   TFLITE_DCHECK_LE(params.quantized_activation_min,
                    params.quantized_activation_max);
   TFLITE_DCHECK_EQ(input_shape.DimensionsCount(), 4);
@@ -173,7 +174,7 @@ inline bool AveragePool(const PoolParams& params,
           const int filter_y_start = std::max(0, -in_y_origin);
           const int filter_y_end =
               std::min(params.filter_height, input_height - in_y_origin);
-          int32_t acc = 0;
+          Accumulator acc = 0;
           int filter_count = 0;
           for (int filter_y = filter_y_start; filter_y < filter_y_end;
                ++filter_y) {
@@ -190,8 +191,8 @@ inline bool AveragePool(const PoolParams& params,
           // Round to the closest integer value.
           acc = acc > 0 ? (acc + filter_count / 2) / filter_count
                         : (acc - filter_count / 2) / filter_count;
-          acc = std::max(acc, params.quantized_activation_min);
-          acc = std::min(acc, params.quantized_activation_max);
+          acc = std::max<Accumulator>(acc, params.quantized_activation_min);
+          acc = std::min<Accumulator>(acc, params.quantized_activation_max);
           output_data[Offset(output_shape, batch, out_y, out_x, channel)] =
               static_cast<int16_t>(acc);
         }
@@ -199,6 +200,23 @@ inline bool AveragePool(const PoolParams& params,
     }
   }
   return true;
+}
+
+inline bool AveragePool(const PoolParams& params,
+                        const RuntimeShape& input_shape,
+                        const int16_t* input_data,
+                        const RuntimeShape& output_shape,
+                        int16_t* output_data) {
+  // At 65536 samples, summing INT16_MIN fits in int32, but subtracting
+  // the rounding offset does not. Keep 32-bit division for smaller windows.
+  const int64_t area =
+      static_cast<int64_t>(params.filter_width) * params.filter_height;
+  if (area <= 65535) {
+    return AveragePoolInt16<int32_t>(params, input_shape, input_data,
+                                     output_shape, output_data);
+  }
+  return AveragePoolInt16<int64_t>(params, input_shape, input_data,
+                                   output_shape, output_data);
 }
 
 inline void MaxPool(const PoolParams& params, const RuntimeShape& input_shape,
