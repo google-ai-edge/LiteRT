@@ -20,7 +20,6 @@ package(
     default_visibility = [
         # copybara:uncomment_begin(oss litert_lm)
         # "//litert:litert_public",
-        # "//third_party/py/litert_torch:__subpackages__",
         # copybara:uncomment_end_and_comment_begin
         "//visibility:public",
         # copybara:comment_end
