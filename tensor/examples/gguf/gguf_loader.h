@@ -218,18 +218,33 @@ class GgufLoader {
   // `float_zero_points`; `Q3_K` -> `kI4` with `block_size = 16`; `Q5_0` /
   // `Q5_1` -> `kI8` with `block_size = 32`; `Q6_K` -> `kI8` with
   // `block_size = 16`; `IQ4_NL` / `IQ4_XS` -> `kI8` with `block_size = 32`) for
-  // FP32-scale backends that support `Type::kI2`, blockwise `kI8`, and
-  // arbitrary block sizes (such as YNNPACK). Note that the native unpackers
-  // preserve FP32-normal scales (`>= FLT_MIN`, unclipped above FP16 max) and
-  // mark `SetPreSanitized(true)` to skip FP16-range clamping; do not enable on
-  // FP16-scale backends (such as ML Drift or XNNPACK) that require FP16-normal
-  // scale bounds. Disabled by default so XNNPACK and ML Drift continue
-  // receiving `kI4`/`kI8` with `block_size = 32` or per-channel `kI8`.
+  // backends that support `Type::kI2`, blockwise `kI8`, and `block_size = 16`
+  // (such as YNNPACK and ML Drift). Native unpackers preserve FP32-normal
+  // scales (`>= FLT_MIN`, unclipped above FP16 max) and mark
+  // `SetPreSanitized(true)` to skip FP16-range clamping; do not enable on
+  // XNNPACK, which requires FP16/BF16-normal symmetric bounds. Disabled by
+  // default so XNNPACK continues receiving `kI4`/`kI8` with `block_size = 32`
+  // or per-channel `kI8`.
   void SetNativeSubblockQuantization(bool enabled) {
     native_subblock_quantization_ = enabled;
   }
   bool native_subblock_quantization() const {
     return native_subblock_quantization_;
+  }
+
+  // Controls whether stacked MoE expert matrices (`*_exps.weight`) also use
+  // `Type::kI2` / `block_size = 16` sub-block unpacking (`Q2_K`, `Q3_K`,
+  // `Q6_K`) when `native_subblock_quantization` is enabled (default `true`).
+  // Backends whose fused MoE shader only supports `{32, 64, 128, 256}` `kI4`
+  // and `block_size = 32` `kI8` (such as ML Drift) set this to `false`, keeping
+  // dense projections and `block_size = 32` expert formats (`Q5_0`, `Q5_1`,
+  // `IQ4_NL`, `IQ4_XS`) lossless while unpacking `Q2_K`/`Q3_K`/`Q6_K` stacked
+  // experts into `block_size = 32` `kI4`/`kI8`.
+  void SetNativeSubblockStackedExperts(bool enabled) {
+    native_subblock_stacked_experts_ = enabled;
+  }
+  bool native_subblock_stacked_experts() const {
+    return native_subblock_stacked_experts_;
   }
 
   // Configures the block size (`32`, `64`, `128`, or `256`) used when
@@ -313,6 +328,7 @@ class GgufLoader {
   std::vector<std::string> tensor_names_;
   bool lazy_quantized_matrices_ = false;
   bool native_subblock_quantization_ = false;
+  bool native_subblock_stacked_experts_ = true;
   int low_bit_block_size_ = 32;
   int compact_q4_experts_block_size_ = 0;
   int compact_q4_down_experts_block_size_ = 0;

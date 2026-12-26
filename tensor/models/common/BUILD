@@ -661,8 +661,12 @@ cc_test(
     srcs = ["ml_drift_runtime_backend_test.cc"],
     tags = ["no_oss"],
     deps = [
+        ":decoder_forward_pass",
         ":ml_drift_runtime_backend",
         ":tensor_api_decoder",
+        "//tensor/examples/utils:tensor_mapping",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest_main",
     ],
 )

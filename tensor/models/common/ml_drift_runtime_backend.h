@@ -535,6 +535,8 @@ class MlDriftRuntimeBackend
     return internal::MlDriftSupportsDeviceMaskAndRope();
   }
   bool SupportsBlockwiseInt2() const override { return true; }
+  bool SupportsNativeSubblockQuantization() const override { return true; }
+  bool SupportsNativeSubblockStackedExperts() const override { return false; }
 
   bool PrefersFixedPrefillShapes() const override { return true; }
 
