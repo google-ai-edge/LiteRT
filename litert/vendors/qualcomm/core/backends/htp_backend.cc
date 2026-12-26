@@ -478,8 +478,9 @@ class HtpBackend::HtpPerfControl {
 };
 
 // HTP BACKEND /////////////////////////////////////////////////////////
-HtpBackend::HtpBackend(const QNN_INTERFACE_VER_TYPE* qnn_api)
-    : QnnBackend(qnn_api) {}
+HtpBackend::HtpBackend(const QNN_INTERFACE_VER_TYPE* qnn_api,
+                       SdkVersion sdk_version)
+    : QnnBackend(qnn_api), sdk_version_(sdk_version) {}
 
 HtpBackend::~HtpBackend() = default;
 
@@ -824,6 +825,18 @@ GraphConfigBuilder HtpBackend::BuildGraphConfigs(
   priority.option = QNN_GRAPH_CONFIG_OPTION_PRIORITY;
   priority.priority = GetGraphPriorityValue(options.GetGraphPriority());
   config_builder.AddGraphConfig(priority);
+
+  // Set schematic file dir.
+  if (!options.GetSchematicDir().empty() &&
+      sdk_version_ >= SdkVersion{2, 50, 0}) {
+    QnnHtpGraph_CustomConfig_t schematic_file_dir =
+        QNN_HTP_GRAPH_CUSTOM_CONFIG_INIT;
+    schematic_file_dir.option = QNN_HTP_GRAPH_CONFIG_OPTION_FINALIZE_CONFIG;
+    schematic_file_dir.finalizeConfig.key = "optrace_output_dir";
+    schematic_file_dir.finalizeConfig.value = {
+        QNN_DATATYPE_STRING, {.stringValue = options.GetSchematicDir().data()}};
+    config_builder.AddCustomConfig(schematic_file_dir);
+  }
 
   return config_builder;
 }

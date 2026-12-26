@@ -415,8 +415,8 @@ class LiteRtCompilerPluginT {
       }
       return qnn_backend_.get();
     }
-    auto backend =
-        ::qnn::CreateBackend(qnn_manager_->Api(), options, soc_info, true);
+    auto backend = ::qnn::CreateBackend(qnn_manager_->Api(), options, soc_info,
+                                        true, qnn_manager_->GetSdkVersion());
     if (!backend) {
       LITERT_LOG(LITERT_ERROR, "Failed to initialize QNN backend");
       return nullptr;
@@ -635,6 +635,18 @@ LiteRtStatus LiteRtCompilerPluginCompile(
         return kLiteRtStatusErrorRuntimeFailure;
       }
     }
+  } else if (backend_options.GetBackendType() ==
+             ::qnn::BackendType::kHtpBackend) {
+    std::string schematic_dir(backend_options.GetSchematicDir());
+    if (!schematic_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(schematic_dir, ec);
+      if (ec) {
+        LITERT_LOG(LITERT_ERROR, "Failed to create schematic directory %s: %s",
+                   schematic_dir.c_str(), ec.message().c_str());
+        return kLiteRtStatusErrorRuntimeFailure;
+      }
+    }
   }
 
   QnnManager* qnn_manager =
@@ -746,7 +758,8 @@ LiteRtStatus LiteRtCompilerPluginCompile(
         &outputs));
     LITERT_LOG(LITERT_INFO, "%s", "Graph composed");
 
-    if (!backend_options.GetSchematicDir().empty()) {
+    if (!backend_options.GetSchematicDir().empty() &&
+        qnn_manager->GetSdkVersion() < ::qnn::SdkVersion{2, 50, 0}) {
       LITERT_RETURN_IF_ERROR(
           MoveSchematic(entry_point_name, backend_options.GetSchematicDir()));
     }

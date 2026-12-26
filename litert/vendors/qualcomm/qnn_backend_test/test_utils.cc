@@ -65,7 +65,8 @@ void QnnModelTest::SetUpQnnModel(const ::qnn::Options& options,
     return;
   }
   auto qnn_backend =
-      ::qnn::CreateBackend((**qnn_manager).Api(), options, soc_info, true);
+      ::qnn::CreateBackend((**qnn_manager).Api(), options, soc_info, true,
+                           (**qnn_manager).GetSdkVersion());
   ASSERT_TRUE(qnn_backend);
 
   // Default (empty) context configs, independent of `options`.

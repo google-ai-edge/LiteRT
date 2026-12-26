@@ -211,6 +211,61 @@ const char* kSoCModel = "SM8750";
 const char* kSoCModel = nullptr;
 #endif
 
+class ScopedTestDir {
+ public:
+  explicit ScopedTestDir(std::filesystem::path path) : path_(path) {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    EXPECT_FALSE(ec) << "Failed to clear test directory " << path_ << ": "
+                     << ec.message();
+  }
+
+  ~ScopedTestDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    EXPECT_FALSE(ec) << "Failed to clean up test directory " << path_ << ": "
+                     << ec.message();
+  }
+
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+void CompileAndExpectSchematicDirectory(
+    const std::string& schematic_dir,
+    const std::filesystem::path& expected_dir) {
+  auto opts = Options::Create();
+  ASSERT_TRUE(opts);
+
+  auto qnn_opts = opts->GetOptions<qualcomm::QualcommOptions>();
+  ASSERT_TRUE(qnn_opts);
+  qnn_opts->SetSchematicDir(schematic_dir);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto litert_opts,
+      internal::LiteRtOptionsPtrBuilder::Build(*opts, env.GetHolder()));
+  auto plugin_or = StaticallyLinkedPlugin::Create(
+      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
+  ASSERT_TRUE(plugin_or.HasValue());
+  auto& plugin = *plugin_or;
+  auto model = testing::LoadTestFileModel("one_mul.tflite");
+
+  LiteRtCompiledResult compiled;
+  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile(
+      plugin.Get(), "SM8650", model.Get(), &compiled));
+
+  EXPECT_TRUE(std::filesystem::is_directory(expected_dir)) << expected_dir;
+  const std::filesystem::path expected_schematic =
+      expected_dir / "qnn_partition_0_schematic.bin";
+  EXPECT_TRUE(std::filesystem::exists(expected_schematic))
+      << expected_schematic;
+
+  plugin.Api()->destroy_compiled_result(compiled);
+}
+
 TEST(TestQnnPlugin, GetConfigInfo) {
   auto plugin_or = StaticallyLinkedPlugin::Create(LrtGetCompilerContext());
   ASSERT_TRUE(plugin_or.HasValue());
@@ -663,54 +718,22 @@ TEST(TestQnnPlugin, CompileMultiSubgraphJustInTime) {
   plugin.Api()->destroy_compiled_result(compiled);
 }
 
-TEST(TestQnnPlugin, CompileWithSchematicDir) {
-  auto opts = Options::Create();
-  ASSERT_TRUE(opts);
+TEST(TestQnnPlugin, CompileWithAbsoluteSchematicDir) {
+  ScopedTestDir temp_dir(std::filesystem::temp_directory_path() /
+                         "litert_qnn_test_schematic_absolute");
+  ASSERT_FALSE(std::filesystem::exists(temp_dir.path()));
 
-  auto qnn_opts = opts->GetOptions<qualcomm::QualcommOptions>();
-  ASSERT_TRUE(qnn_opts);
+  CompileAndExpectSchematicDirectory(temp_dir.path().string(), temp_dir.path());
+}
 
-  std::filesystem::path temp_dir =
-      std::filesystem::temp_directory_path() / "litert_qnn_test_schematic";
-  std::filesystem::create_directories(temp_dir);
+TEST(TestQnnPlugin, CompileWithRelativeSchematicDir) {
+  ScopedTestDir temp_dir(std::filesystem::temp_directory_path() /
+                         "litert_qnn_test_schematic_relative");
+  const std::filesystem::path relative_dir = std::filesystem::relative(
+      temp_dir.path(), std::filesystem::current_path());
+  ASSERT_FALSE(std::filesystem::exists(temp_dir.path()));
 
-  qnn_opts->SetSchematicDir(temp_dir.string());
-
-  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
-  LITERT_ASSERT_OK_AND_ASSIGN(
-      auto litert_opts,
-      internal::LiteRtOptionsPtrBuilder::Build(*opts, env.GetHolder()));
-  auto plugin_or = StaticallyLinkedPlugin::Create(
-      LrtGetCompilerContext(), /*env=*/nullptr, litert_opts.get());
-  ASSERT_TRUE(plugin_or.HasValue());
-  auto& plugin = *plugin_or;
-  auto model = testing::LoadTestFileModel("one_mul.tflite");
-
-  struct TestCwdGuard {
-    std::filesystem::path original_cwd;
-    explicit TestCwdGuard(const std::filesystem::path& new_dir) {
-      std::error_code ec;
-      original_cwd = std::filesystem::current_path(ec);
-      if (!ec) {
-        std::filesystem::current_path(new_dir, ec);
-      }
-    }
-    ~TestCwdGuard() {
-      std::error_code ec;
-      std::filesystem::current_path(original_cwd, ec);
-    }
-  } cwd_guard(temp_dir);
-
-  LiteRtCompiledResult compiled;
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile(
-      plugin.Get(), "SM8650", model.Get(), &compiled));
-
-  std::filesystem::path expected_schematic =
-      temp_dir / "qnn_partition_0_schematic.bin";
-  EXPECT_TRUE(std::filesystem::exists(expected_schematic));
-
-  std::filesystem::remove_all(temp_dir);
-  plugin.Api()->destroy_compiled_result(compiled);
+  CompileAndExpectSchematicDirectory(relative_dir.string(), temp_dir.path());
 }
 
 TEST(TestQnnPlugin, CompileWithDlcDir) {
