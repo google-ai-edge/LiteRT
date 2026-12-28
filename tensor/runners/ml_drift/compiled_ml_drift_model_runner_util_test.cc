@@ -66,13 +66,28 @@ TEST(PerformanceReportTest, BoundsExamplesButCountsAllDecisions) {
       65, MlDriftFcActivationDecision{Reason::kBelowMinTokens, Type::kI4,
                                       ml_drift::BHWC(1, 1, 127, 32),
                                       ml_drift::OHWI(8, 1, 1, 32), 128});
+  decisions.front().operation_id = 42;
   decisions.back().reason = Reason::kSelected;
   const std::string json = FcActivationJson(decisions);
   EXPECT_THAT(
       json, testing::HasSubstr(R"("count":65,"selected":1,"truncated":true)"));
+  EXPECT_THAT(json, testing::HasSubstr(R"("operation_id":42)"));
   EXPECT_THAT(json, testing::HasSubstr(R"("reason":"below_min_tokens")"));
   EXPECT_THAT(json, testing::HasSubstr(R"("min_tokens":128)"));
   EXPECT_THAT(json, testing::Not(testing::HasSubstr(R"("reason":"selected")")));
+}
+
+TEST(PerformanceReportTest, SdpaJsonSortsAndFiltersKeys) {
+  LoweringReport report;
+  EXPECT_EQ(report.SdpaJson(), "{}");
+  report.sdpa.Record("prefill_flash");
+  report.sdpa.Record("decode_d128");
+  report.sdpa.Record("decode_d128");
+  report.sdpa.Record("");
+  report.sdpa.Record("Upper_Key");
+  report.sdpa.Record("bad-key");
+  report.sdpa.Record(std::string(65, 'a'));
+  EXPECT_EQ(report.SdpaJson(), R"({"decode_d128":2,"prefill_flash":1})");
 }
 
 TEST(CollectFcAndEmbeddingWeightsTest, OrdersByFirstUseAndFlagsFcWeights) {

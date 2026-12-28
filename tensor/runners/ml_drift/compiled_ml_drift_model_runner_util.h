@@ -53,6 +53,18 @@ std::string FcActivationJson(
     absl::Span<const MlDriftFcActivationDecision> decisions);
 std::string DispatchSummaryJson(const ml_drift::ProfilingInfo& profile);
 
+// Bounded, opt-in per-pass diagnostics. No model data is retained.
+struct LoweringReport {
+  void RecordFc(const MlDriftFcActivationDecision& decision);
+  std::string FcJson() const;
+  std::string SdpaJson() const;
+
+  MlDriftSdpaStats sdpa;
+  size_t fc_count = 0;
+  size_t fc_selected = 0;
+  std::vector<MlDriftFcActivationDecision> examples;
+};
+
 // The weights (input 1) of the FullyConnected and EmbeddingLookup ops of an
 // execution plan.
 struct FcAndEmbeddingWeights {

@@ -63,6 +63,8 @@ namespace {
 using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::Not;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
 
 using ::litert::tensor::graph::ExceedsWebGpuStorageBufferLimit;
 using ::litert::tensor::graph::GroupedMoeKernels;
@@ -539,6 +541,7 @@ struct SdpaLoweringOptions {
   int mask_batch = -1;
   // Force `Layout::kBHWC` on `mask` even when `mask_batch == 1`.
   bool force_mask_bhwc = false;
+  MlDriftSdpaStats* sdpa_stats = nullptr;
 };
 
 absl::StatusOr<absl::flat_hash_map<std::string, std::string>> SdpaNodeCode(
@@ -576,6 +579,7 @@ absl::StatusOr<absl::flat_hash_map<std::string, std::string>> SdpaNodeCode(
   ctx.gpu_model_builder = &builder;
   ctx.default_float_type = options.fp16 ? ml_drift::DataType::kFloat16
                                         : ml_drift::DataType::kFloat32;
+  ctx.sdpa_stats = options.sdpa_stats;
   if (options.force_mask_bhwc) {
     ml_drift::TensorDescriptor mask_desc(ctx.default_float_type,
                                          ml_drift::TensorStorageType::kBuffer,
@@ -694,10 +698,15 @@ TEST(FlashPrefillSdpaLoweringTest,
   // Non-subgroup OpenCL with `cache_len > 0` selects Flash2 with unified
   // `smem[1088]`, super-tile mask skipping (`tile_active[32]`), per-`q_tile`
   // `cache_end` scan across `[q_t0, q_t1)`, and batch-indexed mask reads.
+  MlDriftSdpaStats stats;
   ASSERT_OK_AND_ASSIGN(auto flash2,
                        SdpaNodeCode(generic_ocl, /*seq_len=*/32,
                                     /*cache_len=*/64, /*head_dim=*/256,
-                                    {.with_gate = true, .batch = 2}));
+                                    {.with_gate = true,
+                                     .batch = 2,
+                                     .sdpa_stats = &stats}));
+  EXPECT_THAT(stats.counts, UnorderedElementsAre(Pair("gemm_skip_batch", 1),
+                                                 Pair("prefill_flash2", 1)));
   ASSERT_TRUE(flash2.contains("gqa_sdpa_flash_prefill"));
   const std::string& f2_code = flash2["gqa_sdpa_flash_prefill"];
   EXPECT_THAT(f2_code, HasSubstr("smem[1088]"));
@@ -749,20 +758,42 @@ TEST(FlashPrefillSdpaLoweringTest, WaveReduceFallsBackWhenTilesExceedBudget) {
   EXPECT_THAT(code, Not(HasSubstr("s4")));
 }
 
+TEST(FlashPrefillSdpaLoweringTest, ReportsBothRejectionsOnFusedFallback) {
+  MlDriftSdpaStats stats;
+  ASSERT_OK_AND_ASSIGN(auto code,
+                       SdpaNodeCode(Wave32OpenCl(), /*seq_len=*/32,
+                                    /*cache_len=*/65, /*head_dim=*/128,
+                                    {.sdpa_stats = &stats}));
+  EXPECT_TRUE(code.contains("gqa_sdpa_gate_fused"));
+  EXPECT_THAT(stats.counts,
+              UnorderedElementsAre(Pair("gemm_skip_short_sequence", 1),
+                                   Pair("flash_skip_cache_alignment", 1),
+                                   Pair("prefill_fused_32", 1)));
+}
+
 TEST(GemmPrefillSdpaLoweringTest, CachedGemmPrefillOnlyOnAppleM5) {
   // FP16 on an M5 with MSL 4.0 MPP cooperative tensor inputs.
+  MlDriftSdpaStats stats;
   ASSERT_OK_AND_ASSIGN(auto m5,
                        SdpaNodeCode(Apple10Metal(), /*seq_len=*/64,
                                     /*cache_len=*/64, /*head_dim=*/128,
-                                    {.fp16 = true}));
+                                    {.fp16 = true, .sdpa_stats = &stats}));
+  // A GEMM win does not attempt Flash or count a Flash rejection.
+  EXPECT_THAT(stats.counts,
+              UnorderedElementsAre(Pair("prefill_gemm_cached", 1)));
   EXPECT_TRUE(m5.contains("gqa_sdpa_pack_kv"));
   EXPECT_FALSE(m5.contains("gqa_sdpa_flash_prefill"));
 
   // FP32 activations, missing cooperative tensor inputs, or pre-M5 GPUs keep
   // FlashPrefill.
+  MlDriftSdpaStats fp32_stats;
   ASSERT_OK_AND_ASSIGN(auto m5_fp32,
                        SdpaNodeCode(Apple10Metal(), /*seq_len=*/64,
-                                    /*cache_len=*/64, /*head_dim=*/128));
+                                    /*cache_len=*/64, /*head_dim=*/128,
+                                    {.sdpa_stats = &fp32_stats}));
+  EXPECT_THAT(fp32_stats.counts,
+              UnorderedElementsAre(Pair("gemm_skip_cache_precision", 1),
+                                   Pair("prefill_flash", 1)));
   EXPECT_FALSE(m5_fp32.contains("gqa_sdpa_pack_kv"));
   ml_drift::GpuInfo m5_no_coop = Apple10Metal();
   m5_no_coop.metal_info.supports_mpp_cooperative_tensor_inputs = false;
@@ -779,9 +810,13 @@ TEST(GemmPrefillSdpaLoweringTest, CachedGemmPrefillOnlyOnAppleM5) {
 }
 
 TEST(DecodeSdpaLoweringTest, MetalCoalescedDecodeRequiresExactWave32) {
+  MlDriftSdpaStats stats;
   ASSERT_OK_AND_ASSIGN(auto apple,
                        SdpaNodeCode(Apple9Metal(), /*seq_len=*/1,
-                                    /*cache_len=*/128, /*head_dim=*/128));
+                                    /*cache_len=*/128, /*head_dim=*/128,
+                                    {.sdpa_stats = &stats}));
+  EXPECT_THAT(stats.counts,
+              UnorderedElementsAre(Pair("decode_metal_coalesced", 1)));
   bool apple_coalesced = false;
   for (const auto& [name, code] : apple) {
     if (absl::StrContains(name, "metal_coalesced")) apple_coalesced = true;
@@ -1535,10 +1570,15 @@ TEST(DecodeSdpaLoweringTest,
   // Wave32 OpenCL small-batch verify (`W = 5`, `head_dim = 256`) lowers to
   // strided Wave32 `gqa_sdpa_split_kv_d128` + `gqa_sdpa_reduce_kv_d128`, with
   // `LRT_SDPA_VERIFY_DECODE_PATH=0` restoring the legacy fallback.
+  MlDriftSdpaStats stats;
   ASSERT_OK_AND_ASSIGN(auto ocl,
                        SdpaNodeCode(Wave32OpenCl(), /*seq_len=*/5,
                                     /*cache_len=*/2048, /*head_dim=*/256,
-                                    {.fp16 = true, .with_gate = true}));
+                                    {.fp16 = true,
+                                     .with_gate = true,
+                                     .sdpa_stats = &stats}));
+  // The split and reduce nodes implement a single verify decision.
+  EXPECT_THAT(stats.counts, UnorderedElementsAre(Pair("verify_d128", 1)));
   ASSERT_TRUE(ocl.contains("gqa_sdpa_split_kv_d128"));
   ASSERT_TRUE(ocl.contains("gqa_sdpa_reduce_kv_d128"));
   EXPECT_FALSE(ocl.contains("gqa_sdpa_split_kv"));

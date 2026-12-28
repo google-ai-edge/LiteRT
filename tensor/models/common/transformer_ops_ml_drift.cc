@@ -300,6 +300,17 @@ absl::Status CheckGridProductFitsInt(absl::string_view op_name,
   return absl::OkStatus();
 }
 
+// Count one selected path per GQA operation, not one per GPU dispatch. Record
+// the first rejection for each prefill family only when it is considered.
+void RecordSdpaDecision(const MlDriftBuildContext& ctx, absl::string_view key) {
+  if (ctx.sdpa_stats != nullptr) ctx.sdpa_stats->Record(key);
+}
+
+bool SkipSdpaPrefill(const MlDriftBuildContext& ctx, absl::string_view reason) {
+  RecordSdpaDecision(ctx, reason);
+  return false;
+}
+
 // --- Tiled (Flash-Attention-2 style) GQA prefill SDPA ------------------------
 
 struct FlashPrefillConfig {
@@ -1341,16 +1352,19 @@ bool TryAddFlashPrefillSdpa(
     int seq_len, int cache_len, int d_slices) {
   const ::ml_drift::GpuInfo& gpu_info = ctx.gpu_model_builder->gpu_info();
   FlashPrefillConfig config = GetFlashPrefillConfig();
-  if (seq_len <= 1 || LegacyPrefillSdpaRequested()) return false;
+  if (seq_len <= 1) return false;
+  if (LegacyPrefillSdpaRequested()) {
+    return SkipSdpaPrefill(ctx, "flash_skip_override");
+  }
   if (data.num_kv_heads <= 0 || data.num_heads % data.num_kv_heads != 0) {
-    return false;
+    return SkipSdpaPrefill(ctx, "flash_skip_heads");
   }
   // The tiles index the current K and V over `[0, seq_len)` tokens.
   const ::ml_drift::BHWC kv_shape(batch, data.num_kv_heads, seq_len,
                                   d_slices * 4);
   if (k.tensor_desc.GetBHWCShape() != kv_shape ||
       v.tensor_desc.GetBHWCShape() != kv_shape) {
-    return false;
+    return SkipSdpaPrefill(ctx, "flash_skip_kv_shape");
   }
   const int gqa_ratio = data.num_heads / data.num_kv_heads;
   bool kv_fp16 =
@@ -1381,6 +1395,7 @@ bool TryAddFlashPrefillSdpa(
                               out, batch, seq_len, cache_len, d_slices,
                               gqa_ratio, kv_fp16, local_mem_budget,
                               allow_wave_reduce)) {
+    RecordSdpaDecision(ctx, "prefill_flash2");
     return true;
   }
   const auto fits_config = [&](const FlashPrefillConfig& cfg, bool wave,
@@ -1468,11 +1483,15 @@ bool TryAddFlashPrefillSdpa(
       config.rows() % gqa_ratio != 0 ||
       (int64_t{config.key_block} * d_slices) % config.threads != 0 ||
       (!wave_reduce && total_scores % config.threads_per_row != 0 &&
-       config.threads_per_row % total_scores != 0) ||
-      (data.has_cache && cache_len % 4 != 0) ||
-      !::ml_drift::IsValidWorkgroup(gpu_info,
-                                    ::ml_drift::int3(config.threads, 1, 1))) {
-    return false;
+       config.threads_per_row % total_scores != 0)) {
+    return SkipSdpaPrefill(ctx, "flash_skip_tile_config");
+  }
+  if (data.has_cache && cache_len % 4 != 0) {
+    return SkipSdpaPrefill(ctx, "flash_skip_cache_alignment");
+  }
+  if (!::ml_drift::IsValidWorkgroup(gpu_info,
+                                     ::ml_drift::int3(config.threads, 1, 1))) {
+    return SkipSdpaPrefill(ctx, "flash_skip_workgroup");
   }
   const bool skip_masked_tiles =
       want_skip_mask && config.key_block % 4 == 0 &&
@@ -1488,7 +1507,7 @@ bool TryAddFlashPrefillSdpa(
       FlashLocalMemoryBytes(config, d_slices, kv_vec4_bytes, data.has_cache,
                             /*ping_pong=*/false, wave_reduce,
                             skip_masked_tiles) > local_mem_budget) {
-    return false;
+    return SkipSdpaPrefill(ctx, "flash_skip_local_memory");
   }
 
   const int base_block_q = config.rows() / gqa_ratio;
@@ -1498,7 +1517,7 @@ bool TryAddFlashPrefillSdpa(
       !CheckGridProductFitsInt("GqaSdpaGate", "flash_prefill x", config.threads,
                                num_q_tiles_64, batch)
            .ok()) {
-    return false;
+    return SkipSdpaPrefill(ctx, "flash_skip_grid");
   }
   const int num_q_tiles = static_cast<int>(num_q_tiles_64);
   const int spt = d_slices / config.threads_per_row;
@@ -1542,10 +1561,11 @@ bool TryAddFlashPrefillSdpa(
   }
   ctx.gpu_model_builder->AddGpuOperation(srcs, {out}, std::move(op),
                                          "gqa_sdpa_flash_prefill");
+  RecordSdpaDecision(ctx, "prefill_flash");
   return true;
 }
 
-// --- GEMM-style GQA prefill SDPA (no KV cache prefix) ------------------------
+// --- GEMM-style GQA prefill SDPA ---------------------------------------------
 
 constexpr int kGemmPrefillMinSeqLen = 256;
 constexpr int kAppleGemmPrefillMinSeqLen = 64;
@@ -1562,29 +1582,41 @@ absl::StatusOr<bool> TryAddGemmPrefillSdpa(
     const MlDriftTensorHandle& v_cache, const MlDriftTensorHandle& mask,
     const MlDriftTensorHandle& gate, const MlDriftTensorHandle& out, int batch,
     int seq_len, int cache_len, int d_slices) {
+  if (seq_len <= 1) return false;
   const absl::string_view override_kernel = PrefillSdpaOverride();
-  if (override_kernel == "legacy" || override_kernel == "flash") return false;
+  if (override_kernel == "legacy" || override_kernel == "flash") {
+    return SkipSdpaPrefill(ctx, "gemm_skip_override");
+  }
   ::ml_drift::GpuModelBuilder& builder = *ctx.gpu_model_builder;
   const ::ml_drift::GpuInfo& gpu_info = builder.gpu_info();
   const int default_min_seq_len = gpu_info.IsApple()
                                       ? kAppleGemmPrefillMinSeqLen
                                       : kGemmPrefillMinSeqLen;
   const int min_seq_len = override_kernel == "gemm" ? 2 : default_min_seq_len;
-  // Same gate as `SupportsConvWaveMatrixApple`: the cached path relies on the
-  // FP16 MPP convolutions (MSL 4.0, cooperative tensor inputs) and its logits
-  // buffer is sized for FP16.
-  const bool allow_cached_gemm =
-      gpu_info.SupportsAppleWaveMatrix16x16x16() &&
-      !gpu_info.metal_info.has_bugs_with_mpp &&
-      q.tensor_desc.GetDataType() == ::ml_drift::DataType::kFloat16 &&
-      std::getenv("LRT_SDPA_NO_CACHED_GEMM") == nullptr;
-  if (batch != 1 || seq_len < min_seq_len || data.num_kv_heads <= 0 ||
-      data.num_heads % data.num_kv_heads != 0) {
-    return false;
+  if (batch != 1) return SkipSdpaPrefill(ctx, "gemm_skip_batch");
+  if (seq_len < min_seq_len) {
+    return SkipSdpaPrefill(ctx, "gemm_skip_short_sequence");
   }
-  if (data.has_cache &&
-      (!allow_cached_gemm || cache_len <= 0 || cache_len % 4 != 0)) {
-    return false;
+  if (data.num_kv_heads <= 0 || data.num_heads % data.num_kv_heads != 0) {
+    return SkipSdpaPrefill(ctx, "gemm_skip_heads");
+  }
+  if (data.has_cache) {
+    // Same gate as `SupportsConvWaveMatrixApple`: the cached path relies on the
+    // FP16 MPP convolutions (MSL 4.0, cooperative tensor inputs) and its logits
+    // buffer is sized for FP16.
+    if (!gpu_info.SupportsAppleWaveMatrix16x16x16() ||
+        gpu_info.metal_info.has_bugs_with_mpp) {
+      return SkipSdpaPrefill(ctx, "gemm_skip_cache_mpp");
+    }
+    if (q.tensor_desc.GetDataType() != ::ml_drift::DataType::kFloat16) {
+      return SkipSdpaPrefill(ctx, "gemm_skip_cache_precision");
+    }
+    if (std::getenv("LRT_SDPA_NO_CACHED_GEMM") != nullptr) {
+      return SkipSdpaPrefill(ctx, "gemm_skip_cache_disabled");
+    }
+    if (cache_len <= 0 || cache_len % 4 != 0) {
+      return SkipSdpaPrefill(ctx, "gemm_skip_cache_length");
+    }
   }
   const int gqa_ratio = data.num_heads / data.num_kv_heads;
   const int head_dim = d_slices * 4;
@@ -1593,7 +1625,7 @@ absl::StatusOr<bool> TryAddGemmPrefillSdpa(
   const ::ml_drift::BHWC kv_shape(1, data.num_kv_heads, seq_len, head_dim);
   if (k.tensor_desc.GetBHWCShape() != kv_shape ||
       v.tensor_desc.GetBHWCShape() != kv_shape) {
-    return false;
+    return SkipSdpaPrefill(ctx, "gemm_skip_kv_shape");
   }
   if (data.has_cache) {
     const ::ml_drift::BHWC k_cache_shape = k_cache.tensor_desc.GetBHWCShape();
@@ -1605,13 +1637,13 @@ absl::StatusOr<bool> TryAddGemmPrefillSdpa(
         k_cache_shape.w != cache_len || k_cache_shape.c != head_dim ||
         v_cache_shape.b != 1 || v_cache_shape.h < data.num_kv_heads ||
         v_cache_shape.w != cache_len || v_cache_shape.c != head_dim) {
-      return false;
+      return SkipSdpaPrefill(ctx, "gemm_skip_cache_shape");
     }
   }
   const int total_kv = data.has_cache ? (cache_len + seq_len) : seq_len;
   const int64_t rows_64 = int64_t{gqa_ratio} * seq_len;
   if (rows_64 > std::numeric_limits<int>::max()) {
-    return false;
+    return SkipSdpaPrefill(ctx, "gemm_skip_row_overflow");
   }
   const int rows = static_cast<int>(rows_64);
   if (data.has_cache) {
@@ -1622,7 +1654,7 @@ absl::StatusOr<bool> TryAddGemmPrefillSdpa(
     constexpr int64_t kMaxCachedGemmLogitElements = 64LL * 1024 * 1024;
     if (int64_t{data.num_kv_heads} * rows_64 * total_kv >
         kMaxCachedGemmLogitElements) {
-      return false;
+      return SkipSdpaPrefill(ctx, "gemm_skip_cache_logits_limit");
     }
   }
   const ::ml_drift::DataType act_type = q.tensor_desc.GetDataType();
@@ -1643,7 +1675,7 @@ absl::StatusOr<bool> TryAddGemmPrefillSdpa(
       v.tensor_desc.GetDataType() == act_type && cache_types_match &&
       packed_elements_64 <= std::numeric_limits<int>::max();
   if (data.has_cache && !pack_kv_as_weights) {
-    return false;
+    return SkipSdpaPrefill(ctx, "gemm_skip_cache_packing");
   }
 
   // 1. Fold and scale the queries. Keep `gqa_sdpa_fold_q` as a single-output
@@ -1838,6 +1870,8 @@ absl::StatusOr<bool> TryAddGemmPrefillSdpa(
     op->code_ = std::move(code);
     builder.AddGpuOperation(srcs, {out}, std::move(op), "gqa_sdpa_unfold_gate");
   }
+  RecordSdpaDecision(ctx, data.has_cache ? "prefill_gemm_cached"
+                                         : "prefill_gemm");
   return true;
 }
 
@@ -3126,6 +3160,8 @@ absl::Status AddMetalCoalescedDecodeSdpa(
   op->code_ = GenerateMetalCoalescedDecodeSdpaCode(
       d_slices, heads, splits, data.has_gate && splits == 1,
       q.tensor_desc.GetDataType() == ml_drift::DataType::kFloat16, seq_len);
+  RecordSdpaDecision(ctx, seq_len == 1 ? "decode_metal_coalesced"
+                                       : "verify_metal_coalesced");
   if (splits == 1) {
     if (data.has_gate) {
       op->AddSrcTensor("gate", gate.tensor_desc);
@@ -3293,6 +3329,7 @@ absl::Status AddDecodeSdpaHead128(
       gpu_info, d_slices, heads, splits, wave, wave16, y_groups_per_wg,
       data.has_cache, data.has_gate && splits == 1, inline_q_prep,
       active_rot_slices, seq_len, mask_skip_thresh);
+  RecordSdpaDecision(ctx, seq_len == 1 ? "decode_d128" : "verify_d128");
   if (splits == 1) {
     if (data.has_gate) {
       op->AddSrcTensor("gate", gate.tensor_desc);
@@ -5499,6 +5536,7 @@ absl::Status OpMixin<GqaSdpaGateOperation, MlDriftMixinTag>::ToMlDrift(
     LRT_TENSOR_RETURN_IF_ERROR(
         AddDecodeSdpaWgWide(ctx, data, q, k, v, k_cache, v_cache, mask, gate,
                             out, batch, cache_len, kv_len, d_slices));
+    RecordSdpaDecision(ctx, "decode_wg_wide");
     return CheckGpuOpOk(ctx, op);
   }
   const bool wg32_valid = ::ml_drift::IsValidWorkgroup(
@@ -5793,6 +5831,8 @@ OUT_EPILOGUE}
     }
     ctx.gpu_model_builder->AddGpuOperation(
         reduce_srcs, {out}, std::move(reduce_op), "gqa_sdpa_reduce_kv");
+    RecordSdpaDecision(ctx, seq_len == 1 ? "decode_split_kv_32"
+                                         : "verify_split_kv_32");
     return CheckGpuOpOk(ctx, op);
   }
 
@@ -6024,6 +6064,7 @@ MAIN_FUNCTION($0) {
     }
     ctx.gpu_model_builder->AddGpuOperation(
         reduce_srcs, {out}, std::move(reduce_op), "gqa_sdpa_reduce_kv");
+    RecordSdpaDecision(ctx, "decode_split_kv_16");
     return CheckGpuOpOk(ctx, op);
   }
 
@@ -6193,6 +6234,8 @@ OUT_EPILOGUE}
 
     ctx.gpu_model_builder->AddGpuOperation(
         src_handles, {out}, std::move(sdpa_op), "gqa_sdpa_gate_fused");
+    RecordSdpaDecision(ctx, seq_len == 1 ? "decode_fused_32"
+                                         : "prefill_fused_32");
   } else if (d_slices == 16) {
     const int num_blocks = ml_drift::DivideRoundUp(kv_len, 4);
     LRT_TENSOR_RETURN_IF_ERROR(CheckGridProductFitsInt(
@@ -6344,6 +6387,8 @@ MAIN_FUNCTION($0) {
 
     ctx.gpu_model_builder->AddGpuOperation(
         src_handles, {out}, std::move(sdpa_op), "gqa_sdpa_gate_fused");
+    RecordSdpaDecision(ctx, seq_len == 1 ? "decode_fused_16"
+                                         : "prefill_fused_16");
   } else {
     LRT_TENSOR_RETURN_IF_ERROR(
         CheckGridProductFitsInt("GqaSdpaGate", "generic x", seq_len, batch));
@@ -6463,6 +6508,8 @@ MAIN_FUNCTION($0) {
 
     ctx.gpu_model_builder->AddGpuOperation(
         src_handles, {out}, std::move(sdpa_op), "gqa_sdpa_gate_fused");
+    RecordSdpaDecision(ctx, seq_len == 1 ? "decode_generic"
+                                         : "prefill_generic");
   }
 
   return CheckGpuOpOk(ctx, op);

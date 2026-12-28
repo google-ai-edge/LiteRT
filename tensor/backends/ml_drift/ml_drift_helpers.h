@@ -68,6 +68,16 @@ struct MlDriftFcActivationDecision {
   uint64_t operation_id = 0;
 };
 
+// These are counts of lowering decisions, not GPU dispatches. Use only fixed
+// identifiers (never tensor names or other model data).
+// TODO(b/600104863): Replace ad-hoc string keys with a scalable op-level
+// reporting mechanism (for example, op names derived from the Mixin op
+// template).
+struct MlDriftSdpaStats {
+  absl::flat_hash_map<std::string, size_t> counts;
+  void Record(absl::string_view key) { ++counts[std::string(key)]; }
+};
+
 struct MlDriftBuildContext {
   // The GpuModelBuilder to append the operations.Provided by the conversion API
   // caller.
@@ -152,6 +162,9 @@ struct MlDriftBuildContext {
   // Optional synchronous observer. No GPU execution or profiling is required.
   absl::AnyInvocable<void(const MlDriftFcActivationDecision&)>
       on_fc_activation_decision;
+
+  // Optional, non-owning collector for the duration of lowering.
+  MlDriftSdpaStats* sdpa_stats = nullptr;
 
   // Adds `count` weight tensors of `kind` packed in `time` into `bytes`
   // bytes.

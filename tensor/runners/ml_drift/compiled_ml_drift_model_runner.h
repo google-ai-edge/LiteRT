@@ -994,6 +994,14 @@ class CompiledMlDriftModelRunner {
     conversion_ctx_.on_fc_activation_decision = std::move(observer);
   }
 
+  // Enable before the first Prepare(). Collection is separate from the
+  // caller's observer so enabling it does not replace an existing callback.
+  void EnablePerformanceReporting() {
+    ABSL_DCHECK(!prepared_);
+    if (prepared_ || report_) return;
+    report_ = std::make_unique<ml_drift_runner_internal::LoweringReport>();
+  }
+
   void SetSharedWeightsCache(SharedWeightsCache* shared_weights) {
     shared_weights_ = shared_weights;
     conversion_ctx_.shared_weight_descriptors =
@@ -1005,7 +1013,20 @@ class CompiledMlDriftModelRunner {
     if (prepared_) return absl::OkStatus();
     const absl::Cleanup release_observer = [this] {
       conversion_ctx_.on_fc_activation_decision = nullptr;
+      conversion_ctx_.sdpa_stats = nullptr;
     };
+    if (report_) {
+      *report_ = {};
+      conversion_ctx_.sdpa_stats = &report_->sdpa;
+      auto prev_observer =
+          std::exchange(conversion_ctx_.on_fc_activation_decision, nullptr);
+      conversion_ctx_.on_fc_activation_decision =
+          [report = report_.get(), observer = std::move(prev_observer)](
+              const MlDriftFcActivationDecision& decision) mutable {
+            report->RecordFc(decision);
+            if (observer) observer(decision);
+          };
+    }
     conversion_ctx_.external_weight_names = external_weights;
     conversion_ctx_.persists_shared_weights =
         shared_weights_ != nullptr && shared_weights_->on_upload != nullptr;
@@ -1427,6 +1448,12 @@ class CompiledMlDriftModelRunner {
     return conversion_ctx_.weight_pack_stats;
   }
 
+  // Pass snapshot for callers that opted in. Does not replay execution.
+  std::string CollectedPerformanceReportJson() const {
+    if (!report_ || !build_state_released_) return {};
+    return PerformanceReportJson().value();
+  }
+
   // Returns one JSON record after a successful BuildModel(). Supply decisions
   // captured by SetFcActivationObserver and an existing profile from this run
   // if available. Missing observations are null, distinct from empty samples.
@@ -1462,7 +1489,8 @@ class CompiledMlDriftModelRunner {
         ml_drift_runner_internal::WeightPackingJson(weight_pack_stats()),
         R"(,"fc_activations":)",
         decisions ? ml_drift_runner_internal::FcActivationJson(*decisions)
-                  : "null",
+                  : (report_ ? report_->FcJson() : "null"),
+        R"(,"sdpa":)", report_ ? report_->SdpaJson() : "null",
         R"(,"execution":)",
         profile ? ml_drift_runner_internal::DispatchSummaryJson(*profile)
                 : "null",
@@ -3450,6 +3478,8 @@ class CompiledMlDriftModelRunner {
   std::unique_ptr<ml_drift::GpuModelBuilder> model_builder_;
   ml_drift::GpuModel gpu_model_;
   InferenceContext inference_context_;
+  // Declared before `conversion_ctx_` so callbacks cannot outlive it.
+  std::unique_ptr<ml_drift_runner_internal::LoweringReport> report_;
   MlDriftBuildContext conversion_ctx_;
   // ML Drift may use INT8-activation convolutions (constructor argument or
   // `LRT_ALLOW_8BIT_CONVS=1`).

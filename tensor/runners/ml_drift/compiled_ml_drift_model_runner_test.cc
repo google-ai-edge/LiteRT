@@ -202,6 +202,7 @@ TEST(CompiledMlDriftModelRunnerTest, ReportsOnlyAvailablePerformanceData) {
             absl::StatusCode::kFailedPrecondition);
   ASSERT_THAT(runner.BuildModel(), IsOk());
   runner.ReleaseCompileTemporaries();
+  EXPECT_EQ(runner.CollectedPerformanceReportJson(), "");
 
   LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::string compile_only,
                                   runner.PerformanceReportJson());
@@ -379,11 +380,17 @@ TEST(CompiledMlDriftModelRunnerTest, ConstantInt2FullyConnectedWeights) {
 
   std::vector<Type> observed_weights;
   Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32);
+  runner.EnablePerformanceReporting();
+  EXPECT_EQ(runner.CollectedPerformanceReportJson(), "");
   runner.SetFcActivationObserver([&](const MlDriftFcActivationDecision& d) {
     observed_weights.push_back(d.weight_type);
   });
   ASSERT_THAT(runner.BuildModel(), IsOk());
   EXPECT_THAT(observed_weights, testing::ElementsAre(Type::kI2));
+  EXPECT_THAT(runner.CollectedPerformanceReportJson(),
+              testing::HasSubstr(R"("weight_bits":2)"));
+  EXPECT_THAT(runner.CollectedPerformanceReportJson(),
+              testing::HasSubstr(R"("sdpa":{})"));
   TensorMLD fed({.name = "x",
                  .type = Type::kFP32,
                  .shape = {1, kBatch, kIn},

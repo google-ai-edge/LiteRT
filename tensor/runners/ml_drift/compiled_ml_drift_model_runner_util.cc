@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensor/runners/ml_drift/compiled_ml_drift_model_runner_util.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -109,28 +110,57 @@ std::string WeightPackingJson(
 
 std::string FcActivationJson(
     absl::Span<const MlDriftFcActivationDecision> decisions) {
-  // Preserve lowering order for examples, but bound output for deep graphs.
+  LoweringReport report;
+  for (const auto& d : decisions) report.RecordFc(d);
+  return report.FcJson();
+}
+
+void LoweringReport::RecordFc(const MlDriftFcActivationDecision& decision) {
   constexpr size_t kMaxExamples = 64;
-  std::string examples = "[";
-  size_t selected = 0;
-  for (size_t i = 0; i < decisions.size(); ++i) {
-    const auto& d = decisions[i];
-    if (d.reason == MlDriftFcActivationDecision::Reason::kSelected) ++selected;
-    if (i >= kMaxExamples) continue;
-    if (i != 0) examples += ',';
+  ++fc_count;
+  if (decision.reason == MlDriftFcActivationDecision::Reason::kSelected) {
+    ++fc_selected;
+  }
+  if (examples.size() < kMaxExamples) examples.push_back(decision);
+}
+
+std::string LoweringReport::FcJson() const {
+  std::string rows = "[";
+  for (const auto& d : examples) {
+    if (rows.size() > 1) rows += ',';
     const auto& x = d.input_shape;
     const auto& w = d.weight_shape;
     absl::StrAppend(
-        &examples, R"({"reason":")", ActivationReasonName(d.reason),
+        &rows, R"({"operation_id":)", d.operation_id, R"(,"reason":")",
+        ActivationReasonName(d.reason),
         R"(","weight_bits":)", BitSize(d.weight_type), R"(,"input_bhwc":[)",
         x.b, ",", x.h, ",", x.w, ",", x.c, R"(],"weight_ohwi":[)", w.o, ",",
         w.h, ",", w.w, ",", w.i, R"(],"min_tokens":)",
         d.min_tokens > 0 ? absl::StrCat(d.min_tokens) : "null", "}");
   }
-  return absl::StrCat(R"({"count":)", decisions.size(), R"(,"selected":)",
-                      selected, R"(,"truncated":)",
-                      decisions.size() > kMaxExamples ? "true" : "false",
-                      R"(,"examples":)", examples, "]}");
+  return absl::StrCat(R"({"count":)", fc_count, R"(,"selected":)",
+                      fc_selected, R"(,"truncated":)",
+                      fc_count > examples.size() ? "true" : "false",
+                      R"(,"examples":)", rows, "]}");
+}
+
+std::string LoweringReport::SdpaJson() const {
+  std::vector<std::string> keys;
+  for (const auto& [key, count] : sdpa.counts) {
+    if (!key.empty() && key.size() <= 64 &&
+        key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") ==
+            std::string::npos) {
+      keys.push_back(key);
+    }
+  }
+  std::sort(keys.begin(), keys.end());
+  std::string out = "{";
+  for (const std::string& key : keys) {
+    if (out.size() > 1) out += ',';
+    absl::StrAppend(&out, "\"", key, "\":", sdpa.counts.at(key));
+  }
+  out += '}';
+  return out;
 }
 
 std::string DispatchSummaryJson(const ml_drift::ProfilingInfo& profile) {
