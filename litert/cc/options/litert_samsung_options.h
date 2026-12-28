@@ -82,6 +82,24 @@ class SamsungOptions : public ConcreteOptionsBase {
     return soc_model;
   }
 
+  enum class PerformanceMode : int {
+    kLowPower = kLiteRtSamsungPerformanceModeLowPower,
+    kBalanced = kLiteRtSamsungPerformanceModeBalanced,
+    kPerformance = kLiteRtSamsungPerformanceModePerformance,
+  };
+  Expected<void> SetPerformanceMode(PerformanceMode performance_mode) {
+    LITERT_RETURN_IF_ERROR(LrtSamsungOptionsSetPerformanceMode(
+        Get(),
+        static_cast<LrtSamsungOptionsPerformanceMode>(performance_mode)));
+    return {};
+  }
+  Expected<PerformanceMode> GetPerformanceMode() const {
+    LrtSamsungOptionsPerformanceMode performance_mode;
+    LITERT_RETURN_IF_ERROR(
+        LrtSamsungOptionsGetPerformanceMode(Get(), &performance_mode));
+    return static_cast<PerformanceMode>(performance_mode);
+  }
+
  private:
   std::unique_ptr<LrtSamsungOptionsT, void (*)(LrtSamsungOptions)> options_;
 };

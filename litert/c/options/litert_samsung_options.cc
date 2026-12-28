@@ -14,6 +14,7 @@
 
 #include "litert/c/options/litert_samsung_options.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -28,6 +29,7 @@ struct LrtSamsungOptionsT {
   // Set to true when compile LLM.
   std::optional<bool> enable_large_model_support;
   std::optional<std::string> soc_model;
+  std::optional<LrtSamsungOptionsPerformanceMode> performance_mode;
 };
 
 const char* LrtSamsungOptionsGetIdentifier() { return "samsung"; }
@@ -71,6 +73,12 @@ LiteRtStatus LrtCreateSamsungOptionsFromToml(const char* toml_payload,
           options_ref.soc_model = std::string(value);
           return kLiteRtStatusOk;
         }
+        if (key == "performance_mode") {
+          LITERT_ASSIGN_OR_RETURN(int64_t v,
+                                  litert::internal::ParseTomlInt(value));
+          return LrtSamsungOptionsSetPerformanceMode(
+              &options_ref, static_cast<LrtSamsungOptionsPerformanceMode>(v));
+        }
         return kLiteRtStatusOk;
       });
 
@@ -99,6 +107,10 @@ LiteRtStatus LrtGetOpaqueSamsungOptionsData(LrtSamsungOptions options,
   if (options->soc_model.has_value()) {
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeString("samsung_soc_model", *options->soc_model));
+  }
+  if (options->performance_mode.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeInt("performance_mode", *options->performance_mode));
   }
 
   *identifier = LrtSamsungOptionsGetIdentifier();
@@ -145,5 +157,30 @@ LiteRtStatus LrtSamsungOptionsGetSocModel(LrtSamsungOptions options,
   static constexpr char kDefaultSocModel[] = "";
   *soc_model = options->soc_model.has_value() ? options->soc_model->c_str()
                                               : kDefaultSocModel;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSamsungOptionsSetPerformanceMode(
+    LrtSamsungOptions options,
+    LrtSamsungOptionsPerformanceMode performance_mode) {
+  if (options == nullptr ||
+      performance_mode < kLiteRtSamsungPerformanceModeLowPower ||
+      performance_mode > kLiteRtSamsungPerformanceModePerformance) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  options->performance_mode = performance_mode;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSamsungOptionsGetPerformanceMode(
+    LrtSamsungOptions options,
+    LrtSamsungOptionsPerformanceMode* performance_mode) {
+  if (options == nullptr || performance_mode == nullptr) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  if (!options->performance_mode.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *performance_mode = *options->performance_mode;
   return kLiteRtStatusOk;
 }
