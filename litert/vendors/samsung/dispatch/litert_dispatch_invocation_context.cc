@@ -518,8 +518,6 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
   if (!enn_buffer) {
     return enn_buffer.Error();
   }
-  inputs_buf_[graph_input_index] = enn_buffer.Value();
-
   // Register buffer with ENN
   if (enn_manager_->Api().EnnSetBufferByIndex(
           model_id_, ENN_DIR_IN, graph_input_index, enn_buffer.Value()) !=
@@ -527,6 +525,9 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Fail to set input buffer");
   }
+  // Record the slot only after ENN accepts the buffer, so a failed set leaves
+  // the slot empty and the same index can be retried.
+  inputs_buf_[graph_input_index] = enn_buffer.Value();
 
   attached_input_count_.fetch_add(1, std::memory_order_relaxed);
   LITERT_RETURN_IF_ERROR(UpdateStateAfterAttach());
@@ -557,8 +558,6 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
   if (!enn_buffer) {
     return enn_buffer.Error();
   }
-  outputs_buf_[graph_output_index] = enn_buffer.Value();
-
   // Register buffer with ENN
   if (enn_manager_->Api().EnnSetBufferByIndex(
           model_id_, ENN_DIR_OUT, graph_output_index, enn_buffer.Value()) !=
@@ -566,6 +565,9 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Fail to set output buffer");
   }
+  // Record the slot only after ENN accepts the buffer, so a failed set leaves
+  // the slot empty and the same index can be retried.
+  outputs_buf_[graph_output_index] = enn_buffer.Value();
 
   attached_output_count_.fetch_add(1, std::memory_order_relaxed);
   LITERT_RETURN_IF_ERROR(UpdateStateAfterAttach());
