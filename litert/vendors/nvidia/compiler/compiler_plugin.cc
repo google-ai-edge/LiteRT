@@ -63,6 +63,7 @@
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/hat_weights.h"
+#include "litert/vendors/nvidia/compiler/moe_ext_op.h"
 #include "litert/vendors/nvidia/compiler/partition_filter.h"
 #include "litert/vendors/nvidia/compiler/patch_embedding.h"
 #include "litert/vendors/nvidia/compiler/product_groups.h"
@@ -75,6 +76,7 @@
 #include "litert/vendors/nvidia/compiler/vision_pooling_ops.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
+#include "litert/vendors/nvidia/compiler/weight_store_policy.h"
 #include "litert/vendors/nvidia/cuda_vmm.h"
 #include "litert/vendors/nvidia/decode_slots.h"
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.h"
@@ -104,7 +106,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 98;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 100;
 
 enum class PartitionPolicy {
   kDefault,
@@ -957,6 +959,10 @@ std::string BuildCompilerSdkVersion() {
       // lowering [b.., G, R, K] x [1.., G, K, N] as one 3-D batched product
       // (grouped_batch_matmul.h).
       "LITERT_NVIDIA_TENSORRT_GROUPED_BATCH_MATMUL",
+      // =0: keep INT8-cache attention off the CUDA attention plugin (inline
+      // odml.sdpa_transposed over INT8 caches and keep plain INT8 blocks on
+      // TensorRT; int8_cache_sdpa.h).
+      "LITERT_NVIDIA_TENSORRT_INT8_CACHE_ATTENTION_PLUGIN",
   };
   for (const char* name : kSwitchEnvironmentVariables) {
     if (const char* value = std::getenv(name); value != nullptr) {
@@ -1538,6 +1544,18 @@ Expected<void> AppendPartitionStructure(std::string& key,
 // diffusion partition policy (diffusion_lowering.h).
 std::string TensorRtAotModelPath() {
   return litert::nvidia::AotSourceModelPath();
+}
+
+// What the process gives a compilation's weight store (weight_store_policy.h).
+litert::nvidia::WeightStoreRequirements WeightStoreRequirementsMet() {
+  litert::nvidia::WeightStoreRequirements met;
+  met.aot_cache_dir = !TensorRtAotCacheDir().empty();
+  met.model_path = !TensorRtAotModelPath().empty();
+  met.store_enabled = EnvEnabled("LITERT_NVIDIA_TENSORRT_WEIGHT_STORE",
+                                 /*default_value=*/true);
+  met.weight_holders = litert::nvidia::TensorRtWeightHoldersSupported();
+  met.shared_weights = litert::nvidia::TensorRtSharedWeightsEnabled();
+  return met;
 }
 
 Expected<std::optional<litert::nvidia::TensorRtArtifactFingerprint>>
@@ -2676,6 +2694,36 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   filtered_ops = KeepFactorizedMlpGroupsTogether(
       compiler_plugin->ctx, graph, subgraph, policy, candidate_ops,
       std::move(filtered_ops));
+  // A "moe" op reads its experts through the weight store of the compilation
+  // (CreateWeightStore). Without one the build of its partition fails, after
+  // LiteRT has outlined the partitions: fail here instead, while the model is
+  // as it was, and say what the store lacks.
+  if (const char* missing = litert::nvidia::MissingWeightStoreRequirement(
+          WeightStoreRequirementsMet());
+      missing != nullptr) {
+    std::unordered_set<LiteRtOp> selected;
+    for (const auto& op : filtered_ops) {
+      selected.insert(op.first);
+    }
+    int moe_ops = 0;
+    for (const auto& tracked : tracked_ops) {
+      if (std::strcmp(tracked.kind, litert::nvidia::kMoeCustomCode) == 0 &&
+          selected.count(tracked.op) != 0) {
+        ++moe_ops;
+      }
+    }
+    if (moe_ops > 0) {
+      const auto error = litert::Error::FromExistingMessage(
+          kLiteRtStatusErrorInvalidArgument,
+          litert::nvidia::MoeWithoutWeightStoreError(std::string(graph.Name()),
+                                                     moe_ops, missing));
+      LITERT_LOG(LITERT_ERROR, "%s", error.Message().c_str());
+      // Status() also leaves the message as the thread's last error
+      // (litert_expected.h), which LiteRT reads back where it shares an image
+      // with the plugin.
+      return error.Status();
+    }
+  }
   LogTrackedOps(graph,
                 ++compiler_plugin->partition_passes[std::string(graph.Name())],
                 tracked_ops, filtered_ops);
@@ -2692,18 +2740,14 @@ namespace {
 // plugin weights: it needs the weight placeholders and the weights manager of
 // TensorRT-RTX 1.7, persistent shards that can describe it, the model file,
 // and CUDA virtual memory. LITERT_NVIDIA_TENSORRT_WEIGHT_STORE=0 turns it off.
-std::unique_ptr<litert::nvidia::TensorRtWeightStoreBuilder> CreateWeightStore(
-    bool shared_weights, const std::string& aot_cache_dir) {
-  if (!shared_weights || aot_cache_dir.empty() ||
-      !litert::nvidia::TensorRtWeightHoldersSupported() ||
-      !EnvEnabled("LITERT_NVIDIA_TENSORRT_WEIGHT_STORE",
-                  /*default_value=*/true)) {
+// What it needs of the process is in weight_store_policy.h.
+std::unique_ptr<litert::nvidia::TensorRtWeightStoreBuilder>
+CreateWeightStore() {
+  if (litert::nvidia::MissingWeightStoreRequirement(
+          WeightStoreRequirementsMet()) != nullptr) {
     return nullptr;
   }
   const std::string model_path = TensorRtAotModelPath();
-  if (model_path.empty()) {
-    return nullptr;
-  }
   auto granule = litert::nvidia::CudaVmmGranule();
   if (!granule) {
     LITERT_LOG(LITERT_INFO,
@@ -2979,7 +3023,7 @@ LiteRtStatus CompileEntries(LiteRtCompilerPlugin compiler_plugin,
   size_t total_shard_weight_bytes = 0;
   bool aot_artifacts_persisted = false;
   const std::unique_ptr<litert::nvidia::TensorRtWeightStoreBuilder>
-      plugin_weight_store = CreateWeightStore(shared_weights, aot_cache_dir);
+      plugin_weight_store = CreateWeightStore();
   memory_profiler.Log("compile_begin", soc_model);
 
   for (LiteRtParamIndex i = 0; i < num_partitions; ++i) {

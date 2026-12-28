@@ -107,6 +107,27 @@ class RuntimeOptions : public ConcreteOptionsBase {
     return disable_delegate_clustering;
   }
 
+  /// @brief Sets whether creating a compiled model fails when the compiler
+  /// plugins fail.
+  /// @param fail_on_compiler_plugin_error If true, a failure of the compiler
+  /// plugins is returned as an error. Otherwise the model is run without
+  /// compiler plugins, on the other accelerators.
+  Expected<void> SetFailOnCompilerPluginError(
+      bool fail_on_compiler_plugin_error) {
+    LITERT_RETURN_IF_ERROR(LrtSetRuntimeOptionsFailOnCompilerPluginError(
+        options_.get(), fail_on_compiler_plugin_error));
+    return {};
+  }
+
+  /// @brief Gets whether creating a compiled model fails when the compiler
+  /// plugins fail.
+  Expected<bool> GetFailOnCompilerPluginError() const {
+    bool fail_on_compiler_plugin_error;
+    LITERT_RETURN_IF_ERROR(LrtGetRuntimeOptionsFailOnCompilerPluginError(
+        options_.get(), &fail_on_compiler_plugin_error));
+    return fail_on_compiler_plugin_error;
+  }
+
   /// @brief Selects the TFLite model signature keys identifying the root
   /// subgraphs that the compiled model prepares for execution.
   /// @param signature_keys The signature keys to select. Must be non-empty,

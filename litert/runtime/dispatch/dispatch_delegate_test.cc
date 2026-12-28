@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,6 +33,7 @@
 #include "litert/cc/litert_environment_options.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/litert_tensor_buffer.h"
+#include "litert/runtime/dispatch/dispatch_delegate_kernel.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
 #include "litert/vendors/c/litert_dispatch.h"
@@ -311,6 +314,160 @@ TEST(DispatchDelegateTest, MultipleEnvironmentReinitialization) {
                      absl::MakeConstSpan(environment_options))));
   EXPECT_NE(env1.Get(), nullptr);
   EXPECT_NE(env2.Get(), nullptr);
+}
+
+// The evaluations so far, of the dispatch delegate's kernels, that allocated
+// and attached their tensor buffers rather than run with the ones bound.
+uint64_t BindingPasses() {
+  return internal::DispatchDelegateKernel::NumBindingPassesForTesting();
+}
+
+// one_mul.tflite (output = input0 * input1) compiled for the example dispatch,
+// with a buffer for each of its inputs and its output: one kernel, which binds
+// the buffers that a run gives it and runs later ones with them as bound.
+class DispatchDelegateBindingTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const auto litert_libs_path =
+        litert::testing::GetLiteRtPath("vendors/examples");
+    const std::vector<litert::EnvironmentOptions::Option> environment_options =
+        {
+            litert::EnvironmentOptions::Option{
+                litert::EnvironmentOptions::Tag::kDispatchLibraryDir,
+                litert_libs_path,
+            },
+            litert::EnvironmentOptions::Option{
+                litert::EnvironmentOptions::Tag::kCompilerPluginLibraryDir,
+                litert_libs_path,
+            },
+    };
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        env_, litert::Environment::Create(litert::EnvironmentOptions(
+                  absl::MakeConstSpan(environment_options))));
+    LITERT_ASSERT_OK_AND_ASSIGN(auto compilation_options, Options::Create());
+    LITERT_ASSERT_OK(compilation_options.SetHardwareAccelerators(
+        litert::HwAccelerators::kNpu));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        compiled_model_,
+        CompiledModelNext::Create(
+            *env_, litert::testing::GetTestFilePath("one_mul.tflite"),
+            compilation_options));
+
+    LITERT_ASSERT_OK_AND_ASSIGN(input_names_,
+                                compiled_model_->GetSignatureInputNames());
+    ASSERT_EQ(input_names_.size(), 2);
+    for (auto input_name : input_names_) {
+      LITERT_ASSERT_OK_AND_ASSIGN(
+          auto input, compiled_model_->CreateInputBuffer(input_name));
+      inputs_.push_back(std::move(input));
+    }
+    LITERT_ASSERT_OK_AND_ASSIGN(auto output_names,
+                                compiled_model_->GetSignatureOutputNames());
+    ASSERT_EQ(output_names.size(), 1);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto output, compiled_model_->CreateOutputBuffer(output_names[0]));
+    outputs_.push_back(std::move(output));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto output_type,
+        compiled_model_->GetOutputTensorType(output_names[0]));
+    LITERT_ASSERT_OK_AND_ASSIGN(const size_t output_bytes, output_type.Bytes());
+    num_elements_ = output_bytes / sizeof(float);
+  }
+
+  // Fills `buffer` with `value`.
+  void Fill(TensorBuffer& buffer, float value) {
+    const std::vector<float> data(num_elements_, value);
+    LITERT_ASSERT_OK(buffer.Write(absl::MakeConstSpan(data)));
+  }
+
+  // Runs the model on inputs filled with `a` and with `b`, and expects their
+  // product in the output.
+  void RunAndExpectProduct(float a, float b) {
+    ASSERT_NO_FATAL_FAILURE(Fill(inputs_[0], a));
+    ASSERT_NO_FATAL_FAILURE(Fill(inputs_[1], b));
+    LITERT_ASSERT_OK(compiled_model_->Run(inputs_, outputs_));
+    std::vector<float> output(num_elements_);
+    LITERT_ASSERT_OK(outputs_[0].Read(absl::MakeSpan(output)));
+    EXPECT_THAT(output, ::testing::Each(::testing::FloatEq(a * b)));
+  }
+
+  std::optional<Environment> env_;
+  std::optional<CompiledModelNext> compiled_model_;
+  std::vector<absl::string_view> input_names_;
+  std::vector<TensorBuffer> inputs_;
+  std::vector<TensorBuffer> outputs_;
+  size_t num_elements_ = 0;
+};
+
+TEST_F(DispatchDelegateBindingTest, RunsOfTheSameBuffersBindThemOnce) {
+  const uint64_t before = BindingPasses();
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(2.0f, 3.0f));
+  EXPECT_GT(BindingPasses(), before);
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(3.0f, 4.0f));
+
+  const uint64_t bound = BindingPasses();
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(4.0f, 5.0f));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(5.0f, 6.0f));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(6.0f, 7.0f));
+  EXPECT_EQ(BindingPasses(), bound);
+}
+
+TEST_F(DispatchDelegateBindingTest, AReplacedBufferIsBoundAgain) {
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(2.0f, 3.0f));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(2.0f, 3.0f));
+  const uint64_t bound = BindingPasses();
+
+  // Another buffer for the first input.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      inputs_[0], compiled_model_->CreateInputBuffer(input_names_[0]));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(4.0f, 3.0f));
+  EXPECT_EQ(BindingPasses(), bound + 1);
+  // The buffer that it replaced awaits its unregistration, which the next
+  // evaluation has to see to.
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(5.0f, 3.0f));
+  EXPECT_EQ(BindingPasses(), bound + 2);
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(6.0f, 3.0f));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(7.0f, 3.0f));
+  EXPECT_EQ(BindingPasses(), bound + 2);
+
+  // Another buffer for the output.
+  LITERT_ASSERT_OK_AND_ASSIGN(auto output_names,
+                              compiled_model_->GetSignatureOutputNames());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      outputs_[0], compiled_model_->CreateOutputBuffer(output_names[0]));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(8.0f, 3.0f));
+  EXPECT_EQ(BindingPasses(), bound + 3);
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(9.0f, 3.0f));
+  EXPECT_EQ(BindingPasses(), bound + 4);
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(10.0f, 3.0f));
+  EXPECT_EQ(BindingPasses(), bound + 4);
+}
+
+TEST_F(DispatchDelegateBindingTest, APreparedKernelBindsAgain) {
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(2.0f, 3.0f));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(2.0f, 3.0f));
+  const uint64_t bound = BindingPasses();
+
+  // A resize of an input and back: the tensors have the shapes and the
+  // buffers that they had, and the kernel is prepared anew.
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto input_type, compiled_model_->GetInputTensorType(input_names_[0]));
+  const std::vector<int> dimensions(input_type.Layout().Dimensions().begin(),
+                                    input_type.Layout().Dimensions().end());
+  std::vector<int> other_dimensions = dimensions;
+  ASSERT_FALSE(other_dimensions.empty());
+  other_dimensions.back() *= 2;
+  LITERT_ASSERT_OK(compiled_model_->ResizeInputTensorNonStrict(
+      /*signature_index=*/0, /*input_index=*/0, other_dimensions));
+  LITERT_ASSERT_OK(compiled_model_->ResizeInputTensorNonStrict(
+      /*signature_index=*/0, /*input_index=*/0, dimensions));
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(4.0f, 3.0f));
+  EXPECT_GT(BindingPasses(), bound);
+
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(5.0f, 3.0f));
+  const uint64_t bound_again = BindingPasses();
+  ASSERT_NO_FATAL_FAILURE(RunAndExpectProduct(6.0f, 3.0f));
+  EXPECT_EQ(BindingPasses(), bound_again);
 }
 
 }  // namespace
