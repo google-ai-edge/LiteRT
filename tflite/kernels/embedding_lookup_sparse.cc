@@ -123,10 +123,16 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+// Scales the `embedding_size` values of the aggregation bucket that starts at
+// `output_offset` in `output`. Offsets outside [0, output_size) are skipped:
+// the accumulation loop in `Eval` bounds its writes the same way, so a bucket
+// whose index falls outside the output never received a contribution and must
+// not be scaled through an out of range pointer.
 void FinalizeAggregation(TfLiteCombinerType combiner, int num_elements,
                          float current_total_weight,
                          float current_squares_weight, int embedding_size,
-                         float* output) {
+                         float* output, int output_offset,
+                         CheckedInt<size_t> output_size) {
   if (combiner != kTfLiteCombinerTypeSum && num_elements > 0) {
     float multiplier = 1.0;
     switch (combiner) {
@@ -140,7 +146,10 @@ void FinalizeAggregation(TfLiteCombinerType combiner, int num_elements,
         break;
     }
     for (int k = 0; k < embedding_size; k++) {
-      output[k] /= multiplier;
+      // only index if indices are valid
+      if (output_offset + k < 0) continue;
+      if (output_offset + k >= output_size) continue;
+      output[output_offset + k] /= multiplier;
     }
   }
 }
@@ -242,7 +251,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     if (output_offset != current_output_offset) {
       FinalizeAggregation(params->combiner, num_elements, current_total_weight,
                           current_squares_weight, embedding_size.Value(),
-                          &output_ptr[current_output_offset]);
+                          output_ptr, current_output_offset, output_size);
 
       // Track next bucket.
       num_elements = 0;
@@ -271,7 +280,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   // Finalize last bucket.
   FinalizeAggregation(params->combiner, num_elements, current_total_weight,
                       current_squares_weight, embedding_size.Value(),
-                      &GetTensorData<float>(output)[current_output_offset]);
+                      GetTensorData<float>(output), current_output_offset,
+                      output_size);
 
   return kTfLiteOk;
 }
