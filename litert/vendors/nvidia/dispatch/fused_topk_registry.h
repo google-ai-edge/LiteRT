@@ -24,12 +24,13 @@
 
 namespace litert::nvidia {
 
-// Top-k candidate selection fused into the invocation that produces the logits
-// (typically the multi-row verify step of speculative decoding). Once a
-// selector context reads a multi-row logits buffer directly, the invocation
-// that next writes that buffer enqueues candidate selection and its D2H copies
-// on the engine stream before synchronizing; the next matching selection call
-// takes those host buffers without launching or synchronizing its own stream.
+// Top-k candidate selection fused into the invocation that produces the
+// logits: the multi-row verify step of speculative decoding, and a single-row
+// decode step that no step feed serves. Once a selector context reads a logits
+// buffer directly, the invocation that next writes that buffer enqueues
+// candidate selection and its D2H copies on the engine stream before
+// synchronizing; the next matching selection call takes those host buffers
+// without launching or synchronizing its own stream.
 struct FusedTopKEntry {
   void* context = nullptr;
   size_t rows = 0;
@@ -39,7 +40,18 @@ struct FusedTopKEntry {
   // The context's host buffers hold the candidates of the logits' current
   // contents.
   bool fresh = false;
+  // An invocation selected candidates that the context has not asked for
+  // since, and the invocations in a row that began with them still unasked
+  // for. Counted for single-row entries only (kMaxUntakenSingleRowRuns).
+  bool untaken = false;
+  uint32_t untaken_runs = 0;
 };
+
+// The invocations in a row that may find a single row's fused candidates
+// unasked for before the entry is forgotten: a decode loop whose sampler stops
+// calling the selector would otherwise pay for a selection at every step. The
+// selector's next direct call registers the logits again.
+inline constexpr uint32_t kMaxUntakenSingleRowRuns = 2;
 
 enum class FusedTopKTakeResult {
   // No entry registered for this context on this logits buffer (e.g., first
@@ -54,9 +66,15 @@ enum class FusedTopKTakeResult {
 };
 
 // Whether a direct selection call may register `logits` for fused execution on
-// subsequent invocations. Single-row step-fed decode uses StepHandoff instead.
-inline bool ShouldRegisterFusedTopK(bool fused_enabled, size_t rows, bool fed) {
-  return fused_enabled && rows > 1 && !fed;
+// subsequent invocations. A step-fed row is served by StepHandoff instead. A
+// single row whose logits the host rewrote before this selection (`host_newer`:
+// a constraint's mask) is left alone: its fused result would never be taken.
+inline bool ShouldRegisterFusedTopK(bool fused_enabled, size_t rows, bool fed,
+                                    bool host_newer) {
+  if (!fused_enabled || rows == 0 || fed) {
+    return false;
+  }
+  return rows > 1 || !host_newer;
 }
 
 // Minimum byte length required in the produced output buffer for `entry`.
@@ -100,7 +118,9 @@ class FusedTopKRegistry {
   // fused top-k. Always marks any existing entry for `logits` not fresh so a
   // skipped or failed launch never leaves stale results. When returning true,
   // also marks any other entry owned by the same selector context not fresh
-  // because the context shares one set of host result buffers.
+  // because the context shares one set of host result buffers. Forgets a
+  // single-row entry, returning false, once kMaxUntakenSingleRowRuns
+  // invocations in a row found the previous one's candidates unasked for.
   bool BeginEnqueue(const void* logits, size_t output_bytes,
                     bool step_feed_logits_port, int32_t max_k,
                     FusedTopKEntry* out) {
@@ -112,6 +132,15 @@ class FusedTopKRegistry {
     if (step_feed_logits_port) return false;
     const size_t required = FusedTopKRequiredBytes(it->second, max_k);
     if (required == 0 || output_bytes < required) return false;
+    if (it->second.rows == 1) {
+      if (!it->second.untaken) {
+        it->second.untaken_runs = 0;
+      } else if (++it->second.untaken_runs >= kMaxUntakenSingleRowRuns) {
+        // The next selection call misses and registers the logits again.
+        entries_.erase(it);
+        return false;
+      }
+    }
     const void* owner = it->second.context;
     for (auto& kv : entries_) {
       if (kv.second.context == owner) {
@@ -124,7 +153,8 @@ class FusedTopKRegistry {
 
   // Marks `logits` fresh after the producing stream has synchronized, provided
   // the entry still belongs to `context`. Clears `fresh` on any other entry of
-  // `context` so at most one entry per selector context is ever fresh.
+  // `context` so at most one entry per selector context is ever fresh. The
+  // candidates are unasked for until the context's next TakeFresh().
   void MarkFresh(const void* logits, const void* context) {
     if (logits == nullptr || context == nullptr) return;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -136,6 +166,7 @@ class FusedTopKRegistry {
         }
       }
       it->second.fresh = true;
+      it->second.untaken = true;
     }
   }
 
@@ -164,7 +195,8 @@ class FusedTopKRegistry {
 
   // Attempts to consume a fresh fused result for `context` on `logits`.
   // When an entry belongs to `context`, its `fresh` bit is always cleared so
-  // the next invocation must refresh it.
+  // the next invocation must refresh it, and the context has asked for its
+  // candidates, whatever the result.
   FusedTopKTakeResult TakeFresh(const void* logits, const void* context,
                                 size_t rows, size_t count, int32_t k, bool fp16,
                                 bool host_newer, bool inconsistent) {
@@ -178,6 +210,7 @@ class FusedTopKRegistry {
     }
     const bool was_fresh = it->second.fresh;
     it->second.fresh = false;
+    it->second.untaken = false;
     if (!was_fresh || host_newer || inconsistent || it->second.rows != rows ||
         it->second.count != count || it->second.k != k ||
         it->second.fp16 != fp16) {

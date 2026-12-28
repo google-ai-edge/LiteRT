@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,7 @@
 #include "litert/vendors/nvidia/compiler/slot_plugins.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
+#include "litert/vendors/nvidia/compiler/windowed_moe_plugin.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 
@@ -204,6 +206,23 @@ class SlotNetworkBuilder {
       return {};
     }
     if (layer.getType() == nvinfer1::LayerType::kPLUGIN_V3) {
+      auto& p = static_cast<nvinfer1::IPluginV3Layer&>(layer);
+      auto* core = static_cast<nvinfer1::IPluginV3OneCore*>(
+          p.getPlugin().getCapabilityInterface(
+              nvinfer1::PluginCapabilityType::kCORE));
+      if (core != nullptr && core->getPluginName() != nullptr &&
+          (std::strcmp(core->getPluginName(),
+                       kWindowedRouterSelectPluginName) == 0 ||
+           std::strcmp(core->getPluginName(), kWindowedMoePluginName) == 0)) {
+        return Fail("windowed MoE plugins are not slot-mergeable");
+      }
+      // Cloning a streamed pair per slot would fork the one device cache's
+      // dependency chain. Keep the ordinary single-context engine instead.
+      if (core && core->getPluginName() &&
+          (std::strcmp(core->getPluginName(), "LiteRtNvidiaLutMoePrefetch") == 0 ||
+           std::strcmp(core->getPluginName(), "LiteRtNvidiaLutMoeStream") == 0)) {
+        return Fail("streamed LUT MoE plugins are not slot-mergeable");
+      }
       LITERT_ASSIGN_OR_RETURN(bool twinned, AddSlotsTwin(layer));
       if (twinned) return {};
       LITERT_ASSIGN_OR_RETURN(bool merged, MergeProjection(layer));

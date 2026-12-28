@@ -22,8 +22,10 @@
 #include <new>
 
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin_fields.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/lut_linear.h"
+#include "litert/vendors/nvidia/trtllm/lut_linear_formats.h"
 
 namespace litert::nvidia {
 namespace {
@@ -33,17 +35,9 @@ constexpr char kPluginVersion[] = "1";
 constexpr char kPluginNamespace[] = "";
 constexpr char kRowsField[] = "rows";
 constexpr char kColumnsField[] = "columns";
-constexpr char kCodeBitsField[] = "code_bits";
-constexpr char kBlockField[] = "block";
-constexpr char kTensorScaleField[] = "tensor_scale";
-constexpr char kActivationFnField[] = "activation_fn";
-constexpr char kActivationTypeField[] = "activation_type";
-constexpr char kOutputTypeField[] = "output_type";
 constexpr char kWeightOffsetField[] = "weight_offset";
 constexpr char kHolderGranuleField[] = "holder_granule";
-constexpr char kCodeLutField[] = "code_lut";
-constexpr char kScaleLutField[] = "scale_lut";
-constexpr int kFields = 12;
+using PackedFields = lut_plugin::PackedFields<nvinfer1::PluginField>;
 
 nvinfer1::DataType FloatType(int32_t type) {
   return type == kLiteRtNvidiaLutBf16 ? nvinfer1::DataType::kBF16
@@ -67,45 +61,10 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
                               public nvinfer1::IPluginV3OneBuild,
                               public nvinfer1::IPluginV3OneRuntime {
  public:
-  LutLinearPlugin(int32_t rows, int32_t columns, int32_t code_bits,
-                  int32_t block, float tensor_scale,
-                  const LiteRtNvidiaLutTables& tables, int32_t activation_fn,
-                  int32_t activation_type, int32_t output_type,
-                  int64_t weight_offset, int64_t holder_granule) noexcept
-      : rows_(rows),
-        columns_(columns),
-        code_bits_(code_bits),
-        block_(block),
-        tensor_scale_(tensor_scale),
-        tables_(tables),
-        activation_fn_(activation_fn),
-        activation_type_(activation_type),
-        output_type_(output_type),
-        weight_offset_(weight_offset),
-        holder_granule_(holder_granule),
-        fields_{{
-            {kRowsField, &rows_, nvinfer1::PluginFieldType::kINT32, 1},
-            {kColumnsField, &columns_, nvinfer1::PluginFieldType::kINT32, 1},
-            {kCodeBitsField, &code_bits_, nvinfer1::PluginFieldType::kINT32, 1},
-            {kBlockField, &block_, nvinfer1::PluginFieldType::kINT32, 1},
-            {kTensorScaleField, &tensor_scale_,
-             nvinfer1::PluginFieldType::kFLOAT32, 1},
-            {kActivationFnField, &activation_fn_,
-             nvinfer1::PluginFieldType::kINT32, 1},
-            {kActivationTypeField, &activation_type_,
-             nvinfer1::PluginFieldType::kINT32, 1},
-            {kOutputTypeField, &output_type_, nvinfer1::PluginFieldType::kINT32,
-             1},
-            {kWeightOffsetField, &weight_offset_,
-             nvinfer1::PluginFieldType::kINT64, 1},
-            {kHolderGranuleField, &holder_granule_,
-             nvinfer1::PluginFieldType::kINT64, 1},
-            {kCodeLutField, tables_.code, nvinfer1::PluginFieldType::kFLOAT32,
-             256},
-            {kScaleLutField, tables_.scale, nvinfer1::PluginFieldType::kFLOAT32,
-             256},
-        }},
-        field_collection_{kFields, fields_.data()} {}
+  explicit LutLinearPlugin(const lut_plugin::Linear& params) noexcept
+      : params_(params),
+        fields_(params_),
+        field_collection_{fields_.count, fields_.fields.data()} {}
 
   nvinfer1::IPluginCapability* getCapabilityInterface(
       nvinfer1::PluginCapabilityType type) noexcept override {
@@ -121,10 +80,7 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
   }
 
   nvinfer1::IPluginV3* clone() noexcept override {
-    return new (std::nothrow) LutLinearPlugin(
-        rows_, columns_, code_bits_, block_, tensor_scale_, tables_,
-        activation_fn_, activation_type_, output_type_, weight_offset_,
-        holder_granule_);
+    return new (std::nothrow) LutLinearPlugin(params_);
   }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
@@ -141,11 +97,11 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
                              const nvinfer1::DataType* input_types,
                              int32_t num_inputs) const noexcept override {
     if (output_types == nullptr || input_types == nullptr || num_inputs != 2 ||
-        num_outputs != 1 || input_types[0] != FloatType(activation_type_) ||
+        num_outputs != 1 || input_types[0] != FloatType(params_.activation_type) ||
         input_types[1] != WeightsType()) {
       return 1;
     }
-    output_types[0] = FloatType(output_type_);
+    output_types[0] = FloatType(params_.output_type);
     return 0;
   }
 
@@ -157,9 +113,9 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
       return false;
     }
     const nvinfer1::DataType type =
-        position == 0   ? FloatType(activation_type_)
+        position == 0   ? FloatType(params_.activation_type)
         : position == 1 ? WeightsType()
-                        : FloatType(output_type_);
+                        : FloatType(params_.output_type);
     return in_out[position].desc.type == type &&
            in_out[position].desc.format == nvinfer1::TensorFormat::kLINEAR;
   }
@@ -175,7 +131,7 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
       return 1;
     }
     outputs[0] = inputs[0];
-    outputs[0].d[outputs[0].nbDims - 1] = expr_builder.constant(rows_);
+    outputs[0].d[outputs[0].nbDims - 1] = expr_builder.constant(params_.rows);
     return outputs[0].d[outputs[0].nbDims - 1] != nullptr ? 0 : 1;
   }
 
@@ -215,7 +171,7 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
     if (input_desc == nullptr || inputs == nullptr || outputs == nullptr) {
       return 1;
     }
-    const int64_t rows = ActivationRows(input_desc[0].dims, columns_);
+    const int64_t rows = ActivationRows(input_desc[0].dims, params_.columns);
     const uint8_t* weights = Weights(input_desc[1].dims, inputs[1]);
     if (rows <= 0 || weights == nullptr) {
       std::fprintf(stderr, "[%s] bad activation rows or weights input\n",
@@ -224,20 +180,21 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
     }
     LiteRtNvidiaLutLinearArgs args{};
     args.activation = inputs[0];
-    args.activation_type = activation_type_;
+    args.activation_type = params_.activation_type;
     args.output = outputs[0];
-    args.output_type = output_type_;
+    args.output_type = params_.output_type;
     args.rows = static_cast<int32_t>(rows);
-    args.input_size = columns_;
-    args.output_size = rows_;
-    args.activation_fn = activation_fn_;
+    args.input_size = params_.columns;
+    args.output_size = params_.rows;
+    args.activation_fn = params_.activation_fn;
+    args.activation_limit = params_.activation_limit;
     args.weights.codes = weights;
-    args.weights.scales = block_ != 0 ? weights + CodeBytes() : nullptr;
-    args.weights.tensor_scale = tensor_scale_;
-    args.weights.code_bits = code_bits_;
-    args.weights.block = block_;
+    args.weights.scales = params_.block != 0 ? weights + CodeBytes() : nullptr;
+    args.weights.tensor_scale = params_.tensor_scale;
+    args.weights.code_bits = params_.code_bits;
+    args.weights.block = params_.block;
     const cudaError_t status =
-        LiteRtNvidiaLaunchLutLinear(&args, &tables_, stream);
+        LiteRtNvidiaLaunchLutLinear(&args, &params_.tables, stream);
     if (status != cudaSuccess) {
       std::fprintf(stderr, "[%s] CUDA launch failed: %s\n", kPluginName,
                    cudaGetErrorString(status));
@@ -259,17 +216,19 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
 
  private:
   nvinfer1::DataType WeightsType() const noexcept {
-    return holder_granule_ != 0 ? nvinfer1::DataType::kINT64
-                                : nvinfer1::DataType::kINT8;
+    return params_.holder_granule != 0 ? nvinfer1::DataType::kINT64
+                                       : nvinfer1::DataType::kINT8;
   }
 
   size_t CodeBytes() const noexcept {
-    return static_cast<size_t>(rows_) * columns_ * code_bits_ / 8;
+    return static_cast<size_t>(params_.rows) * params_.columns /
+           (8 / params_.code_bits);
   }
 
   size_t WeightBytes() const noexcept {
     return static_cast<size_t>(
-        LutLinearWeightBytes(rows_, columns_, code_bits_, block_));
+        LutLinearWeightBytes(params_.rows, params_.columns, params_.code_bits,
+                             params_.block));
   }
 
   // The packed weights in the weights input: the input itself, or their
@@ -279,103 +238,58 @@ class LutLinearPlugin final : public nvinfer1::IPluginV3,
     if (dims.nbDims != 1 || dims.d[0] <= 0 || input == nullptr) {
       return nullptr;
     }
-    if (holder_granule_ == 0) {
+    if (params_.holder_granule == 0) {
       return static_cast<size_t>(dims.d[0]) >= WeightBytes()
                  ? static_cast<const uint8_t*>(input)
                  : nullptr;
     }
-    const uint64_t granule = static_cast<uint64_t>(holder_granule_);
+    const uint64_t granule = static_cast<uint64_t>(params_.holder_granule);
     const uint64_t holder_bytes =
         static_cast<uint64_t>(dims.d[0]) * sizeof(int64_t);
     if (holder_bytes < granule ||
-        static_cast<uint64_t>(weight_offset_) + WeightBytes() >
+        static_cast<uint64_t>(params_.weight_offset) + WeightBytes() >
             holder_bytes - granule) {
       return nullptr;
     }
     const uintptr_t address = reinterpret_cast<uintptr_t>(input);
     const uintptr_t segment = (address + granule - 1) & ~(granule - 1);
-    return reinterpret_cast<const uint8_t*>(segment) + weight_offset_;
+    return reinterpret_cast<const uint8_t*>(segment) + params_.weight_offset;
   }
 
-  int32_t rows_;
-  int32_t columns_;
-  int32_t code_bits_;
-  int32_t block_;
-  float tensor_scale_;
-  LiteRtNvidiaLutTables tables_;
-  int32_t activation_fn_;
-  int32_t activation_type_;
-  int32_t output_type_;
-  int64_t weight_offset_;
-  int64_t holder_granule_;
-  std::array<nvinfer1::PluginField, kFields> fields_;
+  lut_plugin::Linear params_;
+  PackedFields fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
+
+nvinfer1::IPluginV3* NewLinearPlugin(lut_plugin::Linear params) noexcept {
+  if (!lut_plugin::Valid(params) ||
+      !LiteRtNvidiaLutLinearSupports(params.code_bits, params.block,
+                                     params.columns, params.rows)) {
+    return nullptr;
+  }
+  if (params.code_format != 0) {
+    params.tables = lut::MakeLutTables(
+        static_cast<lut::LutCodeFormat>(params.code_format),
+        static_cast<lut::LutScaleFormat>(params.scale_format));
+  }
+  return new (std::nothrow) LutLinearPlugin(params);
+}
 
 class LutLinearPluginCreator final : public nvinfer1::IPluginCreatorV3One {
  public:
   LutLinearPluginCreator() noexcept
-      : fields_{{
-            {kRowsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-            {kColumnsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-            {kCodeBitsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-            {kBlockField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-            {kTensorScaleField, nullptr, nvinfer1::PluginFieldType::kFLOAT32,
-             1},
-            {kActivationFnField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-            {kActivationTypeField, nullptr, nvinfer1::PluginFieldType::kINT32,
-             1},
-            {kOutputTypeField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
-            {kWeightOffsetField, nullptr, nvinfer1::PluginFieldType::kINT64, 1},
-            {kHolderGranuleField, nullptr, nvinfer1::PluginFieldType::kINT64,
-             1},
-            {kCodeLutField, nullptr, nvinfer1::PluginFieldType::kFLOAT32, 256},
-            {kScaleLutField, nullptr, nvinfer1::PluginFieldType::kFLOAT32, 256},
-        }},
-        field_collection_{kFields, fields_.data()} {}
+      : fields_(PackedFields::Names<lut_plugin::Linear>()),
+        field_collection_{fields_.count, fields_.fields.data()} {}
 
   nvinfer1::IPluginV3* createPlugin(
-      const char* name, const nvinfer1::PluginFieldCollection* fields,
-      nvinfer1::TensorRTPhase phase) noexcept override {
-    static_cast<void>(name);
-    static_cast<void>(phase);
-    if (fields == nullptr || fields->fields == nullptr) return nullptr;
-    int32_t rows = 0, columns = 0, code_bits = 0, block = 0;
-    int32_t activation_fn = 0, activation_type = 0, output_type = 0;
-    float tensor_scale = 1.0f;
-    int64_t weight_offset = 0, holder_granule = 0;
-    LiteRtNvidiaLutTables tables{};
-    for (int32_t i = 0; i < fields->nbFields; ++i) {
-      const auto& f = fields->fields[i];
-      if (f.name == nullptr || f.data == nullptr) continue;
-      if (f.type == nvinfer1::PluginFieldType::kFLOAT32) {
-        const float* v = static_cast<const float*>(f.data);
-        if (std::strcmp(f.name, kTensorScaleField) == 0 && f.length == 1) {
-          tensor_scale = v[0];
-        } else if (std::strcmp(f.name, kCodeLutField) == 0 && f.length == 256) {
-          std::memcpy(tables.code, v, sizeof(tables.code));
-        } else if (std::strcmp(f.name, kScaleLutField) == 0 &&
-                   f.length == 256) {
-          std::memcpy(tables.scale, v, sizeof(tables.scale));
-        }
-      } else if (f.type == nvinfer1::PluginFieldType::kINT64 && f.length == 1) {
-        const int64_t v = *static_cast<const int64_t*>(f.data);
-        if (std::strcmp(f.name, kWeightOffsetField) == 0) weight_offset = v;
-        if (std::strcmp(f.name, kHolderGranuleField) == 0) holder_granule = v;
-      } else if (f.type == nvinfer1::PluginFieldType::kINT32 && f.length == 1) {
-        const int32_t v = *static_cast<const int32_t*>(f.data);
-        if (std::strcmp(f.name, kRowsField) == 0) rows = v;
-        if (std::strcmp(f.name, kColumnsField) == 0) columns = v;
-        if (std::strcmp(f.name, kCodeBitsField) == 0) code_bits = v;
-        if (std::strcmp(f.name, kBlockField) == 0) block = v;
-        if (std::strcmp(f.name, kActivationFnField) == 0) activation_fn = v;
-        if (std::strcmp(f.name, kActivationTypeField) == 0) activation_type = v;
-        if (std::strcmp(f.name, kOutputTypeField) == 0) output_type = v;
-      }
+      const char*, const nvinfer1::PluginFieldCollection* fields,
+      nvinfer1::TensorRTPhase) noexcept override {
+    lut_plugin::Linear params;
+    if (fields == nullptr ||
+        !lut_plugin::Unpack(fields->fields, fields->nbFields, &params)) {
+      return nullptr;
     }
-    return CreateLutLinearPlugin(rows, columns, code_bits, block, tensor_scale,
-                                 tables, activation_fn, activation_type,
-                                 output_type, weight_offset, holder_granule);
+    return NewLinearPlugin(params);
   }
 
   const nvinfer1::PluginFieldCollection* getFieldNames() noexcept override {
@@ -390,7 +304,7 @@ class LutLinearPluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
-  std::array<nvinfer1::PluginField, kFields> fields_;
+  PackedFields fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
 
@@ -704,7 +618,7 @@ REGISTER_TENSORRT_PLUGIN(RowGatherPluginCreator);
 
 int64_t LutLinearWeightBytes(int32_t rows, int32_t columns, int32_t code_bits,
                              int32_t block) noexcept {
-  const int64_t codes = static_cast<int64_t>(rows) * columns * code_bits / 8;
+  const int64_t codes = static_cast<int64_t>(columns) * code_bits / 8 * rows;
   const int64_t scales =
       block != 0 ? static_cast<int64_t>(rows) * (columns / block) : 0;
   return codes + scales;
@@ -714,29 +628,12 @@ nvinfer1::IPluginV3* CreateLutLinearPlugin(
     int32_t rows, int32_t columns, int32_t code_bits, int32_t block,
     float tensor_scale, const LiteRtNvidiaLutTables& tables,
     int32_t activation_fn, int32_t activation_type, int32_t output_type,
-    int64_t weight_offset, int64_t holder_granule) noexcept {
-  if (rows <= 0 ||
-      !LiteRtNvidiaLutLinearSupports(code_bits, block, columns, rows) ||
-      activation_fn < kLiteRtNvidiaLutActivationNone ||
-      activation_fn > kLiteRtNvidiaLutActivationReluSquare ||
-      (activation_type != kLiteRtNvidiaLutFloat32 &&
-       activation_type != kLiteRtNvidiaLutBf16) ||
-      (output_type != kLiteRtNvidiaLutFloat32 &&
-       output_type != kLiteRtNvidiaLutBf16) ||
-      !(tensor_scale == tensor_scale)) {
-    return nullptr;
-  }
-  // Without a holder the weights input is the packed weights; with one the
-  // granule is a power of two and the codes start 16-byte aligned.
-  if (holder_granule == 0 ? weight_offset != 0
-                          : (holder_granule < 16 ||
-                             (holder_granule & (holder_granule - 1)) != 0 ||
-                             weight_offset < 0 || weight_offset % 16 != 0)) {
-    return nullptr;
-  }
-  return new (std::nothrow) LutLinearPlugin(
-      rows, columns, code_bits, block, tensor_scale, tables, activation_fn,
-      activation_type, output_type, weight_offset, holder_granule);
+    int64_t weight_offset, int64_t holder_granule, float activation_limit,
+    int32_t code_format, int32_t scale_format) noexcept {
+  return NewLinearPlugin({rows, columns, code_bits, block, tensor_scale,
+                          activation_fn, activation_type, output_type,
+                          weight_offset, holder_granule, tables,
+                          activation_limit, code_format, scale_format});
 }
 
 void EnsureLutLinearPluginRegistered() noexcept {}

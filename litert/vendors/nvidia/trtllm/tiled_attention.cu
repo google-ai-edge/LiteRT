@@ -16,6 +16,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include "litert/vendors/nvidia/trtllm/lpt_block_order.h"
 
 #include <atomic>
 #include <cmath>
@@ -28,6 +29,7 @@ namespace {
 std::atomic<int> tiled_attn_fast_mask{-1};
 std::atomic<int> tiled_attn_fast_block_mask{-1};
 std::atomic<int> tiled_attn_reg_stage{-1};
+std::atomic<int> tiled_attn_lpt_order{-1};
 
 bool TiledAttnFastMaskEnabled() {
   const int forced = tiled_attn_fast_mask.load(std::memory_order_relaxed);
@@ -62,6 +64,21 @@ bool TiledAttnRegStageEnabled() {
   }
   static const bool from_environment = [] {
     const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTN_REG_STAGE");
+    return value == nullptr || value[0] == '\0' ||
+           !(value[0] == '0' && value[1] == '\0');
+  }();
+  return from_environment;
+}
+
+// Whether a launch starts the blocks of a mask period from the last one down
+// (lpt_block_order.h) rather than in ascending row order.
+bool TiledAttnLptOrderEnabled() {
+  const int forced = tiled_attn_lpt_order.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_TILED_ATTN_LPT_ORDER");
     return value == nullptr || value[0] == '\0' ||
            !(value[0] == '0' && value[1] == '\0');
   }();
@@ -542,11 +559,16 @@ __device__ __forceinline__ void DequantizeNibbles(int lo, int hi, float scale,
   halves[1] = make_int4(out[4], out[5], out[6], out[7]);
 }
 
-// grid (splits, heads * rows / kRows). Block (split, y) owns kRows query rows
-// of one head and visits the visible tiles congruent to `split` modulo
-// `splits`. With one split the block writes `out`; otherwise its partial sums
-// go to the workspace (acc [blocks][kRows][depth], row maximum and row sum
-// [blocks][kRows]) for CombineKernel.
+// grid (splits, heads * strips, period): the kRows-row blocks of a head are
+// `strips` runs of `period` blocks, and block (split, y, z) owns block
+// LptBlock(y % strips, z, period) of head y / strips (lpt_block_order.h). A
+// launch with a period of one block runs the blocks of a head in ascending
+// order; one whose period is the mask's starts the last block of every mask
+// period first, the block that sees the most keys under a causal mask. The
+// block visits the visible tiles congruent to `split` modulo `splits`. With
+// one split it writes `out`; otherwise its partial sums go to the workspace
+// (acc [blocks][kRows][depth], row maximum and row sum [blocks][kRows], the
+// blocks in ascending order whatever the grid) for CombineKernel.
 //
 // Each thread loads the next tile into registers while its warp computes and
 // stores it to shared memory once the block is done with the tile it
@@ -583,8 +605,12 @@ __global__ void __launch_bounds__(kThreads, 1)
   const int splits = gridDim.x;
   const int split = blockIdx.x;
   const int row_tiles = rows / G::kRows;
-  const int head = blockIdx.y / row_tiles;
-  const int r0 = (blockIdx.y % row_tiles) * G::kRows;
+  const int period = gridDim.z;
+  const int head_strips = row_tiles / period;
+  const int head = blockIdx.y / head_strips;
+  const int r0 =
+      litert::nvidia::LptBlock(blockIdx.y % head_strips, blockIdx.z, period) *
+      G::kRows;
   const int seq = src.cache_len + src.new_len;
   const int tiles = (seq + kTile - 1) / kTile;
   const int words = (tiles + 31) / 32;
@@ -1121,7 +1147,9 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
     return;
   }
-  const size_t partial = static_cast<size_t>(blockIdx.y) * splits + split;
+  const size_t partial =
+      (static_cast<size_t>(head) * (rows / G::kRows) + r0 / G::kRows) * splits +
+      split;
   float* acc_lo = ws_acc + (partial * G::kRows + row_lo) * kD + column;
   float* acc_hi = ws_acc + (partial * G::kRows + row_lo + 8) * kD + column;
 #pragma unroll
@@ -1414,9 +1442,11 @@ cudaError_t LaunchBlocks(const LiteRtNvidiaAttentionShape& shape, int device,
       attribute_set[device].store(1, std::memory_order_release);
     }
   }
-  const int blocks = shape.heads * (shape.rows / G::kRows);
+  const int period = litert::nvidia::LptPeriod(
+      shape.rows, shape.mask_rows, G::kRows, TiledAttnLptOrderEnabled());
+  const int strips = shape.heads * (shape.rows / G::kRows / period);
   TiledAttentionKernel<QueryT, OutT, kD, Src, kRegStage>
-      <<<dim3(splits, blocks), kThreads, G::kBytes, stream>>>(
+      <<<dim3(splits, strips, period), kThreads, G::kBytes, stream>>>(
           q, src, mask, block_bits, shape.mask_rows, shape.rows, fill, ws_acc,
           ws_m, ws_l, out);
   const cudaError_t status = cudaGetLastError();
@@ -1812,4 +1842,12 @@ extern "C" void LiteRtNvidiaSetTiledAttnRegStage(int32_t enabled) {
 
 extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled() {
   return TiledAttnRegStageEnabled();
+}
+
+extern "C" void LiteRtNvidiaSetTiledAttnLptOrder(int32_t enabled) {
+  tiled_attn_lpt_order.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" bool LiteRtNvidiaTiledAttnLptOrderEnabled() {
+  return TiledAttnLptOrderEnabled();
 }

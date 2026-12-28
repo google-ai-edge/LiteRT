@@ -857,4 +857,73 @@ TEST(GetOpOptionTest, TestGetSqueezeOptions) {
   ASSERT_EQ(squeeze_dims[0], 1);
 }
 
+using FusedActivationGetter = LiteRtStatus (*)(LiteRtOp, uint32_t*);
+
+// Gives `op` the options `options`.
+template <class OptionsT>
+void SetOptions(LiteRtOpT& op, OptionsT options) {
+  litert::internal::TflOptions tfl_options;
+  tfl_options.Set(std::move(options));
+  litert::internal::SetTflOptions(op, std::move(tfl_options));
+}
+
+// Expects `getter`, the fused activation getter of `code` ops, whose options
+// are `OwnOptionsT`, to return `no_options_status` for an op without options,
+// to decline the options of another op (`OtherOptionsT`) and to read its own.
+// TFLite takes a model whose op carries the options of another op: it reads
+// them as no options.
+template <class OwnOptionsT, class OtherOptionsT>
+void ExpectFusedActivationGetterChecksTheOptionsType(
+    LiteRtOpCode code, FusedActivationGetter getter,
+    LiteRtStatus no_options_status) {
+  constexpr uint32_t kUntouched = 77;
+  LiteRtOpT op;
+  op.SetOpCode(code);
+
+  uint32_t fused_activation = kUntouched;
+  EXPECT_EQ(getter(&op, &fused_activation), no_options_status);
+  EXPECT_EQ(fused_activation, kUntouched);
+
+  OtherOptionsT other;
+  other.fused_activation_function = tflite::ActivationFunctionType_RELU;
+  SetOptions(op, std::move(other));
+  EXPECT_EQ(getter(&op, &fused_activation), kLiteRtStatusErrorInvalidIrType);
+  EXPECT_EQ(fused_activation, kUntouched);
+
+  OwnOptionsT own;
+  own.fused_activation_function = tflite::ActivationFunctionType_RELU6;
+  SetOptions(op, std::move(own));
+  EXPECT_EQ(getter(&op, &fused_activation), kLiteRtStatusOk);
+  EXPECT_EQ(fused_activation,
+            static_cast<uint32_t>(tflite::ActivationFunctionType_RELU6));
+}
+
+TEST(GetOpOptionTest, AddFusedActivationDeclinesOptionsOfAnotherOp) {
+  ExpectFusedActivationGetterChecksTheOptionsType<tflite::AddOptionsT,
+                                                  tflite::MulOptionsT>(
+      kLiteRtOpCodeTflAdd, LiteRtGetAddFusedActivationOption,
+      kLiteRtStatusErrorNotFound);
+}
+
+TEST(GetOpOptionTest, DivFusedActivationDeclinesOptionsOfAnotherOp) {
+  ExpectFusedActivationGetterChecksTheOptionsType<tflite::DivOptionsT,
+                                                  tflite::SubOptionsT>(
+      kLiteRtOpCodeTflDiv, LiteRtGetDivFusedActivationOption,
+      kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(GetOpOptionTest, MulFusedActivationDeclinesOptionsOfAnotherOp) {
+  ExpectFusedActivationGetterChecksTheOptionsType<tflite::MulOptionsT,
+                                                  tflite::AddOptionsT>(
+      kLiteRtOpCodeTflMul, LiteRtGetMulFusedActivationOption,
+      kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(GetOpOptionTest, SubFusedActivationDeclinesOptionsOfAnotherOp) {
+  ExpectFusedActivationGetterChecksTheOptionsType<tflite::SubOptionsT,
+                                                  tflite::DivOptionsT>(
+      kLiteRtOpCodeTflSub, LiteRtGetSubFusedActivationOption,
+      kLiteRtStatusErrorInvalidArgument);
+}
+
 }  // namespace
