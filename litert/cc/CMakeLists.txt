@@ -57,6 +57,7 @@ set(LITERT_CC_PUBLIC_HEADERS
     options/litert_runtime_options.h
     options/litert_samsung_options.h
     options/litert_webnn_options.h
+    options/litert_weight_streaming_options.h
 )
 
 set(LITERT_CC_REQUIRED_INTERNAL_HEADERS

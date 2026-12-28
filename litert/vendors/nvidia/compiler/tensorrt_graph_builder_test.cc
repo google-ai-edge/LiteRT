@@ -47,6 +47,7 @@
 #include "litert/compiler/cc/litert_model.h"
 #include "litert/core/model/model.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/compiler/int8_cache_sdpa.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
@@ -4517,6 +4518,826 @@ TEST(TensorRtGraphBuilderTest, Int8CachePrefillAttentionBlock) {
           std::max(max_difference, std::abs(outputs[0][i] - outputs[1][i]));
     }
     EXPECT_LT(max_difference, 0.05f);
+  }
+}
+
+TEST(TensorRtGraphBuilderTest, Int8CacheSdpaDecodeAndPrefill) {
+  // Dense odml.sdpa_transposed with an unquantized float query over INT8
+  // per-tensor KV caches updated by odml.cache_update: lowers to
+  // int8_cache_write (in-place on both caches) and cuda_decode_attention
+  // (INT8 decode kernel at tokens=1, INT8 tiled tensor-core kernel at
+  // tokens=64).
+  constexpr int kHeads = 4;
+  constexpr int kGroup = 8;
+  constexpr int kQueryHeads = kHeads * kGroup;
+  constexpr int kDepth = 512;
+  constexpr int kSeq = 320;
+  constexpr int kPosition = 128;
+  constexpr int kPadded = 5;
+  constexpr float kKeyScale = 0.002f;
+  constexpr float kValueScale = 0.02f;
+  constexpr double kFill = -10000.0;
+
+  struct Case {
+    int tokens;
+    bool all_false_mask;
+  };
+  for (const Case test_case :
+       std::array<Case, 3>{{{1, false}, {1, true}, {64, false}}}) {
+    const int tokens = test_case.tokens;
+    const bool all_false_mask = test_case.all_false_mask;
+    SCOPED_TRACE(::testing::Message()
+                 << "tokens=" << tokens << " all_false_mask=" << all_false_mask);
+    uint32_t state = 2463534242u + static_cast<uint32_t>(tokens) +
+                     (all_false_mask ? 1000u : 0u);
+    const auto next = [&]() -> uint32_t {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return state;
+    };
+    const auto next_level = [&]() -> int8_t {
+      return static_cast<int8_t>(static_cast<int>(next() % 255) - 127);
+    };
+    // Bias values strongly positive in the all-false-mask case so the expected
+    // uniform mean (~+1.6) clearly separates from a broken zero output.
+    const auto next_v_level = [&]() -> int8_t {
+      return all_false_mask
+                 ? static_cast<int8_t>(40 + static_cast<int>(next() % 80))
+                 : next_level();
+    };
+
+    const size_t cache_elements = static_cast<size_t>(kHeads) * kSeq * kDepth;
+    std::vector<int8_t> k_host(cache_elements), v_host(cache_elements);
+    for (auto& value : k_host) value = next_level();
+    for (auto& value : v_host) value = next_v_level();
+
+    // Updates on the quantization grid, so the caches hold them exactly.
+    const size_t update_elements =
+        static_cast<size_t>(kHeads) * tokens * kDepth;
+    std::vector<int8_t> k_levels(update_elements), v_levels(update_elements);
+    std::vector<float> k_update(update_elements), v_update(update_elements);
+    for (size_t i = 0; i < update_elements; ++i) {
+      k_levels[i] = next_level();
+      v_levels[i] = next_v_level();
+      k_update[i] = k_levels[i] * kKeyScale;
+      v_update[i] = v_levels[i] * kValueScale;
+    }
+
+    // Queries the BF16 activations hold exactly: [1, kQueryHeads, tokens, D].
+    const size_t out_elements =
+        static_cast<size_t>(kQueryHeads) * tokens * kDepth;
+    std::vector<float> q_host(out_elements);
+    for (auto& value : q_host) {
+      value = Bf16ToFloat(FloatToBf16(
+          (static_cast<float>(next() >> 8) / 8388608.0f - 1.0f) * 0.5f));
+    }
+
+    std::vector<uint8_t> mask_host(static_cast<size_t>(tokens) * kSeq, 0);
+    if (!all_false_mask) {
+      const int active_tokens = tokens == 1 ? 1 : (tokens - kPadded);
+      for (int t = 0; t < active_tokens; ++t) {
+        for (int j = 0; j <= kPosition + t; ++j) {
+          mask_host[static_cast<size_t>(t) * kSeq + j] = 1;
+        }
+      }
+    }
+
+    const std::array<int32_t, 4> k_start_host = {0, 0, kPosition, 0};
+    const std::array<int32_t, 4> v_start_host = {0, 0, 0, kPosition};
+    const std::array<int32_t, 7> params_host = {
+        kPosition, kPosition + tokens, kPosition + tokens, 0, 0, 0, 0};
+
+    litert::nvidia::quant_test::Graph graph;
+    auto& k_cache =
+        graph.Input("k_cache", kLiteRtElementTypeInt8,
+                    {1, kHeads, kSeq, kDepth}, kKeyScale, 0);
+    auto& v_cache =
+        graph.Input("v_cache", kLiteRtElementTypeInt8,
+                    {1, kHeads, kDepth, kSeq}, kValueScale, 0);
+    auto& k_upd = graph.Input("k_update", kLiteRtElementTypeFloat32,
+                              {1, kHeads, tokens, kDepth});
+    auto& v_upd = graph.Input("v_update", kLiteRtElementTypeFloat32,
+                              {1, kHeads, tokens, kDepth});
+    auto& params =
+        graph.Input("params", kLiteRtElementTypeInt32, {1, 1, 1, 7});
+    auto& k_start = graph.Input("k_start", kLiteRtElementTypeInt32, {4});
+    auto& v_start = graph.Input("v_start", kLiteRtElementTypeInt32, {4});
+    auto& q = graph.Input("q", kLiteRtElementTypeFloat32,
+                          {1, kQueryHeads, tokens, kDepth});
+    auto& mask = graph.Input("mask", kLiteRtElementTypeBool,
+                             {1, 1, tokens, kSeq});
+
+    auto& k_out = graph.Tensor("k_out", kLiteRtElementTypeInt8,
+                               {1, kHeads, kSeq, kDepth}, kKeyScale, 0);
+    auto& v_out = graph.Tensor("v_out", kLiteRtElementTypeInt8,
+                               {1, kHeads, kDepth, kSeq}, kValueScale, 0);
+    auto& context_out = graph.Tensor("context", kLiteRtElementTypeFloat32,
+                                     {1, kQueryHeads, tokens, kDepth});
+    graph.Output(k_out);
+    graph.Output(v_out);
+    graph.Output(context_out);
+
+    graph.Composite(
+        "odml.cache_update", [](flexbuffers::Builder*) {},
+        {&k_upd, &v_upd, &params, &k_cache, &v_cache, &k_start, &v_start},
+        {&k_out, &v_out});
+    auto& sdpa_op = graph.Composite(
+        "odml.sdpa_transposed",
+        [](flexbuffers::Builder* attributes) {
+          attributes->Int("k_ts_idx", 2);
+          attributes->Int("v_ts_idx", 3);
+          attributes->Float("scale_k", kKeyScale);
+          attributes->Float("scale_v", kValueScale);
+          attributes->Bool("from_cache_update", true);
+          attributes->Bool("is_causal", true);
+        },
+        {&q, &k_out, &v_out, &mask, &params}, {&context_out});
+
+    const litert::compiler::Op sdpa_view(LrtGetCompilerContext(), &sdpa_op);
+    EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(sdpa_view));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(sdpa_view);
+    EXPECT_STREQ(tracked.kind, litert::nvidia::kInt8CacheSdpaTrackedKind);
+    EXPECT_EQ(tracked.reject_reason, nullptr);
+
+    auto built = litert::nvidia::BuildTensorRtEngine(
+        litert::compiler::Subgraph(LrtGetCompilerContext(), &graph.Get()));
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+
+    ASSERT_EQ(built->input_names.size(), 9u);
+    ASSERT_EQ(built->output_names.size(), 3u);
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[0]), 0);
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[1]), 1);
+    EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[2]), -1);
+
+    litert::nvidia::TensorRtLogger logger;
+    std::unique_ptr<nvinfer1::IRuntime> runtime(
+        nvinfer1::createInferRuntime(logger));
+    ASSERT_NE(runtime, nullptr);
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine->createEngineInspector());
+    ASSERT_NE(inspector, nullptr);
+    const std::string layers = inspector->getEngineInformation(
+        nvinfer1::LayerInformationFormat::kONELINE);
+    EXPECT_NE(layers.find("cuda_decode_attention"), std::string::npos)
+        << layers;
+    EXPECT_NE(layers.find("int8_cache_write"), std::string::npos) << layers;
+
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+
+    const std::array<std::pair<const void*, size_t>, 9> host_inputs = {{
+        {k_host.data(), k_host.size()},
+        {v_host.data(), v_host.size()},
+        {k_update.data(), k_update.size() * sizeof(float)},
+        {v_update.data(), v_update.size() * sizeof(float)},
+        {params_host.data(), sizeof(params_host)},
+        {k_start_host.data(), sizeof(k_start_host)},
+        {v_start_host.data(), sizeof(v_start_host)},
+        {q_host.data(), q_host.size() * sizeof(float)},
+        {mask_host.data(), mask_host.size()},
+    }};
+    std::array<void*, 9> device_inputs{};
+    for (size_t i = 0; i < host_inputs.size(); ++i) {
+      ASSERT_EQ(cudaMalloc(&device_inputs[i], host_inputs[i].second),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(device_inputs[i], host_inputs[i].first,
+                           host_inputs[i].second, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      if (engine->getTensorIOMode(built->input_names[i].c_str()) ==
+          nvinfer1::TensorIOMode::kNONE) {
+        continue;
+      }
+      ASSERT_TRUE(context->setTensorAddress(built->input_names[i].c_str(),
+                                            device_inputs[i]))
+          << built->input_names[i];
+    }
+    void* d_out = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_out, out_elements * sizeof(float)), cudaSuccess);
+    // Both caches are written in place.
+    ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(),
+                                          device_inputs[0]));
+    ASSERT_TRUE(context->setTensorAddress(built->output_names[1].c_str(),
+                                          device_inputs[1]));
+    ASSERT_TRUE(
+        context->setTensorAddress(built->output_names[2].c_str(), d_out));
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(context->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    std::vector<float> actual(out_elements);
+    std::vector<int8_t> k_after(cache_elements), v_after(cache_elements);
+    ASSERT_EQ(cudaMemcpy(actual.data(), d_out, out_elements * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(k_after.data(), device_inputs[0], cache_elements,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(v_after.data(), device_inputs[1], cache_elements,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_out), cudaSuccess);
+    for (void* pointer : device_inputs) {
+      EXPECT_EQ(cudaFree(pointer), cudaSuccess);
+    }
+
+    // Exact cache write-back at [kPosition, kPosition + tokens).
+    size_t wrong_levels = 0;
+    for (int h = 0; h < kHeads; ++h) {
+      for (int j = 0; j < kSeq; ++j) {
+        const bool fresh = j >= kPosition && j < kPosition + tokens;
+        for (int d = 0; d < kDepth; ++d) {
+          const size_t row = (static_cast<size_t>(h) * kSeq + j) * kDepth + d;
+          const size_t column =
+              (static_cast<size_t>(h) * kDepth + d) * kSeq + j;
+          const size_t update =
+              (static_cast<size_t>(h) * tokens + j - kPosition) * kDepth + d;
+          wrong_levels +=
+              k_after[row] != (fresh ? k_levels[update] : k_host[row]);
+          wrong_levels +=
+              v_after[column] != (fresh ? v_levels[update] : v_host[column]);
+        }
+      }
+    }
+    EXPECT_EQ(wrong_levels, 0u);
+
+    // Count non-finite outputs before any std::max error reduction (std::max
+    // silently drops NaN).
+    size_t nonfinite = 0;
+    for (const float value : actual) {
+      if (!std::isfinite(value)) {
+        ++nonfinite;
+      }
+    }
+    EXPECT_EQ(nonfinite, 0u);
+
+    // FP64 host reference over the updated caches: masked softmax, weighted
+    // sum (for an all-false mask, all scores equal kFill, giving the uniform
+    // mean over all kSeq slots).
+    float max_error = 0.0f;
+    std::vector<double> scores_host(kSeq);
+    const int rows = kGroup * tokens;
+    for (int h = 0; h < kHeads; ++h) {
+      for (int r = 0; r < rows; ++r) {
+        const int t = r % tokens;
+        if (tokens > 1 && r % 7 != 0 && t != tokens - 1) {
+          continue;
+        }
+        const int g = r / tokens;
+        const int qh = h * kGroup + g;
+        const uint8_t* mask_row =
+            mask_host.data() + static_cast<size_t>(t) * kSeq;
+        const size_t q_offset =
+            (static_cast<size_t>(qh) * tokens + t) * kDepth;
+        const float* q_row = q_host.data() + q_offset;
+        double max_score = -INFINITY;
+        for (int j = 0; j < kSeq; ++j) {
+          double score = kFill;
+          if (mask_row[j]) {
+            const int8_t* key =
+                k_after.data() + (static_cast<size_t>(h) * kSeq + j) * kDepth;
+            score = 0.0;
+            for (int d = 0; d < kDepth; ++d) {
+              score += static_cast<double>(q_row[d]) * key[d] * kKeyScale;
+            }
+          }
+          scores_host[j] = score;
+          max_score = std::max(max_score, score);
+        }
+        double sum = 0.0;
+        for (int j = 0; j < kSeq; ++j) {
+          scores_host[j] = std::exp(scores_host[j] - max_score);
+          sum += scores_host[j];
+        }
+        for (int d = 0; d < kDepth; ++d) {
+          const int8_t* value =
+              v_after.data() + (static_cast<size_t>(h) * kDepth + d) * kSeq;
+          double expected = 0.0;
+          for (int j = 0; j < kSeq; ++j) {
+            expected += scores_host[j] / sum * value[j] * kValueScale;
+          }
+          max_error = std::max(
+              max_error,
+              std::abs(actual[q_offset + d] - static_cast<float>(expected)));
+        }
+      }
+    }
+    EXPECT_LT(max_error, 0.03f);
+  }
+}
+
+TEST(TensorRtGraphBuilderTest, Int8CacheSdpaVerifySharedTokens) {
+  // The verify step of a model with INT8 caches: odml.cache_update writes five
+  // tokens' float keys and values into per-tensor INT8 caches, and
+  // odml.sdpa_transposed attends over them with five tokens of eight query
+  // heads per KV head, 40 rows a KV head. The rows are one launch of the CUDA
+  // attention plugin for all the KV heads (`row_tokens`), which reads each
+  // quantized cache once, where the decode step's eight rows run the INT8
+  // decode kernel. A token whose mask row is all false (the padding of a
+  // short verify pass) gets the average of all the values from the kernel
+  // itself: no blind-row layers are built for it. Caches whose zero points
+  // are not zero are inputs of the graph, which the composite reads as they
+  // are: the cache update's lowering takes symmetric caches alone. With
+  // LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS=0 the composite is left to
+  // its decomposition, and with LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION=1
+  // the general plugin keeps it.
+  constexpr int kHeads = 4;
+  constexpr int kGroup = 8;
+  constexpr int kQueryHeads = kHeads * kGroup;
+  constexpr int kDepth = 512;
+  constexpr int kTokens = 5;
+  constexpr float kKeyScale = 0.002f;
+  constexpr float kValueScale = 0.02f;
+  constexpr double kFill = -10000.0;
+
+  // The graph of `tokens` tokens over caches of `seq` keys: the caches an
+  // odml.cache_update writes (`cache_update`), or caches that are inputs of
+  // the graph.
+  struct Block {
+    litert::nvidia::quant_test::Graph graph;
+    LiteRtOpT* sdpa = nullptr;
+  };
+  const auto make_block = [&](int seq, int tokens, int mask_rows, int k_zero,
+                              int v_zero, bool cache_update, Block* block) {
+    auto& graph = block->graph;
+    if (!cache_update) {
+      auto& k_cache = graph.Input("k_cache", kLiteRtElementTypeInt8,
+                                  {1, kHeads, seq, kDepth}, kKeyScale, k_zero);
+      auto& v_cache =
+          graph.Input("v_cache", kLiteRtElementTypeInt8,
+                      {1, kHeads, kDepth, seq}, kValueScale, v_zero);
+      auto& params =
+          graph.Input("params", kLiteRtElementTypeInt32, {1, 1, 1, 7});
+      auto& q = graph.Input("q", kLiteRtElementTypeFloat32,
+                            {1, kQueryHeads, tokens, kDepth});
+      auto& mask =
+          graph.Input("mask", kLiteRtElementTypeBool, {1, 1, mask_rows, seq});
+      auto& context_out = graph.Tensor("context", kLiteRtElementTypeFloat32,
+                                       {1, kQueryHeads, tokens, kDepth});
+      graph.Output(context_out);
+      block->sdpa = &graph.Composite("odml.sdpa_transposed",
+                                     [](flexbuffers::Builder* attributes) {
+                                       attributes->Int("k_ts_idx", 2);
+                                       attributes->Int("v_ts_idx", 3);
+                                       attributes->Bool("is_causal", true);
+                                     },
+                                     {&q, &k_cache, &v_cache, &mask, &params},
+                                     {&context_out});
+      return;
+    }
+    auto& k_cache = graph.Input("k_cache", kLiteRtElementTypeInt8,
+                                {1, kHeads, seq, kDepth}, kKeyScale, k_zero);
+    auto& v_cache = graph.Input("v_cache", kLiteRtElementTypeInt8,
+                                {1, kHeads, kDepth, seq}, kValueScale, v_zero);
+    auto& k_upd = graph.Input("k_update", kLiteRtElementTypeFloat32,
+                              {1, kHeads, tokens, kDepth});
+    auto& v_upd = graph.Input("v_update", kLiteRtElementTypeFloat32,
+                              {1, kHeads, tokens, kDepth});
+    auto& params = graph.Input("params", kLiteRtElementTypeInt32, {1, 1, 1, 7});
+    auto& k_start = graph.Input("k_start", kLiteRtElementTypeInt32, {4});
+    auto& v_start = graph.Input("v_start", kLiteRtElementTypeInt32, {4});
+    auto& q = graph.Input("q", kLiteRtElementTypeFloat32,
+                          {1, kQueryHeads, tokens, kDepth});
+    auto& mask =
+        graph.Input("mask", kLiteRtElementTypeBool, {1, 1, mask_rows, seq});
+    auto& k_out = graph.Tensor("k_out", kLiteRtElementTypeInt8,
+                               {1, kHeads, seq, kDepth}, kKeyScale, k_zero);
+    auto& v_out = graph.Tensor("v_out", kLiteRtElementTypeInt8,
+                               {1, kHeads, kDepth, seq}, kValueScale, v_zero);
+    auto& context_out = graph.Tensor("context", kLiteRtElementTypeFloat32,
+                                     {1, kQueryHeads, tokens, kDepth});
+    graph.Output(k_out);
+    graph.Output(v_out);
+    graph.Output(context_out);
+    graph.Composite(
+        "odml.cache_update", [](flexbuffers::Builder*) {},
+        {&k_upd, &v_upd, &params, &k_cache, &v_cache, &k_start, &v_start},
+        {&k_out, &v_out});
+    block->sdpa =
+        &graph.Composite("odml.sdpa_transposed",
+                         [&](flexbuffers::Builder* attributes) {
+                           attributes->Int("k_ts_idx", 2);
+                           attributes->Int("v_ts_idx", 3);
+                           attributes->Float("scale_k", kKeyScale);
+                           attributes->Float("scale_v", kValueScale);
+                           attributes->Bool("from_cache_update", true);
+                           attributes->Bool("is_causal", true);
+                         },
+                         {&q, &k_out, &v_out, &mask, &params}, {&context_out});
+  };
+  const auto view = [](Block& block) {
+    return litert::compiler::Op(LrtGetCompilerContext(), block.sdpa);
+  };
+  const auto build = [](Block& block) {
+    return litert::nvidia::BuildTensorRtEngine(litert::compiler::Subgraph(
+        LrtGetCompilerContext(), &block.graph.Get()));
+  };
+  litert::nvidia::TensorRtLogger logger;
+  std::unique_ptr<nvinfer1::IRuntime> runtime(
+      nvinfer1::createInferRuntime(logger));
+  ASSERT_NE(runtime, nullptr);
+  // The engine's layers, as JSON.
+  const auto layers_of = [](nvinfer1::ICudaEngine& engine) {
+    std::unique_ptr<nvinfer1::IEngineInspector> inspector(
+        engine.createEngineInspector());
+    return inspector == nullptr ? std::string()
+                                : std::string(inspector->getEngineInformation(
+                                      nvinfer1::LayerInformationFormat::kJSON));
+  };
+  // How often the layers name a launch of the CUDA attention plugin.
+  const auto launch_names = [](const std::string& layers) {
+    int names = 0;
+    for (size_t at = layers.find("\"cuda_decode_attention");
+         at != std::string::npos;
+         at = layers.find("\"cuda_decode_attention", at + 1)) {
+      ++names;
+    }
+    return names;
+  };
+
+  // The names of one launch: the decode step's, a token of the eight query
+  // heads, which is one launch of the INT8 decode kernel.
+  int names_per_launch = 0;
+  {
+    Block block;
+    make_block(/*seq=*/320, /*tokens=*/1, /*mask_rows=*/1, 0, 0,
+               /*cache_update=*/true, &block);
+    EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(view(block)));
+    auto built = build(block);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    const std::string layers = layers_of(*engine);
+    names_per_launch = launch_names(layers);
+    ASSERT_GT(names_per_launch, 0) << layers;
+    // The decode kernel's rows that see no key are guarded in the graph
+    // (blind_row_ layers). Whether the engine's layer information names them
+    // is recorded: where it does, their absence from the verify step's
+    // engines below is what the lowering did, not what the information
+    // leaves out.
+    RecordProperty("decode_engine_names_blind_row_layers",
+                   layers.find("blind_row_") != std::string::npos ? 1 : 0);
+  }
+
+  enum class Mask {
+    kCausal,      // token t sees the keys up to its own
+    kPaddedTail,  // the same, but tokens 3 and 4 see no key
+    kAllBlind,    // no token sees a key
+    kBroadcast,   // one mask row for all the tokens: the keys up to the last
+  };
+  struct Case {
+    int seq;
+    // The slot of the step's first token, whose keys the cache update writes
+    // (they are the caches' own without one): not at a key tile's boundary,
+    // and the tokens cross one of the longer cache's.
+    int position;
+    Mask mask;
+    int k_zero;
+    int v_zero;
+    // The caches are an odml.cache_update's; else inputs of the graph.
+    bool cache_update;
+  };
+  const Case cases[] = {
+      {320, 131, Mask::kCausal, 0, 0, true},
+      {4096, 2045, Mask::kCausal, 0, 0, true},
+      {320, 131, Mask::kPaddedTail, 0, 0, true},
+      {4096, 2045, Mask::kPaddedTail, 0, 0, true},
+      {320, 131, Mask::kAllBlind, 0, 0, true},
+      {4096, 2045, Mask::kBroadcast, 0, 0, true},
+      {320, 131, Mask::kCausal, 0, 0, false},
+      {320, 131, Mask::kCausal, -17, 29, false},
+      {4096, 2045, Mask::kPaddedTail, -17, 29, false},
+  };
+  int case_index = 0;
+  for (const Case& test_case : cases) {
+    const int seq = test_case.seq;
+    const int position = test_case.position;
+    const int k_zero = test_case.k_zero;
+    const int v_zero = test_case.v_zero;
+    const bool cache_update = test_case.cache_update;
+    const int mask_rows = test_case.mask == Mask::kBroadcast ? 1 : kTokens;
+    const bool blind_rows = test_case.mask == Mask::kPaddedTail ||
+                            test_case.mask == Mask::kAllBlind;
+    SCOPED_TRACE(::testing::Message()
+                 << "seq=" << seq << " position=" << position << " mask="
+                 << static_cast<int>(test_case.mask) << " k_zero=" << k_zero
+                 << " v_zero=" << v_zero << " cache_update=" << cache_update);
+    uint32_t state = 2463534242u + 7919u * static_cast<uint32_t>(++case_index);
+    const auto next = [&]() -> uint32_t {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return state;
+    };
+    const auto next_level = [&]() -> int8_t {
+      return static_cast<int8_t>(static_cast<int>(next() % 255) - 127);
+    };
+    // Values strongly positive where a row sees no key, so that its average
+    // of all values (about 1.6 less the zero point's term) is far from a
+    // broken zero output.
+    const auto next_v_level = [&]() -> int8_t {
+      return blind_rows
+                 ? static_cast<int8_t>(40 + static_cast<int>(next() % 80))
+                 : next_level();
+    };
+
+    const size_t cache_elements = static_cast<size_t>(kHeads) * seq * kDepth;
+    std::vector<int8_t> k_host(cache_elements), v_host(cache_elements);
+    for (auto& value : k_host) value = next_level();
+    for (auto& value : v_host) value = next_v_level();
+
+    // Updates on the quantization grid, so the caches hold them exactly.
+    const size_t update_elements =
+        static_cast<size_t>(kHeads) * kTokens * kDepth;
+    std::vector<int8_t> k_levels(update_elements), v_levels(update_elements);
+    std::vector<float> k_update(update_elements), v_update(update_elements);
+    for (size_t i = 0; i < update_elements; ++i) {
+      k_levels[i] = next_level();
+      v_levels[i] = next_v_level();
+      k_update[i] = (k_levels[i] - k_zero) * kKeyScale;
+      v_update[i] = (v_levels[i] - v_zero) * kValueScale;
+    }
+
+    // Queries the BF16 activations hold exactly: [1, kQueryHeads, tokens, D].
+    const size_t out_elements =
+        static_cast<size_t>(kQueryHeads) * kTokens * kDepth;
+    std::vector<float> q_host(out_elements);
+    for (auto& value : q_host) {
+      value = Bf16ToFloat(FloatToBf16(
+          (static_cast<float>(next() >> 8) / 8388608.0f - 1.0f) * 0.5f));
+    }
+
+    std::vector<uint8_t> mask_host(static_cast<size_t>(mask_rows) * seq, 0);
+    for (int t = 0; t < mask_rows; ++t) {
+      if (test_case.mask == Mask::kAllBlind ||
+          (test_case.mask == Mask::kPaddedTail && t >= 3)) {
+        continue;
+      }
+      const int last = test_case.mask == Mask::kBroadcast
+                           ? position + kTokens - 1
+                           : position + t;
+      for (int j = 0; j <= last; ++j) {
+        mask_host[static_cast<size_t>(t) * seq + j] = 1;
+      }
+    }
+
+    const std::array<int32_t, 4> k_start_host = {0, 0, position, 0};
+    const std::array<int32_t, 4> v_start_host = {0, 0, 0, position};
+    const std::array<int32_t, 7> params_host = {
+        position, position + kTokens, position + kTokens, 0, 0, 0, 0};
+
+    Block block;
+    make_block(seq, kTokens, mask_rows, k_zero, v_zero, cache_update, &block);
+    const litert::compiler::Op sdpa_view = view(block);
+    EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(sdpa_view));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(sdpa_view);
+    EXPECT_STREQ(tracked.kind, litert::nvidia::kInt8CacheSdpaTrackedKind);
+    EXPECT_EQ(tracked.reject_reason, nullptr);
+
+    auto built = build(block);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    // The graph's inputs in their order; the caches are the first two.
+    std::vector<std::pair<const void*, size_t>> host_inputs = {
+        {k_host.data(), k_host.size()},
+        {v_host.data(), v_host.size()},
+    };
+    if (cache_update) {
+      host_inputs.push_back({k_update.data(), k_update.size() * sizeof(float)});
+      host_inputs.push_back({v_update.data(), v_update.size() * sizeof(float)});
+      host_inputs.push_back({params_host.data(), sizeof(params_host)});
+      host_inputs.push_back({k_start_host.data(), sizeof(k_start_host)});
+      host_inputs.push_back({v_start_host.data(), sizeof(v_start_host)});
+    } else {
+      host_inputs.push_back({params_host.data(), sizeof(params_host)});
+    }
+    host_inputs.push_back({q_host.data(), q_host.size() * sizeof(float)});
+    host_inputs.push_back({mask_host.data(), mask_host.size()});
+    ASSERT_EQ(built->input_names.size(), host_inputs.size());
+    ASSERT_EQ(built->output_names.size(), cache_update ? 3u : 1u);
+    if (cache_update) {
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[0]), 0);
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[1]), 1);
+      EXPECT_EQ(litert::nvidia::InPlaceStateInput(built->output_names[2]), -1);
+    }
+    const std::string& context_name = built->output_names.back();
+
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    const std::string layers = layers_of(*engine);
+    // One launch for the 40 rows of every KV head, the cache update's
+    // writes, and no guard of the rows that see no key.
+    EXPECT_EQ(launch_names(layers), names_per_launch) << layers;
+    EXPECT_EQ(layers.find("int8_cache_write") != std::string::npos,
+              cache_update)
+        << layers;
+    EXPECT_EQ(layers.find("blind_row_"), std::string::npos) << layers;
+
+    std::unique_ptr<nvinfer1::IExecutionContext> context(
+        engine->createExecutionContext());
+    ASSERT_NE(context, nullptr);
+
+    std::vector<void*> device_inputs(host_inputs.size(), nullptr);
+    for (size_t i = 0; i < host_inputs.size(); ++i) {
+      ASSERT_EQ(cudaMalloc(&device_inputs[i], host_inputs[i].second),
+                cudaSuccess);
+      ASSERT_EQ(cudaMemcpy(device_inputs[i], host_inputs[i].first,
+                           host_inputs[i].second, cudaMemcpyHostToDevice),
+                cudaSuccess);
+      // The INT8 lowering does not read the composites' params.
+      if (engine->getTensorIOMode(built->input_names[i].c_str()) ==
+          nvinfer1::TensorIOMode::kNONE) {
+        continue;
+      }
+      ASSERT_TRUE(context->setTensorAddress(built->input_names[i].c_str(),
+                                            device_inputs[i]))
+          << built->input_names[i];
+    }
+    void* d_out = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_out, out_elements * sizeof(float)), cudaSuccess);
+    if (cache_update) {
+      // Both caches are written in place.
+      ASSERT_TRUE(context->setTensorAddress(built->output_names[0].c_str(),
+                                            device_inputs[0]));
+      ASSERT_TRUE(context->setTensorAddress(built->output_names[1].c_str(),
+                                            device_inputs[1]));
+    }
+    ASSERT_TRUE(context->setTensorAddress(context_name.c_str(), d_out));
+
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    ASSERT_TRUE(context->enqueueV3(stream));
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    std::vector<float> actual(out_elements);
+    std::vector<int8_t> k_after(cache_elements), v_after(cache_elements);
+    ASSERT_EQ(cudaMemcpy(actual.data(), d_out, out_elements * sizeof(float),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(k_after.data(), device_inputs[0], cache_elements,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(v_after.data(), device_inputs[1], cache_elements,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+    EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_out), cudaSuccess);
+    for (void* pointer : device_inputs) {
+      EXPECT_EQ(cudaFree(pointer), cudaSuccess);
+    }
+
+    // Exact cache write-back at [position, position + kTokens); the caches
+    // a graph only reads are as they were.
+    size_t wrong_levels = 0;
+    for (int h = 0; h < kHeads; ++h) {
+      for (int j = 0; j < seq; ++j) {
+        const bool fresh =
+            cache_update && j >= position && j < position + kTokens;
+        for (int d = 0; d < kDepth; ++d) {
+          const size_t row = (static_cast<size_t>(h) * seq + j) * kDepth + d;
+          const size_t column = (static_cast<size_t>(h) * kDepth + d) * seq + j;
+          const size_t update =
+              (static_cast<size_t>(h) * kTokens + j - position) * kDepth + d;
+          wrong_levels +=
+              k_after[row] != (fresh ? k_levels[update] : k_host[row]);
+          wrong_levels +=
+              v_after[column] != (fresh ? v_levels[update] : v_host[column]);
+        }
+      }
+    }
+    EXPECT_EQ(wrong_levels, 0u);
+
+    // Count non-finite outputs before any std::max error reduction (std::max
+    // silently drops NaN).
+    size_t nonfinite = 0;
+    for (const float value : actual) {
+      if (!std::isfinite(value)) {
+        ++nonfinite;
+      }
+    }
+    EXPECT_EQ(nonfinite, 0u);
+
+    // FP64 host reference over the caches as the engine left them (updated
+    // or only read), for every row: masked
+    // softmax, weighted sum. For an all-false mask row every score is kFill,
+    // which gives the uniform mean over all `seq` slots.
+    float max_error = 0.0f;
+    float max_blind_error = 0.0f;
+    std::vector<double> scores_host(seq);
+    const int rows = kGroup * kTokens;
+    for (int h = 0; h < kHeads; ++h) {
+      for (int r = 0; r < rows; ++r) {
+        const int t = r % kTokens;
+        const int g = r / kTokens;
+        const int qh = h * kGroup + g;
+        const uint8_t* mask_row =
+            mask_host.data() + static_cast<size_t>(t % mask_rows) * seq;
+        const size_t q_offset =
+            (static_cast<size_t>(qh) * kTokens + t) * kDepth;
+        const float* q_row = q_host.data() + q_offset;
+        double max_score = -INFINITY;
+        bool sees_a_key = false;
+        for (int j = 0; j < seq; ++j) {
+          double score = kFill;
+          if (mask_row[j]) {
+            sees_a_key = true;
+            const int8_t* key =
+                k_after.data() + (static_cast<size_t>(h) * seq + j) * kDepth;
+            score = 0.0;
+            for (int d = 0; d < kDepth; ++d) {
+              score += static_cast<double>(q_row[d]) * (key[d] - k_zero);
+            }
+            score *= kKeyScale;
+          }
+          scores_host[j] = score;
+          max_score = std::max(max_score, score);
+        }
+        double sum = 0.0;
+        for (int j = 0; j < seq; ++j) {
+          scores_host[j] = std::exp(scores_host[j] - max_score);
+          sum += scores_host[j];
+        }
+        for (int d = 0; d < kDepth; ++d) {
+          const int8_t* value =
+              v_after.data() + (static_cast<size_t>(h) * kDepth + d) * seq;
+          double expected = 0.0;
+          for (int j = 0; j < seq; ++j) {
+            expected += scores_host[j] / sum * (value[j] - v_zero);
+          }
+          expected *= kValueScale;
+          const float error =
+              std::abs(actual[q_offset + d] - static_cast<float>(expected));
+          max_error = std::max(max_error, error);
+          if (!sees_a_key) {
+            max_blind_error = std::max(max_blind_error, error);
+            // The average is far from zero.
+            EXPECT_GT(std::abs(expected), 0.5) << "h=" << h << " r=" << r;
+          }
+        }
+      }
+    }
+    EXPECT_LT(max_error, 0.03f);
+    EXPECT_LT(max_blind_error, 0.03f);
+  }
+
+  // LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS=0 leaves the verify step's
+  // composite to its decomposition (the same binary measures the kernel
+  // against it); the decode step's is still taken.
+  {
+    const ScopedTestEnv fuse_tokens_env(
+        "LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS", "0");
+    Block block;
+    make_block(/*seq=*/320, kTokens, /*mask_rows=*/kTokens, 0, 0,
+               /*cache_update=*/true, &block);
+    const litert::compiler::Op sdpa_view = view(block);
+    EXPECT_FALSE(litert::nvidia::IsTensorRtOpSupported(sdpa_view));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(sdpa_view);
+    EXPECT_STREQ(tracked.kind, litert::nvidia::kInt8CacheSdpaTrackedKind);
+    EXPECT_STREQ(tracked.reject_reason, litert::nvidia::kInt8CacheSdpaMode);
+    Block decode;
+    make_block(/*seq=*/320, /*tokens=*/1, /*mask_rows=*/1, 0, 0,
+               /*cache_update=*/true, &decode);
+    EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(view(decode)));
+    EXPECT_EQ(
+        litert::nvidia::DescribeTrackedTensorRtOp(view(decode)).reject_reason,
+        nullptr);
+  }
+
+  // LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION=1: the general plugin keeps the
+  // composite, in the partition and in the lowering alike.
+  {
+    const ScopedTestEnv general_env("LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION",
+                                    "1");
+    Block block;
+    make_block(/*seq=*/320, kTokens, /*mask_rows=*/kTokens, 0, 0,
+               /*cache_update=*/true, &block);
+    const litert::compiler::Op sdpa_view = view(block);
+    EXPECT_TRUE(litert::nvidia::IsTensorRtOpSupported(sdpa_view));
+    const auto tracked = litert::nvidia::DescribeTrackedTensorRtOp(sdpa_view);
+    EXPECT_STREQ(tracked.kind, litert::nvidia::kInt8CacheSdpaTrackedKind);
+    EXPECT_EQ(tracked.reject_reason, nullptr);
+    auto built = build(block);
+    ASSERT_TRUE(built.HasValue()) << built.Error().Message();
+    std::unique_ptr<nvinfer1::ICudaEngine> engine(
+        runtime->deserializeCudaEngine(built->engine.data(),
+                                       built->engine.size()));
+    ASSERT_NE(engine, nullptr);
+    const std::string layers = layers_of(*engine);
+    EXPECT_NE(layers.find("cuda_general_attention"), std::string::npos)
+        << layers;
+    EXPECT_EQ(layers.find("cuda_decode_attention"), std::string::npos)
+        << layers;
   }
 }
 
@@ -10865,9 +11686,17 @@ TEST(TensorRtGraphBuilderTest,
     (*store)->EndPartition();
 
     ASSERT_EQ((*store)->segments().size(), 1u);
+    const auto& segment = (*store)->segments()[0];
     // Exactly 4 pieces (one per unique weight) instead of 6 (grouped + single).
-    EXPECT_EQ((*store)->segments()[0].pieces.size(), 4u);
-    EXPECT_LE((*store)->segments()[0].size, 4u * kWeightBytes + 4096u);
+    EXPECT_EQ(segment.pieces.size(), 4u);
+    // The size of a closed segment is a multiple of the granule. The bytes of
+    // the pieces are what the weights take, each unique weight once.
+    uint64_t piece_bytes = 0;
+    for (const auto& piece : segment.pieces) {
+      piece_bytes += piece.size;
+    }
+    EXPECT_EQ(piece_bytes, 4u * kWeightBytes);
+    EXPECT_EQ(segment.size, kGranule);
 
     munmap(const_cast<uint8_t*>(mapping), file_bytes.size());
     unlink(path.c_str());
@@ -12463,7 +13292,12 @@ TEST(TensorRtGraphBuilderTest,
     }
     EXPECT_LE(std::sqrt(err_ref_sq), 3.0e-2 * std::sqrt(ref_sq))
         << "use_transpose=" << use_transpose;
-    EXPECT_LE(std::sqrt(err_off_sq), 5.0e-3 * std::sqrt(ref_sq))
+    // The lazy slices sum their K products in FP32 and round the sum once to
+    // the activation type. The materialized product is TensorRT's matrix
+    // multiply in the activation type, which on an RTX 4090 rounds each
+    // product to BF16 and then the sum. The chain of the graph carries that
+    // difference to 0.64% of the reference norm, so the bound is 1%.
+    EXPECT_LE(std::sqrt(err_off_sq), 1.0e-2 * std::sqrt(ref_sq))
         << "use_transpose=" << use_transpose;
   }
 

@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "cuda_runtime_api.h"
+#include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
@@ -44,6 +45,7 @@
 #include "litert/vendors/nvidia/cuda_vmm.h"
 #include "litert/vendors/nvidia/tensorrt_features.h"
 #include "NvInferRuntime.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -87,12 +89,22 @@ SegmentRegistry& Registry() {
 // is read into the other. The copies are stream copies from page-locked
 // memory, the kind that CUDA virtual memory mappings take reliably
 // (cuda_vmm.h). The destructor waits for the copies.
+//
+static_assert(kCudaSuccess == cudaSuccess);
+static_assert(kCudaErrorMemoryAllocation == cudaErrorMemoryAllocation);
+static_assert(kCudaErrorAlreadyMapped == cudaErrorAlreadyMapped);
+
+// A buffer the driver does not page-lock is pageable memory instead
+// (upload_buffer.h): the copies stay stream copies, which may synchronize or
+// stage through driver memory, and the event or stream waits keep each buffer
+// alive until the copy completes, so the uploads are slower and nothing fails.
 class Uploader {
  public:
   // The most one device copy takes.
   static constexpr size_t kChunkBytes = 32 << 20;
 
-  explicit Uploader(cudaStream_t stream) : stream_(stream) {}
+  explicit Uploader(cudaStream_t stream)
+      : stream_(stream), page_lock_(PinnedUploadBuffersEnabled()) {}
 
   ~Uploader() {
     for (auto& buffer : buffers_) {
@@ -102,9 +114,9 @@ class Uploader {
       if (buffer.copied != nullptr) {
         cudaEventDestroy(buffer.copied);
       }
-      if (buffer.data != nullptr) {
-        cudaFreeHost(buffer.data);
-      }
+      FreeUploadBuffer(
+          &buffer.memory, [](void* data) { cudaFreeHost(data); },
+          FreePageableUploadMemory);
     }
   }
 
@@ -156,22 +168,70 @@ class Uploader {
 
  private:
   struct Buffer {
-    void* data = nullptr;
+    UploadBuffer memory;
     cudaEvent_t copied = nullptr;
     bool pending = false;
   };
+
+  // kChunkBytes of host memory for a buffer: page-locked, or pageable when
+  // the driver refuses page-locking or this library is past such a refusal,
+  // which is remembered per library and not per process. Non-refusal CUDA
+  // errors are propagated without falling back or latching.
+  Expected<UploadBuffer> Allocate() {
+    cudaError_t lock_status = cudaSuccess;
+    const UploadBuffer memory = AllocateUploadBuffer(
+        kChunkBytes, page_lock_, &PinnedUploadBuffersRefused(),
+        [&lock_status](size_t bytes) -> PageLockAttempt {
+          int status = kCudaSuccess;
+          const PageLockAttempt attempt = CudaPageLock(
+              bytes,
+              [](void** data, size_t n) {
+                return static_cast<int>(cudaMallocHost(data, n));
+              },
+              // A refusal is not an error of the upload: none is left behind
+              // for the calls after it.
+              [] { static_cast<void>(cudaGetLastError()); }, &status);
+          lock_status = static_cast<cudaError_t>(status);
+          return attempt;
+        },
+        AllocatePageableUploadMemory);
+    if (lock_status != cudaSuccess &&
+        !IsCudaPageLockRefusal(static_cast<int>(lock_status))) {
+      return CudaError("cudaMallocHost", lock_status);
+    }
+    if (lock_status != cudaSuccess) {
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true)) {
+        LITERT_LOG(LITERT_WARNING,
+                   "NVIDIA weight store: cudaMallocHost of %zu bytes for an "
+                   "upload buffer failed (%s); its upload buffers are "
+                   "pageable host memory from here on, which makes the "
+                   "uploads slower",
+                   kChunkBytes, cudaGetErrorString(lock_status));
+      }
+    }
+    if (memory.data == nullptr) {
+      std::string message = "Failed to allocate an upload buffer of " +
+                            std::to_string(kChunkBytes) +
+                            " bytes of host memory";
+      if (lock_status != cudaSuccess) {
+        message += std::string(" (cudaMallocHost failed: ") +
+                   cudaGetErrorString(lock_status) + ")";
+      }
+      return Error(kLiteRtStatusErrorMemoryAllocationFailure,
+                   std::move(message));
+    }
+    return memory;
+  }
 
   // The buffer for the next chunk, once the device has copied what it held.
   Expected<uint8_t*> Next() {
     next_ ^= 1;
     Buffer& buffer = buffers_[next_];
-    if (buffer.data == nullptr) {
-      cudaError_t status = cudaMallocHost(&buffer.data, kChunkBytes);
-      if (status != cudaSuccess) {
-        buffer.data = nullptr;
-        return CudaError("cudaMallocHost", status);
-      }
-      status = cudaEventCreateWithFlags(&buffer.copied, cudaEventDisableTiming);
+    if (buffer.memory.data == nullptr) {
+      LITERT_ASSIGN_OR_RETURN(buffer.memory, Allocate());
+      const cudaError_t status =
+          cudaEventCreateWithFlags(&buffer.copied, cudaEventDisableTiming);
       if (status != cudaSuccess) {
         buffer.copied = nullptr;
         return CudaError("cudaEventCreateWithFlags", status);
@@ -184,19 +244,22 @@ class Uploader {
       }
       buffer.pending = false;
     }
-    return static_cast<uint8_t*>(buffer.data);
+    return static_cast<uint8_t*>(buffer.memory.data);
   }
 
   // Copies `bytes` of the buffer Next() returned to `target`.
   Expected<void> Send(void* target, size_t bytes) {
     Buffer& buffer = buffers_[next_];
-    cudaError_t status = cudaMemcpyAsync(target, buffer.data, bytes,
+    cudaError_t status = cudaMemcpyAsync(target, buffer.memory.data, bytes,
                                          cudaMemcpyHostToDevice, stream_);
     if (status != cudaSuccess) {
       return CudaError("cudaMemcpyAsync", status);
     }
     status = cudaEventRecord(buffer.copied, stream_);
     if (status != cudaSuccess) {
+      // Drain the stream before ~Uploader frees a buffer whose event was not
+      // recorded (CUDA does not guarantee synchronous pageable copies).
+      static_cast<void>(cudaStreamSynchronize(stream_));
       return CudaError("cudaEventRecord", status);
     }
     buffer.pending = true;
@@ -204,6 +267,8 @@ class Uploader {
   }
 
   cudaStream_t stream_;
+  // Whether the buffers are asked for as page-locked memory at all.
+  const bool page_lock_;
   std::array<Buffer, 2> buffers_;
   int next_ = 1;
 };

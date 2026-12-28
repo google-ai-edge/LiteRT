@@ -31,11 +31,15 @@ namespace litert::nvidia {
 //           (subbyte_gemv_plugin.h explains holders)
 //   output  [..., rows] FP32 or BF16 (output_type)
 // with `activation_fn` (LiteRtNvidiaLutActivation) applied to the result.
+// A positive limit clamps squared ReLU. Nonzero `code_format` selects
+// standard tables by LutCodeFormat and LutScaleFormat instead of `tables`.
 nvinfer1::IPluginV3* CreateLutLinearPlugin(
     int32_t rows, int32_t columns, int32_t code_bits, int32_t block,
     float tensor_scale, const LiteRtNvidiaLutTables& tables,
     int32_t activation_fn, int32_t activation_type, int32_t output_type,
-    int64_t weight_offset = 0, int64_t holder_granule = 0) noexcept;
+    int64_t weight_offset = 0, int64_t holder_granule = 0,
+    float activation_limit = 0.0f, int32_t code_format = 0,
+    int32_t scale_format = 0) noexcept;
 
 // The bytes of the packed weights: codes [rows, columns * code_bits / 8]
 // then scale codes [rows, columns / block] (none without blocks).
