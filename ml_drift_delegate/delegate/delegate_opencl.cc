@@ -121,13 +121,26 @@ void DestroyDelegateEnvironment(void* user_data) {
   LITERT_LOG(LITERT_DEBUG, "Destroyed delegate environment.");
 }
 
+bool HasEglContext(LiteRtEglContext egl_context, LiteRtEglDisplay egl_display) {
+  return egl_context != LITE_RT_EGL_NO_CONTEXT &&
+         egl_display != LITE_RT_EGL_NO_DISPLAY;
+}
+
+#if LITERT_HAS_OPENGL_SUPPORT
+bool IsOpenGlDisabledByEnv() {
+  const char* disable_opengl_env = std::getenv("LITERT_DISABLE_OPENGL");
+  return disable_opengl_env != nullptr &&
+         std::strcmp(disable_opengl_env, "1") == 0;
+}
+#endif  // LITERT_HAS_OPENGL_SUPPORT
+
 absl::Status CreateClContext(const ml_drift::cl::CLDevice& device,
                              const ml_drift::cl::CLContextOptions& options,
                              LiteRtEglContext egl_context,
                              LiteRtEglDisplay egl_display,
                              ml_drift::cl::CLContext* context) {
 #if LITERT_HAS_OPENGL_SUPPORT
-  if (IsGlSharingSupported(device)) {
+  if (HasEglContext(egl_context, egl_display) && IsGlSharingSupported(device)) {
     ABSL_RETURN_IF_ERROR(ml_drift::cl::CreateCLGLContext(
         device, reinterpret_cast<cl_context_properties>(egl_context),
         reinterpret_cast<cl_context_properties>(egl_display), context,
@@ -200,6 +213,11 @@ absl::StatusOr<LiteRtEnvOption> MakePtrEnvOption(LiteRtEnvOptionTag tag,
 void ReadEglOptions(const LiteRtRuntimeContext* runtime_context,
                     LiteRtEnvironmentOptions env_options,
                     DelegateEnvironment* resources) {
+#if LITERT_HAS_OPENGL_SUPPORT
+  if (IsOpenGlDisabledByEnv()) {
+    return;
+  }
+#endif  // LITERT_HAS_OPENGL_SUPPORT
   LiteRtAny egl_display_any, egl_context_any;
   if (runtime_context->get_environment_options_value(
           env_options, kLiteRtEnvOptionTagEglDisplay, &egl_display_any) ==
@@ -212,6 +230,12 @@ void ReadEglOptions(const LiteRtRuntimeContext* runtime_context,
       kLiteRtStatusOk) {
     resources->egl_context =
         reinterpret_cast<LiteRtEglContext>(egl_context_any.int_value);
+  }
+  // Require both handles so partial EGL options never enable GL interop on a
+  // plain OpenCL context (e.g. if default EGL setup failed).
+  if (!HasEglContext(resources->egl_context, resources->egl_display)) {
+    resources->egl_display = LITE_RT_EGL_NO_DISPLAY;
+    resources->egl_context = LITE_RT_EGL_NO_CONTEXT;
   }
 }
 
@@ -425,18 +449,26 @@ absl::StatusOr<DelegateEnvironment*> GetOrCreateDelegateEnvironment(
   }
 
 #if LITERT_HAS_OPENGL_SUPPORT
-  ABSL_RETURN_IF_ERROR(
-      ml_drift::gl::EglEnvironment::NewEglEnvironment(&resources->egl_env));
-  resources->egl_context = resources->egl_env->context().context();
-  resources->egl_display = resources->egl_env->display();
+  if (!IsOpenGlDisabledByEnv()) {
+    ABSL_RETURN_IF_ERROR(
+        ml_drift::gl::EglEnvironment::NewEglEnvironment(&resources->egl_env));
+    resources->egl_context = resources->egl_env->context().context();
+    resources->egl_display = resources->egl_env->display();
+  }
 #endif  // LITERT_HAS_OPENGL_SUPPORT
 
   ABSL_RETURN_IF_ERROR(InitializeNewClEnvironment(
       context_options, queue_options, resources.get()));
   ABSL_ASSIGN_OR_RETURN(auto options,
                         BuildDelegateEnvironmentOptions(resources.get()));
+  size_t num_options = kNumOpenClAndCallbackOptions;
+#if LITERT_HAS_OPENGL_SUPPORT
+  if (HasEglContext(resources->egl_context, resources->egl_display)) {
+    num_options = options.size();
+  }
+#endif  // LITERT_HAS_OPENGL_SUPPORT
   LITERT_RETURN_IF_ERROR(runtime_context->gpu_environment_create(
-      litert_env, options.size(), options.data()));
+      litert_env, num_options, options.data()));
   return resources.release();
 }
 
