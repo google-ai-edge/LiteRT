@@ -371,8 +371,9 @@ LiteRtDispatchInvocationContextT::Create(
                          "Number of inputs/outputs is invalid");
   }
 
-  // Release ownership since we're successfully creating the context
-  model_guard.release();
+  // The context closes the model from here on, so free only the handle and skip
+  // the guard's EnnCloseModel().
+  delete model_guard.release();
 
   auto context = LiteRtDispatchInvocationContextT::UniquePtr(
       new LiteRtDispatchInvocationContextT(enn_manager, device_context,
