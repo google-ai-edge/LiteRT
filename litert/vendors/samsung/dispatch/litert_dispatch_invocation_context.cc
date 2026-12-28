@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <string>
 
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
@@ -407,9 +408,11 @@ LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
 
 litert::Expected<void>
 LiteRtDispatchInvocationContextT::TransitionToCommitted() {
-  if (enn_manager_->Api().EnnBufferCommit(model_id_) != ENN_RET_SUCCESS) {
+  auto ret = enn_manager_->Api().EnnBufferCommit(model_id_);
+  if (ret != ENN_RET_SUCCESS) {
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                         "Fail to commit buffer");
+                         "Fail to commit buffer (EnnReturn: " +
+                             std::to_string(static_cast<int>(ret)) + ")");
   }
   commit_state_ = CommitState::kCommitted;
   return {};
@@ -417,9 +420,11 @@ LiteRtDispatchInvocationContextT::TransitionToCommitted() {
 
 litert::Expected<void>
 LiteRtDispatchInvocationContextT::TransitionToUncommitted() {
-  if (enn_manager_->Api().EnnBufferUncommit(model_id_) != ENN_RET_SUCCESS) {
+  auto ret = enn_manager_->Api().EnnBufferUncommit(model_id_);
+  if (ret != ENN_RET_SUCCESS) {
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                         "Fail to uncommit buffer");
+                         "Fail to uncommit buffer (EnnReturn: " +
+                             std::to_string(static_cast<int>(ret)) + ")");
   }
   commit_state_ = CommitState::kUncommitted;
   return {};
@@ -429,9 +434,11 @@ litert::Expected<void>
 LiteRtDispatchInvocationContextT::UpdateStateAfterAttach() {
   if (AreAllBuffersAttached()) {
     // Perform actual commit
-    if (enn_manager_->Api().EnnBufferCommit(model_id_) != ENN_RET_SUCCESS) {
+    auto ret = enn_manager_->Api().EnnBufferCommit(model_id_);
+    if (ret != ENN_RET_SUCCESS) {
       return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                           "Fail to commit buffer");
+                           "Fail to commit buffer (EnnReturn: " +
+                               std::to_string(static_cast<int>(ret)) + ")");
     }
     commit_state_ = CommitState::kCommitted;
   } else {
