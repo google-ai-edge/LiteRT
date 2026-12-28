@@ -816,6 +816,7 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
   MarkSignatureIoTensorsNonCpu();
 
   signature_needs_allocation_.clear();
+  cached_signature_bindings_.clear();
 
   auto get_tensor_id =
       [tflite_interpreter = std::ref(*interp_)](
@@ -3190,11 +3191,31 @@ Expected<void> LiteRtCompiledModelT::Run(
     }
   }
 
+  // Steady-state fast path: when every I/O buffer in the previous run of
+  // `runner` was non-null and registered directly into
+  // `buffer_context_->tensor_buffers_` (which retains a live refcount >= 1 on
+  // each LiteRtTensorBufferT*, preventing ABA pointer reuse), no tensor
+  // registrations changed, and the signature needs no TFLite tensor
+  // allocation/resize, skip per-tensor RegisterBuffer() and
+  // runner->AllocateTensors().
+  bool skipped_registration = false;
+  if (!use_interpreter_directly) {
+    auto needs_alloc = SignatureNeedsAllocation(runner);
+    auto cache_it = cached_signature_bindings_.find(runner);
+    if (needs_alloc && !*needs_alloc &&
+        cache_it != cached_signature_bindings_.end() &&
+        cache_it->second.registration_generation ==
+            buffer_context_->registration_generation() &&
+        cache_it->second.input_buffers == input_buffers &&
+        cache_it->second.output_buffers == output_buffers) {
+      skipped_registration = true;
+    }
+  }
+
   // The collection of locked buffers mapped to their host memory addresses.
   // It is used to unlock the buffers after the inference is done and to reuse
   // host addresses when a buffer is shared (e.g. as both input and output).
   absl::flat_hash_map<LiteRtTensorBuffer, void*> locked_buffers;
-  locked_buffers.reserve(num_inputs + num_outputs);
   // Vector to track only constant output tensors.
   std::vector<ConstantOutputInfo> constant_outputs;
   // Tracks output string tensors that need to be copied back from TFLite
@@ -3210,64 +3231,70 @@ Expected<void> LiteRtCompiledModelT::Run(
     }
   });
 
-  for (int i = 0; i < num_inputs; ++i) {
-    int tensor_index = -1;
-    const char* tensor_name = nullptr;
-    TfLiteTensor* input_tensor = nullptr;
+  if (!skipped_registration) {
+    locked_buffers.reserve(num_inputs + num_outputs);
 
-    if (use_interpreter_directly) {
-      tensor_index = interp_->inputs()[i];
-      input_tensor = interp_->tensor(tensor_index);
-    } else {
-      const auto& input_name_str = runner->subgraph_input_names()[i];
-      tensor_name = input_name_str;
-      input_tensor = runner->input_tensor(tensor_name);
+    for (int i = 0; i < num_inputs; ++i) {
+      int tensor_index = -1;
+      const char* tensor_name = nullptr;
+      TfLiteTensor* input_tensor = nullptr;
+
+      if (use_interpreter_directly) {
+        tensor_index = interp_->inputs()[i];
+        input_tensor = interp_->tensor(tensor_index);
+      } else {
+        const auto& input_name_str = runner->subgraph_input_names()[i];
+        tensor_name = input_name_str;
+        input_tensor = runner->input_tensor(tensor_name);
+      }
+
+      LiteRtTensorBuffer input_buffer = input_buffers[i];
+      if (input_buffer == nullptr) {
+        // The caller may leave some inputs unbound (e.g. external tensor
+        // bindings). Tensors without backing memory get a runtime-owned buffer.
+        LITERT_ASSIGN_OR_RETURN(input_buffer,
+                                GetBufferForUnboundInput(input_tensor));
+        if (input_buffer == nullptr) continue;
+      }
+
+      auto res = RegisterBuffer(runner, input_tensor, tensor_index, tensor_name,
+                                input_buffer, /*is_input=*/true, locked_buffers,
+                                constant_outputs, pending_string_output_copies);
+
+      if (!res) {
+        return Unexpected(
+            kLiteRtStatusErrorRuntimeFailure,
+            absl::StrCat("Failed to register input tensor buffer: ",
+                         res.Error().Message()));
+      }
     }
 
-    LiteRtTensorBuffer input_buffer = input_buffers[i];
-    if (input_buffer == nullptr) {
-      // The caller may leave some inputs unbound (e.g. external tensor
-      // bindings). Tensors without backing memory get a runtime-owned buffer.
-      LITERT_ASSIGN_OR_RETURN(input_buffer,
-                              GetBufferForUnboundInput(input_tensor));
-      if (input_buffer == nullptr) continue;
-    }
+    for (int i = 0; i < expected_outputs; ++i) {
+      int tensor_index = -1;
+      const char* tensor_name = nullptr;
+      const TfLiteTensor* output_tensor = nullptr;
 
-    auto res = RegisterBuffer(runner, input_tensor, tensor_index, tensor_name,
-                              input_buffer, /*is_input=*/true, locked_buffers,
-                              constant_outputs, pending_string_output_copies);
+      if (use_interpreter_directly) {
+        tensor_index = interp_->outputs()[i];
+        output_tensor = interp_->tensor(tensor_index);
+      } else {
+        const auto& output_name_str = runner->subgraph_output_names()[i];
+        tensor_name = output_name_str;
+        output_tensor = runner->output_tensor(tensor_name);
+      }
 
-    if (!res) {
-      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                        absl::StrCat("Failed to register input tensor buffer: ",
-                                     res.Error().Message()));
-    }
-  }
+      auto res =
+          RegisterBuffer(runner, const_cast<TfLiteTensor*>(output_tensor),
+                         tensor_index, tensor_name, output_buffers[i],
+                         /*is_input=*/false, locked_buffers, constant_outputs,
+                         pending_string_output_copies);
 
-  for (int i = 0; i < expected_outputs; ++i) {
-    int tensor_index = -1;
-    const char* tensor_name = nullptr;
-    const TfLiteTensor* output_tensor = nullptr;
-
-    if (use_interpreter_directly) {
-      tensor_index = interp_->outputs()[i];
-      output_tensor = interp_->tensor(tensor_index);
-    } else {
-      const auto& output_name_str = runner->subgraph_output_names()[i];
-      tensor_name = output_name_str;
-      output_tensor = runner->output_tensor(tensor_name);
-    }
-
-    auto res = RegisterBuffer(runner, const_cast<TfLiteTensor*>(output_tensor),
-                              tensor_index, tensor_name, output_buffers[i],
-                              /*is_input=*/false, locked_buffers,
-                              constant_outputs, pending_string_output_copies);
-
-    if (!res) {
-      return Unexpected(
-          kLiteRtStatusErrorRuntimeFailure,
-          absl::StrCat("Failed to register output tensor buffer: ",
-                       res.Error().Message()));
+      if (!res) {
+        return Unexpected(
+            kLiteRtStatusErrorRuntimeFailure,
+            absl::StrCat("Failed to register output tensor buffer: ",
+                         res.Error().Message()));
+      }
     }
   }
   if (profiler_ && profiler_->IsProfiling() &&
@@ -3276,24 +3303,43 @@ Expected<void> LiteRtCompiledModelT::Run(
     profiler_->EndEvent(event_handle);
   }
 
-  TfLiteStatus allocate_status = kTfLiteOk;
-  {
-    LITERT_PERFETTO_TRACE_EVENT("CompiledModel Buffer Allocation");
-    if (use_interpreter_directly) {
-      allocate_status = interp_->AllocateTensors();
-    } else {
-      allocate_status = runner->AllocateTensors();
+  if (!skipped_registration) {
+    TfLiteStatus allocate_status = kTfLiteOk;
+    {
+      LITERT_PERFETTO_TRACE_EVENT("CompiledModel Buffer Allocation");
+      if (use_interpreter_directly) {
+        allocate_status = interp_->AllocateTensors();
+      } else {
+        allocate_status = runner->AllocateTensors();
+      }
     }
-  }
-  if (allocate_status != kTfLiteOk) {
-    if (error_reporter_) {
-      error_reporter_->Report("Failed to allocate tensors for execution");
+    // `AllocateTensors()` may resize a subgraph's `TfLiteTensor` vector if
+    // custom ops add intermediate tensors; drop cached raw tensor pointers so
+    // the next `GetTensorBuffer()` repopulates from stable tensor identifiers.
+    buffer_context_->InvalidateTensorPointerCache();
+    if (allocate_status != kTfLiteOk) {
+      if (error_reporter_) {
+        error_reporter_->Report("Failed to allocate tensors for execution");
+      }
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "Failed to allocate tensors");
     }
-    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                      "Failed to allocate tensors");
-  }
-  if (!use_interpreter_directly) {
-    LITERT_RETURN_IF_ERROR(MarkSignatureAllocationUpToDate(runner));
+    if (!use_interpreter_directly) {
+      LITERT_RETURN_IF_ERROR(MarkSignatureAllocationUpToDate(runner));
+      if (locked_buffers.empty() && constant_outputs.empty() &&
+          pending_string_output_copies.empty() &&
+          !absl::c_linear_search(input_buffers, nullptr) &&
+          !absl::c_linear_search(output_buffers, nullptr)) {
+        cached_signature_bindings_[runner] = CachedSignatureBindings{
+            .input_buffers = input_buffers,
+            .output_buffers = output_buffers,
+            .registration_generation =
+                buffer_context_->registration_generation(),
+        };
+      } else {
+        cached_signature_bindings_.erase(runner);
+      }
+    }
   }
 
   // Relay scheduling information to DelegateKernel of Accelerator. This is
@@ -3729,6 +3775,7 @@ Expected<void> LiteRtCompiledModelT::ResizeInputTensorImpl(
 Expected<void> LiteRtCompiledModelT::MarkSignatureNeedsAllocation(
     const tflite::SignatureRunner* runner) {
   signature_needs_allocation_[runner] = true;
+  cached_signature_bindings_.erase(runner);
   return {};
 }
 

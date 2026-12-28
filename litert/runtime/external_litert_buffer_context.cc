@@ -71,13 +71,35 @@ LiteRtExternalLiteRtBufferContextT::GetBufferRequirements(
 LiteRtStatus LiteRtExternalLiteRtBufferContextT::RegisterTensorBuffer(
     const TfLiteOpaqueTensor* tensor, LiteRtTensorBufferPtr tensor_buffer) {
   TfLiteTensorIdentifier tensor_id = get_tensor_identifier_fn_(tensor);
+  LiteRtTensorBufferT* raw = tensor_buffer.get();
+  ++registration_generation_;
+  if (auto old_ptr_it = tensor_id_to_ptr_.find(tensor_id);
+      old_ptr_it != tensor_id_to_ptr_.end() && old_ptr_it->second != tensor) {
+    // A tensor pointer changed for the same (subgraph, tensor_idx), indicating
+    // the subgraph's tensor vector reallocated; flush all cached tensor
+    // pointers.
+    InvalidateTensorPointerCache();
+  }
   tensor_buffers_[tensor_id] = std::move(tensor_buffer);
+  tensor_id_to_ptr_[tensor_id] = tensor;
+  fast_ptr_to_buffer_[tensor] = raw;
+  const size_t slot =
+      (reinterpret_cast<uintptr_t>(tensor) >> 6) & (kFastL1CacheSlots - 1);
+  fast_l1_cache_[slot] = {tensor, raw};
   return kLiteRtStatusOk;
 }
 
 LiteRtStatus LiteRtExternalLiteRtBufferContextT::UnregisterTensorBuffer(
     const TfLiteOpaqueTensor* tensor) {
   TfLiteTensorIdentifier tensor_id = get_tensor_identifier_fn_(tensor);
+  ++registration_generation_;
+  fast_ptr_to_buffer_.erase(tensor);
+  if (auto ptr_it = tensor_id_to_ptr_.find(tensor_id);
+      ptr_it != tensor_id_to_ptr_.end()) {
+    fast_ptr_to_buffer_.erase(ptr_it->second);
+    tensor_id_to_ptr_.erase(ptr_it);
+  }
+  fast_l1_cache_ = {};
   if (tensor_buffers_.erase(tensor_id) == 0) {
     return kLiteRtStatusErrorNotFound;
   }
@@ -87,14 +109,32 @@ LiteRtStatus LiteRtExternalLiteRtBufferContextT::UnregisterTensorBuffer(
 litert::Expected<LiteRtTensorBufferPtr>
 LiteRtExternalLiteRtBufferContextT::GetTensorBuffer(
     const TfLiteOpaqueTensor* tensor) {
+  const size_t slot =
+      (reinterpret_cast<uintptr_t>(tensor) >> 6) & (kFastL1CacheSlots - 1);
+  if (const FastL1Entry entry = fast_l1_cache_[slot];
+      entry.tensor == tensor && entry.buffer != nullptr) {
+    entry.buffer->Duplicate();
+    return LiteRtTensorBufferPtr(entry.buffer);
+  }
+  if (auto fast_it = fast_ptr_to_buffer_.find(tensor);
+      fast_it != fast_ptr_to_buffer_.end()) {
+    LiteRtTensorBufferT* raw = fast_it->second;
+    fast_l1_cache_[slot] = {tensor, raw};
+    raw->Duplicate();
+    return LiteRtTensorBufferPtr(raw);
+  }
   TfLiteTensorIdentifier tensor_id = get_tensor_identifier_fn_(tensor);
   auto it = tensor_buffers_.find(tensor_id);
   if (it == tensor_buffers_.end()) {
     return litert::Unexpected(kLiteRtStatusErrorNotFound,
                               "Tensor buffer not found");
   }
-  it->second->Duplicate();
-  return LiteRtTensorBufferPtr(it->second.get());
+  LiteRtTensorBufferT* raw = it->second.get();
+  tensor_id_to_ptr_[tensor_id] = tensor;
+  fast_ptr_to_buffer_[tensor] = raw;
+  fast_l1_cache_[slot] = {tensor, raw};
+  raw->Duplicate();
+  return LiteRtTensorBufferPtr(raw);
 }
 
 litert::Expected<LiteRtTensorBufferPtr>
