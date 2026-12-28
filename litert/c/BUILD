@@ -88,6 +88,7 @@ cc_library(
     deps = [
         ":litert_common",
         ":litert_layout",
+        # copybara:uncomment(internal) ":litert_model_types",
     ],
 )
 

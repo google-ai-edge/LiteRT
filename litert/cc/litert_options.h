@@ -257,6 +257,17 @@ class Options {
                              static_cast<void*>(&custom_op_kernel));
   }
 
+  // copybara:uncomment_begin(internal)
+  // /// Adds a version 2 custom operator kernel (stub until runtime lands).
+  // Expected<void> AddCustomOpKernel(CustomOpKernelV2& custom_op_kernel) {
+    // (void)custom_op_kernel;
+    // build_actions_.push_back([](internal::RuntimeProxy*, LiteRtOptions) {
+      // return kLiteRtStatusErrorUnsupported;
+    // });
+    // return {};
+  // }
+  // copybara:uncomment_end
+
   /// Adds a custom build action.
   /// @internal This is experimental and primarily for internal use.
   Expected<void> AddBuildAction(

@@ -274,6 +274,7 @@ package_group(
         "//litert/cc/...",
         "//litert/compiler/...",
         "//litert/core/...",
+        "//litert/customized/...",
         "//litert/google/...",
         "//litert/integration_test/...",
         "//litert/kotlin/...",

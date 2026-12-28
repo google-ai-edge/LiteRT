@@ -38,6 +38,7 @@ cc_library(
     deps = [
         "//litert/c:litert_common",
         "//litert/c:litert_layout",
+        # copybara:uncomment(internal) "//litert/c:litert_model_types",
         "//litert/c:litert_op_resolver",
         "//litert/cc/internal:scoped_weight_source",
     ],

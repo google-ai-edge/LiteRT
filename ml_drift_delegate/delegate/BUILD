@@ -1947,6 +1947,15 @@ cc_test(
     ],
 )
 
+# copybara:uncomment_begin(internal)
+# # Counters and switches of the Metal path (stub until runtime lands).
+# objc_library(
+#     name = "metal_diagnostics",
+#     srcs = ["metal_diagnostics.mm"],
+#     hdrs = ["metal_diagnostics.h"],
+# )
+# copybara:uncomment_end
+
 objc_library(
     name = "buffer_handler_metal_test_lib",
     testonly = 1,
