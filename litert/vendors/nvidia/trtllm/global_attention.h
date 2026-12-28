@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/trtllm/decode_attention.h"
 
 // Tensor-core attention over a single-head KV cache (Gemma 4 global layers),
 // for decode (16 query rows) and prefill (16 rows per prompt token):
@@ -199,5 +200,72 @@ extern "C" void LiteRtNvidiaSetGlobalAttentionHeadBatch(int32_t enabled);
 // positive count, 0 for the launch's own, -1 (the initial state) what
 // LITERT_NVIDIA_GLOBAL_ATTENTION_SPLITS said when the first launch asked.
 extern "C" void LiteRtNvidiaSetGlobalAttentionSplits(int32_t splits);
+
+// The launch of the KV heads' tokens over INT8 per-tensor quantized caches as
+// the model stores them (the verify step of a model whose global layers keep
+// INT8 caches): k is [kv_heads, seq, depth] INT8 and v is [kv_heads, depth,
+// seq] INT8 (params->value_columns), real = (quantized - zero_point) * scale.
+// q, out, the rows (row = query head * tokens + token) and the mask are those
+// of LiteRtNvidiaLaunchGlobalAttentionHeads; the mask is required:
+//   scores[h][r][j] = k_scale * (q[h][r] . (k[h][j] - k_zero))
+//                                           (scores where the mask is false
+//                                            become `fill`)
+//   out[h][r]       = v_scale * (softmax_j(scores[h][r]) . (v[h] - v_zero))
+// with k_zero and v_zero the caches' zero points.
+//
+// The blocks are those of LiteRtNvidiaLaunchGlobalAttentionHeads (three row
+// tiles of a KV head and one multiprocessor each, the same splits, mask
+// summary and merge), with the cache bytes as their tensor-core operands: a
+// byte enters a product as the FP16 value of quantized - zero_point, which is
+// exact, the key scale multiplies the FP32 scores and the value scale the
+// FP32 sums, so no dequantized copy of a cache exists and no value is rounded
+// to FP16. A block reads every key and value byte of the key tiles it visits
+// once for its rows: one read of every cache per launch for up to three row
+// tiles (48 rows) of a KV head, and one per three row tiles past that. As
+// there, only the key tiles some row of a block can see are read, and a row
+// that sees no key takes the softmax over the whole sequence: the average of
+// all `seq` values with a finite `fill` (its block then reads the whole of
+// both caches), zero with a `fill` of -inf.
+//
+// LITERT_NVIDIA_GLOBAL_ATTENTION_HEAD_BATCH,
+// LITERT_NVIDIA_GLOBAL_ATTENTION_SPLITS and
+// LITERT_NVIDIA_GLOBAL_ATTENTION_HIGH_PRECISION apply as they do to
+// LiteRtNvidiaLaunchGlobalAttentionHeads; LITERT_NVIDIA_GLOBAL_ATTENTION_WIDE
+// does not (these rows have no other INT8 kernel).
+//
+// Supports depth 512, at most 65535 KV heads, 1 to 16 tokens of rows / tokens
+// query heads in {1, 2, 4, 8, 16}, mask_rows 1 or tokens, and seq a multiple
+// of 16 (the value columns are read 16 keys at a time). `workspace` needs
+// LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes() bytes, which is
+// LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes() for the same shapes.
+// Neither function calls CUDA. The launch returns cudaErrorInvalidValue for
+// a null argument, unsupported shapes, value rows (!params->value_columns),
+// a scale that is not finite and positive, or a zero point outside
+// [-128, 127], and cudaErrorNotSupported on a device that does not grant a
+// block its shared memory.
+extern "C" bool LiteRtNvidiaGlobalAttentionHeadsInt8Supports(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t mask_rows,
+    int32_t seq, int32_t depth);
+
+// Whether the current device runs the launch (compute capability 8.0 or
+// newer and 62 KB of shared memory per block). A query only.
+extern "C" bool LiteRtNvidiaGlobalAttentionHeadsInt8Available();
+
+extern "C" size_t LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t mask_rows,
+    int32_t seq, int32_t depth);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttentionHeadsInt8(
+    const void* q, bool q_bf16, const void* k, const void* v,
+    const LiteRtNvidiaInt8CacheParams* params, const bool* mask,
+    int32_t mask_rows, int32_t tokens, int32_t kv_heads, int32_t rows,
+    int32_t seq, int32_t depth, float fill, void* out, void* workspace,
+    cudaStream_t stream);
+
+// The split count of a LiteRtNvidiaLaunchGlobalAttentionHeadsInt8 launch of
+// these shapes on the current device, 0 for shapes or devices the launch does
+// not take. For tests and measurements.
+extern "C" int32_t LiteRtNvidiaGlobalAttentionHeadsInt8Splits(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t seq, bool q_bf16);
 
 #endif  // THIRD_PARTY_ODML_LITERT_LITERT_VENDORS_NVIDIA_TRTLLM_GLOBAL_ATTENTION_H_

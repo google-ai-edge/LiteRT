@@ -41,6 +41,8 @@ LiteRtStatus LiteRtExternalLiteRtBufferContextT::RegisterBufferRequirements(
     const TfLiteOpaqueTensor* tensor,
     LiteRtTensorBufferRequirementsPtr buffer_requirements) {
   TfLiteTensorIdentifier tensor_id = get_tensor_identifier_fn_(tensor);
+  // What a tensor requires decides how its buffers are bound.
+  ++registration_epoch_;
   auto [iter, inserted] = buffer_requirements_.try_emplace(
       tensor_id, std::move(buffer_requirements));
   if (!inserted) {
@@ -71,7 +73,11 @@ LiteRtExternalLiteRtBufferContextT::GetBufferRequirements(
 LiteRtStatus LiteRtExternalLiteRtBufferContextT::RegisterTensorBuffer(
     const TfLiteOpaqueTensor* tensor, LiteRtTensorBufferPtr tensor_buffer) {
   TfLiteTensorIdentifier tensor_id = get_tensor_identifier_fn_(tensor);
-  tensor_buffers_[tensor_id] = std::move(tensor_buffer);
+  auto [iter, inserted] = tensor_buffers_.try_emplace(tensor_id);
+  if (inserted || iter->second.get() != tensor_buffer.get()) {
+    ++registration_epoch_;
+  }
+  iter->second = std::move(tensor_buffer);
   return kLiteRtStatusOk;
 }
 
@@ -81,6 +87,7 @@ LiteRtStatus LiteRtExternalLiteRtBufferContextT::UnregisterTensorBuffer(
   if (tensor_buffers_.erase(tensor_id) == 0) {
     return kLiteRtStatusErrorNotFound;
   }
+  ++registration_epoch_;
   return kLiteRtStatusOk;
 }
 
