@@ -77,6 +77,7 @@
 #include "litert/vendors/nvidia/compiler/grouped_prefill_attention.h"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_match.h"
 #include "litert/vendors/nvidia/compiler/hyper_connection_plugin.h"
+#include "litert/vendors/nvidia/compiler/int8_cache_sdpa.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_swiglu_match.h"
 #include "litert/vendors/nvidia/compiler/kronecker_rotation_plugin.h"
@@ -1417,6 +1418,66 @@ std::optional<QkvNormRopeOp> ParseQkvNormRope(const Op& op) {
 // heads of a KV head attend over the whole cache with the mask (false
 // scores take the decomposition's fill of -10000). Returns Hq / H.
 constexpr float kSdpaTransposedFill = -10000.0f;
+
+// Why odml.sdpa_transposed with a float query over INT8 caches is not taken;
+// null when it is.
+const char* Int8CacheSdpaRejectReason(const Op& op,
+                                      Int8CacheSdpa* form = nullptr) {
+  if (!Fp16ActivationsEnabled() || !Int8CacheAttentionPluginEnabled() ||
+      !DecodeAttentionPluginEnabled()) {
+    return kInt8CacheSdpaMode;
+  }
+  const Int8CacheSdpaMatch match = MatchInt8CacheSdpa(op);
+  if (!match.form.has_value()) {
+    return match.reject_reason;
+  }
+  const Int8CacheSdpa& matched = *match.form;
+  const int64_t rows = static_cast<int64_t>(matched.group) * matched.tokens;
+  if (rows > 16 && (!GlobalAttentionPluginEnabled() ||
+                    kSdpaTransposedFill > kMaxGlobalAttentionFill)) {
+    return kInt8CacheSdpaMode;
+  }
+  // A few tokens of several query heads whose rows pass the decode kernel's
+  // 16 (the verify step) share one launch that reads each cache once.
+  // LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS=0 leaves them to the
+  // composite's decomposition, as it leaves FP16 caches' to their chunks.
+  const bool shared = Int8CacheSdpaUsesSharedTokens(matched);
+  if (shared &&
+      !EnvEnabled("LITERT_NVIDIA_TENSORRT_FUSE_ATTENTION_TOKENS", true)) {
+    return kInt8CacheSdpaMode;
+  }
+  const bool tiled_available =
+      rows <= 16 || shared || LiteRtNvidiaTiledAttentionAvailable();
+  const bool shared_available =
+      !shared || LiteRtNvidiaGlobalAttentionHeadsInt8Available();
+  if (const char* reject =
+          Int8CacheSdpaKernelReject(matched, tiled_available, shared_available);
+      reject != nullptr) {
+    return reject;
+  }
+  if (rows <= 16) {
+    if (!LiteRtNvidiaDecodeAttentionInt8Supports(matched.depth)) {
+      return kInt8CacheSdpaDecodeShape;
+    }
+  } else if (shared) {
+    if (!LiteRtNvidiaGlobalAttentionHeadsInt8Supports(
+            matched.heads, static_cast<int32_t>(rows), matched.tokens,
+            matched.mask_rows, matched.seq, matched.depth)) {
+      return kInt8CacheSdpaSharedShape;
+    }
+  } else {
+    const LiteRtNvidiaAttentionShape shape = {
+        matched.heads, static_cast<int32_t>(rows), matched.mask_rows,
+        matched.depth, matched.seq,                /*new_len=*/0};
+    if (!LiteRtNvidiaTiledAttentionInt8Supports(&shape)) {
+      return kInt8CacheSdpaTiledShape;
+    }
+  }
+  if (form != nullptr) {
+    *form = matched;
+  }
+  return nullptr;
+}
 
 // The tokens per query head of an attention block the CUDA attention plugin
 // runs, as given or after padding: the smallest n' >= `tokens` whose
@@ -4274,6 +4335,9 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   if (name == "odml.sdpa_transposed") {
     if (ParseQuantSdpa(op).has_value() || ParseGeneralSdpa(op).has_value()) {
       return true;
+    }
+    if (IsInt8CacheFloatQuerySdpa(op)) {
+      return Int8CacheSdpaRejectReason(op) == nullptr;
     }
     // The grouped form is lowered by the decode attention blocks
     // (FindCompositeAttentionBlocks), which take FP16/BF16 activations only;
@@ -12861,6 +12925,10 @@ class TensorRtGraphBuilder {
     // Query heads per KV head of an odml.sdpa_transposed block: q
     // [1, Hq, n, D] runs as [1, H, group * n, D].
     int32_t group = 1;
+    // When true on the decode kernel (group * t <= 16), rows whose bool mask
+    // sees no key get zero query and an all-true mask so the kernel returns
+    // the uniform mean of all values, matching the composite decomposition.
+    bool blind_rows_uniform = false;
     bool emitted = false;
   };
 
@@ -12872,9 +12940,46 @@ class TensorRtGraphBuilder {
     }
     size_t found = 0;
     size_t bounded_prefill = 0;
+    size_t int8_found = 0;
+    size_t int8_tensor_core = 0;
+    Int8CacheSdpa last_int8_form;
     for (const auto& op : subgraph.Ops()) {
       if (op.Code() != kLiteRtOpCodeShloComposite ||
           CompositeOpName(op) != "odml.sdpa_transposed") {
+        continue;
+      }
+      if (IsInt8CacheFloatQuerySdpa(op)) {
+        Int8CacheSdpa form;
+        if (!ParseQuantSdpa(op).has_value() &&
+            !ParseGeneralSdpa(op).has_value() &&
+            Int8CacheSdpaRejectReason(op, &form) == nullptr) {
+          if (transposed_caches_.count(op.Inputs()[2].Get()) != 0) {
+            return Error(kLiteRtStatusErrorCompilation,
+                         "odml.sdpa_transposed over INT8 caches expects a "
+                         "column-major [1, H, D, S] value cache, but the value "
+                         "cache was marked transposed as [1, H, S, D]");
+          }
+          DecodeAttentionBlock block;
+          block.q = op.Inputs()[0].Get();
+          block.k_out = op.Inputs()[1].Get();
+          block.v_out = op.Inputs()[2].Get();
+          block.mask = op.Inputs()[3].Get();
+          block.output = op.Outputs()[0];
+          block.fill = kSdpaTransposedFill;
+          block.group = form.group;
+          block.blind_rows_uniform = Int8CacheSdpaNeedsBlindRowGuard(form);
+          block.int8_cache = LiteRtNvidiaInt8CacheParams{
+              form.k_scale, form.k_zero_point, form.v_scale, form.v_zero_point,
+              /*value_columns=*/true};
+          const size_t index = attention_blocks_.size();
+          attention_blocks_.push_back(block);
+          fused_attention_ops_[op.Get()] = index;
+          ++int8_found;
+          if (static_cast<int64_t>(form.group) * form.tokens > 16) {
+            ++int8_tensor_core;
+          }
+          last_int8_form = form;
+        }
         continue;
       }
       const auto group = SdpaTransposedGroup(op);
@@ -12945,6 +13050,16 @@ class TensorRtGraphBuilder {
                  "NVIDIA TensorRT-RTX fusing %zu sdpa_transposed composites "
                  "into the CUDA attention plugin",
                  found);
+    }
+    if (int8_found != 0) {
+      LITERT_LOG(
+          LITERT_INFO,
+          "NVIDIA TensorRT-RTX fusing %zu sdpa_transposed composites over INT8 "
+          "caches into the CUDA attention plugin (%zu on the tensor-core "
+          "kernels; last block: heads=%d group=%d tokens=%d depth=%d seq=%d)",
+          int8_found, int8_tensor_core, last_int8_form.heads,
+          last_int8_form.group, last_int8_form.tokens, last_int8_form.depth,
+          last_int8_form.seq);
     }
     if (bounded_prefill != 0) {
       LITERT_LOG(LITERT_INFO,
@@ -16001,6 +16116,73 @@ class TensorRtGraphBuilder {
     return mask;
   }
 
+  // Cached per-mask tensors for the decode blind-row uniform-softmax guard:
+  // `any_bool` [1, 1, m, 1] is true iff a mask row has at least one visible
+  // key, and `guarded_mask` [1, 1, m, S] is identical on visible rows and
+  // all-true on blind rows.
+  struct BlindRowGuard {
+    nvinfer1::ITensor* any_bool = nullptr;
+    nvinfer1::ITensor* guarded_mask = nullptr;
+  };
+
+  Expected<BlindRowGuard> GetOrBuildBlindRowGuard(
+      nvinfer1::ITensor* mask_part) {
+    if (const auto it = blind_row_guards_.find(mask_part);
+        it != blind_row_guards_.end()) {
+      return it->second;
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto* mask_i32, AddCastTensor(mask_part, nvinfer1::DataType::kINT32));
+    auto* any_reduce = network_->addReduce(
+        *mask_i32, nvinfer1::ReduceOperation::kMAX,
+        /*reduceAxes=*/1u << 3, /*keepDimensions=*/true);
+    if (any_reduce == nullptr || any_reduce->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add blind-row mask reduction layer");
+    }
+    any_reduce->setName(KeepName(UniqueName("blind_row_any_max")));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* any_bool,
+        AddCastTensor(any_reduce->getOutput(0), nvinfer1::DataType::kBOOL));
+    auto* blind_layer =
+        network_->addUnary(*any_bool, nvinfer1::UnaryOperation::kNOT);
+    if (blind_layer == nullptr || blind_layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add blind-row mask invert layer");
+    }
+    blind_layer->setName(KeepName(UniqueName("blind_row_is_blind")));
+    auto* mask_or = network_->addElementWise(
+        *mask_part, *blind_layer->getOutput(0),
+        nvinfer1::ElementWiseOperation::kOR);
+    if (mask_or == nullptr || mask_or->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add blind-row mask OR layer");
+    }
+    mask_or->setName(KeepName(UniqueName("blind_row_guarded_mask")));
+    BlindRowGuard guard{any_bool, mask_or->getOutput(0)};
+    blind_row_guards_[mask_part] = guard;
+    return guard;
+  }
+
+  Expected<nvinfer1::ITensor*> GetOrBuildBlindRowZeroQuery(
+      nvinfer1::DataType data_type) {
+    if (const auto it = blind_row_zero_q_.find(data_type);
+        it != blind_row_zero_q_.end()) {
+      return it->second;
+    }
+    const float zero_value = 0.0f;
+    const char* suffix = data_type == nvinfer1::DataType::kHALF   ? "f16"
+                         : data_type == nvinfer1::DataType::kBF16 ? "bf16"
+                                                                  : "f32";
+    LITERT_ASSIGN_OR_RETURN(
+        auto* zero_q,
+        AddFloatConstant(absl::MakeConstSpan(&zero_value, 1),
+                         nvinfer1::Dims{4, {1, 1, 1, 1}},
+                         std::string("blind_row_q_zero_") + suffix, data_type));
+    blind_row_zero_q_[data_type] = zero_q;
+    return zero_q;
+  }
+
   Expected<void> LowerDecodeAttentionMember(size_t index) {
     auto& block = attention_blocks_[index];
     if (block.emitted) {
@@ -16145,6 +16327,21 @@ class TensorRtGraphBuilder {
     const auto launch = [&](nvinfer1::ITensor* q_part,
                             nvinfer1::ITensor* mask_part, int32_t t,
                             bool shared) -> Expected<nvinfer1::ITensor*> {
+      if (block.blind_rows_uniform && !is_bounds_mask &&
+          static_cast<int64_t>(block.group) * t <= 16) {
+        LITERT_ASSIGN_OR_RETURN(const BlindRowGuard guard,
+                                GetOrBuildBlindRowGuard(mask_part));
+        LITERT_ASSIGN_OR_RETURN(auto* zero_q,
+                                GetOrBuildBlindRowZeroQuery(q_part->getType()));
+        auto* select = network_->addSelect(*guard.any_bool, *q_part, *zero_q);
+        if (select == nullptr || select->getOutput(0) == nullptr) {
+          return Error(kLiteRtStatusErrorCompilation,
+                       "Failed to add blind-row query select layer");
+        }
+        select->setName(KeepName(UniqueName("blind_row_q_select")));
+        q_part = select->getOutput(0);
+        mask_part = guard.guarded_mask;
+      }
       nvinfer1::ITensor* grouped_q = q_part;
       if (block.group > 1) {
         nvinfer1::Dims grouped = q_dims_in;
@@ -16238,6 +16435,25 @@ class TensorRtGraphBuilder {
         return Error(kLiteRtStatusErrorCompilation,
                      "Attention block rows fit no CUDA attention kernel");
       }
+    } else if (block.int8_cache.has_value() && !new_keys &&
+               !block.window.has_value() && !bias_mode && !is_bounds_mask &&
+               tokens <= 16 && block.group * tokens > 16) {
+      // A few tokens of several query heads over INT8 caches (the verify
+      // step): every token of every KV head in one launch of the tensor-core
+      // kernel, which reads each quantized cache once
+      // (LiteRtNvidiaLaunchGlobalAttentionHeadsInt8) and gives a row that
+      // sees no key the average of all values itself.
+      if (!block.int8_cache->value_columns ||
+          !LiteRtNvidiaGlobalAttentionHeadsInt8Supports(
+              static_cast<int32_t>(k_cache->getDimensions().d[1]),
+              block.group * tokens, tokens,
+              static_cast<int32_t>(mask_in->getDimensions().d[2]),
+              static_cast<int32_t>(k_cache->getDimensions().d[2]), depth)) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "INT8 attention block rows fit no CUDA attention kernel");
+      }
+      plan = AttentionRowPlan{std::max<int32_t>(1, 16 / block.group), tokens,
+                              /*shared_tokens=*/tokens};
     }
     if (plan.has_value() && plan->chunk_tokens > 0) {
       // Chunks of tokens on the decode kernel, over the same caches; the
@@ -30018,6 +30234,14 @@ class TensorRtGraphBuilder {
       if (const auto form = ParseGeneralSdpa(op); form.has_value()) {
         return LowerGeneralSdpa(op, *form);
       }
+      if (IsInt8CacheFloatQuerySdpa(op)) {
+        const char* reason = Int8CacheSdpaRejectReason(op);
+        return Error(
+            kLiteRtStatusErrorUnsupported,
+            std::string("odml.sdpa_transposed with float query over INT8 "
+                        "caches was not lowered as a fused attention block: ") +
+                (reason != nullptr ? reason : "unmatched"));
+      }
       // The grouped form that no attention block took
       // (FindCompositeAttentionBlocks): one of its caches is neither updated
       // in place here nor known as another engine's.
@@ -31456,6 +31680,8 @@ class TensorRtGraphBuilder {
     int32_t cols = 0;
   };
   std::unordered_map<LiteRtTensor, BoundsMaskInput> bounds_mask_inputs_;
+  absl::flat_hash_map<nvinfer1::ITensor*, BlindRowGuard> blind_row_guards_;
+  absl::flat_hash_map<nvinfer1::DataType, nvinfer1::ITensor*> blind_row_zero_q_;
   std::vector<DecodeAttentionBlock> attention_blocks_;
   // The block of each odml.fused_sdpa_cache_update of the float form
   // (FindFloatFusedAttentionBlocks).
@@ -31807,6 +32033,17 @@ TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
   }
   if (op.Code() == kLiteRtOpCodeShloComposite) {
     const std::string name = CompositeOpName(op);
+    if (name == kSdpaTransposedCompositeName) {
+      if (!IsInt8CacheFloatQuerySdpa(op)) {
+        return {};
+      }
+      if (!NativeCompositeEnabled(name)) {
+        return {kInt8CacheSdpaTrackedKind, "native_composites_env"};
+      }
+      return {kInt8CacheSdpaTrackedKind,
+              ParseGeneralSdpa(op).has_value() ? nullptr
+                                               : Int8CacheSdpaRejectReason(op)};
+    }
     if (name == kFusedSdpaCompositeName) {
       // The composite over float caches: lowered by the general form where
       // that is on, else by the float form or not at all.

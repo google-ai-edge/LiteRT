@@ -530,6 +530,7 @@ for ways to deploy a quantized LiteRT model.
 |DIV              |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |DYNAMIC_UPDATE_SLICE|<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |EQUAL            |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
+|EXP              |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |GATHER           |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |GATHER_ND        |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |GELU             |<div align="center"> &check; </div>|<div align="center"> &check; </div>|

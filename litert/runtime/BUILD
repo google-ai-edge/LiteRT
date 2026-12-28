@@ -907,7 +907,7 @@ cc_library(
         "//tflite:framework",
         "//tflite:model_builder",
         "//tflite:mutable_op_resolver",
-        "//tflite/c:c_api_types_opaque_delegate",
+        "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/converter:allocation",
         "//tflite/core:private_cc_api_stable",

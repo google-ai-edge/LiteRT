@@ -55,6 +55,7 @@ using ::testing::ElementsAre;
 using ::testing::FloatEq;
 using ::testing::Pointwise;
 using ::testing::SizeIs;
+using ::testing::litert::IsError;
 
 static constexpr absl::string_view kLibsPath = "vendors/examples";
 static constexpr absl::string_view kModel = "one_mul.tflite";
@@ -221,13 +222,19 @@ std::string AddAliasSignature(LiteRtModelT& model) {
 }
 
 // JIT-compiles `model` for the example NPU with only `signature_key` selected.
+// With `fail_on_compiler_plugin_error` a failure of the compiler plugin is not
+// worked around by running the model without it.
 Expected<CompiledModel> CompileWithSelectedSignature(
-    const Environment& env, Model& model, absl::string_view signature_key) {
+    const Environment& env, Model& model, absl::string_view signature_key,
+    bool fail_on_compiler_plugin_error = false) {
   LITERT_ASSIGN_OR_RETURN(auto options, Options::Create());
   options.SetHardwareAccelerators(HwAccelerators::kNpu | HwAccelerators::kCpu);
   LITERT_ASSIGN_OR_RETURN(auto& runtime_options, options.GetRuntimeOptions());
   const StringView selected[] = {signature_key};
   LITERT_RETURN_IF_ERROR(runtime_options.SetSelectedSignatures(selected));
+  if (fail_on_compiler_plugin_error) {
+    LITERT_RETURN_IF_ERROR(runtime_options.SetFailOnCompilerPluginError(true));
+  }
   return CompiledModelPeer::Create(env, model.Get(), options);
 }
 
@@ -452,6 +459,40 @@ TEST(ExampleEndToEndTest,
   EXPECT_EQ(model_impl.Signatures().front()->Key(), signature_key);
   EXPECT_EQ(NumDispatchOps(model_impl.Subgraph(0)), 1);
   ExpectNpuCallRegionModelRuns(cm, signature_key);
+}
+
+// As JitFallsBackToOriginalModelWhenCompilationFails, but the runtime options
+// ask for the failure of the compiler plugin instead of the fallback: no
+// compiled model is created.
+TEST(ExampleEndToEndTest, JitFailsWhenCompilationFailsAndFallbackIsRefused) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, CreateExampleEnvironment());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model,
+      Model::CreateFromFile(env, GetTestFilePath("npu_call_region.tflite")));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, Options::Create());
+  options.SetHardwareAccelerators(HwAccelerators::kNpu | HwAccelerators::kCpu);
+  LITERT_ASSERT_OK_AND_ASSIGN(auto& runtime_options,
+                              options.GetRuntimeOptions());
+  LITERT_ASSERT_OK(runtime_options.SetFailOnCompilerPluginError(true));
+
+  EXPECT_THAT(CompiledModelPeer::Create(env, model.Get(), options),
+              IsError(kLiteRtStatusErrorCompilation));
+}
+
+// As above, with one of two signatures selected: the pruned model is not
+// reloaded and serialized again either.
+TEST(ExampleEndToEndTest,
+     JitWithSignatureSelectionFailsWhenCompilationFailsAndFallbackIsRefused) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, CreateExampleEnvironment());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto model,
+      Model::CreateFromFile(env, GetTestFilePath("npu_call_region.tflite")));
+  const std::string signature_key = AddAliasSignature(*model.Get());
+
+  EXPECT_THAT(
+      CompileWithSelectedSignature(env, model, signature_key,
+                                   /*fail_on_compiler_plugin_error=*/true),
+      IsError(kLiteRtStatusErrorCompilation));
 }
 
 }  // namespace
