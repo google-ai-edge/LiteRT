@@ -49,6 +49,7 @@
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
 #include "litert/vendors/nvidia/trtllm/moe_int8.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 #ifdef _WIN32
@@ -169,6 +170,7 @@ std::atomic<int32_t> g_block_staging_override{-1};
 std::atomic<int32_t> g_stage_rows_override{-1};
 std::atomic<int32_t> g_host_spread_override{-1};
 std::atomic<int64_t> g_host_pinned_budget_for_test{-1};
+std::atomic<int64_t> g_fail_host_alloc_after_bytes_for_test{-1};
 std::atomic<int64_t> g_promote_headroom_mb_override{-1};
 std::atomic<int64_t> g_all_device_free_mb_override{-1};
 std::atomic<int32_t> g_prefetch_min_hosted_override{-1};
@@ -522,6 +524,43 @@ uint64_t MoeHostPinnedBudgetBytes() {
     return 0;
   }();
   return from_env;
+}
+
+// The page-locked host bytes of the arenas past which an arena is refused
+// page-locked memory as if the driver had none left, in bytes; negative: no
+// such limit. LITERT_NVIDIA_MOE_FAIL_HOST_ALLOC_AFTER_MB (megabytes; unset or
+// negative: none), or what a test set. A rehearsal, on a device, of a driver
+// that stops page-locking partway through a load: the arenas up to the limit
+// are hosted, the ones after it take the device fallback.
+int64_t MoeFailHostAllocAfterBytes() {
+  const int64_t forced =
+      g_fail_host_alloc_after_bytes_for_test.load(std::memory_order_relaxed);
+  if (forced >= 0) return forced;
+  static const int64_t from_env = MoeHostAllocLimitBytes(
+      EnvInt64("LITERT_NVIDIA_MOE_FAIL_HOST_ALLOC_AFTER_MB", -1));
+  return from_env;
+}
+
+// What the host has left, for the warnings about page-locked memory the
+// driver refused: the physical memory and the commit that are available, and
+// their totals. Empty where the system does not tell (other than Windows).
+std::string HostMemoryNote() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status;
+  status.dwLength = sizeof(status);
+  if (GlobalMemoryStatusEx(&status)) {
+    char note[192];
+    std::snprintf(note, sizeof(note),
+                  "; host memory: %.1f of %.1f MiB physical available, %.1f "
+                  "of %.1f MiB commit available",
+                  static_cast<uint64_t>(status.ullAvailPhys) / 1048576.0,
+                  static_cast<uint64_t>(status.ullTotalPhys) / 1048576.0,
+                  static_cast<uint64_t>(status.ullAvailPageFile) / 1048576.0,
+                  static_cast<uint64_t>(status.ullTotalPageFile) / 1048576.0);
+    return note;
+  }
+#endif
+  return std::string();
 }
 
 cudaError_t CudaMallocForArena(void** ptr, size_t bytes) {
@@ -984,17 +1023,85 @@ class FileReader {
   int fd_ = -1;
 };
 
+static_assert(kCudaSuccess == cudaSuccess);
+static_assert(kCudaErrorMemoryAllocation == cudaErrorMemoryAllocation);
+static_assert(kCudaErrorAlreadyMapped == cudaErrorAlreadyMapped);
+
+// Host memory for a buffer of a loading thread: page-locked when `page_lock`
+// is set and the driver gives it, pageable when the driver refuses to page-lock
+// (upload_buffer.h). The driver is asked once: after a refusal the buffers of
+// this library are pageable, the refusal being remembered per library and not
+// per process. Non-refusal CUDA errors are propagated without falling back or
+// latching a refusal. Empty, with `error` set, when a non-refusal CUDA error
+// occurred or neither kind of host memory is available.
+UploadBuffer AllocateLoaderBuffer(size_t bytes, bool page_lock,
+                                  std::string* error) {
+  cudaError_t lock_status = cudaSuccess;
+  const UploadBuffer buffer = AllocateUploadBuffer(
+      bytes, page_lock, &PinnedUploadBuffersRefused(),
+      [&lock_status](size_t size) -> PageLockAttempt {
+        int status = kCudaSuccess;
+        const PageLockAttempt attempt = CudaPageLock(
+            size,
+            [](void** data, size_t n) {
+              return static_cast<int>(cudaMallocHost(data, n));
+            },
+            // A refusal is not an error of the load: none is left behind for
+            // the calls after it.
+            [] { static_cast<void>(cudaGetLastError()); }, &status);
+        lock_status = static_cast<cudaError_t>(status);
+        return attempt;
+      },
+      AllocatePageableUploadMemory);
+  if (lock_status != cudaSuccess &&
+      IsCudaPageLockRefusal(static_cast<int>(lock_status))) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+      std::fprintf(stderr,
+                   "[LiteRtNvidiaMoe] WARNING: cudaMallocHost of %zu bytes "
+                   "for a buffer of the loader failed (%s); the loader's "
+                   "buffers are pageable host memory from here on, which "
+                   "makes loading slower\n",
+                   bytes, cudaGetErrorString(lock_status));
+    }
+  }
+  if (buffer.data == nullptr) {
+    if (lock_status != cudaSuccess &&
+        !IsCudaPageLockRefusal(static_cast<int>(lock_status))) {
+      *error = std::string("cudaMallocHost failed: ") +
+               cudaGetErrorString(lock_status);
+    } else {
+      *error = "allocating " + std::to_string(bytes) +
+               " bytes of host memory for a buffer of the loader failed";
+      if (lock_status != cudaSuccess) {
+        *error += std::string(" (cudaMallocHost failed: ") +
+                  cudaGetErrorString(lock_status) + ")";
+      }
+    }
+  }
+  return buffer;
+}
+
+void FreeLoaderBuffer(UploadBuffer* buffer) {
+  FreeUploadBuffer(
+      buffer, [](void* data) { cudaFreeHost(data); }, FreePageableUploadMemory);
+}
+
 // The host-to-device copies of one loading thread, as the weight store
 // uploads (dispatch/weight_store.cc): two page-locked buffers take turns on
 // the thread's own stream, so the next chunk is read or converted while the
-// device copies the last one out. The destructor waits for the copies.
+// device copies the last one out. A buffer the driver does not page-lock is
+// pageable (AllocateLoaderBuffer): its copies may synchronize or stage through
+// driver memory. The destructor waits for the copies.
 class Staging {
  public:
+  explicit Staging(bool page_lock) : page_lock_(page_lock) {}
+
   ~Staging() {
     if (stream_ != nullptr) cudaStreamSynchronize(stream_);
     for (Buffer& buffer : buffers_) {
       if (buffer.copied != nullptr) cudaEventDestroy(buffer.copied);
-      if (buffer.data != nullptr) cudaFreeHost(buffer.data);
+      FreeLoaderBuffer(&buffer.memory);
     }
     if (stream_ != nullptr) cudaStreamDestroy(stream_);
   }
@@ -1010,11 +1117,9 @@ class Staging {
       stream_ = nullptr;
       return nullptr;
     }
-    if (buffer.data == nullptr &&
-        !CudaOk(cudaMallocHost(&buffer.data, kStagingBytes), "cudaMallocHost",
-                error)) {
-      buffer.data = nullptr;
-      return nullptr;
+    if (buffer.memory.data == nullptr) {
+      buffer.memory = AllocateLoaderBuffer(kStagingBytes, page_lock_, error);
+      if (buffer.memory.data == nullptr) return nullptr;
     }
     if (buffer.copied == nullptr &&
         !CudaOk(
@@ -1030,7 +1135,7 @@ class Staging {
         return nullptr;
       }
     }
-    return static_cast<uint8_t*>(buffer.data);
+    return static_cast<uint8_t*>(buffer.memory.data);
   }
 
   // Copies `bytes` of the buffer Next() returned to `target` on the device.
@@ -1041,7 +1146,7 @@ class Staging {
   // The two halves of Send, for a kernel on stream() between them that
   // reads what was copied: the buffer is free once Mark's event has passed.
   bool Copy(void* target, size_t bytes, std::string* error) {
-    return CudaOk(cudaMemcpyAsync(target, buffers_[next_].data, bytes,
+    return CudaOk(cudaMemcpyAsync(target, buffers_[next_].memory.data, bytes,
                                   cudaMemcpyHostToDevice, stream_),
                   "cudaMemcpyAsync", error);
   }
@@ -1065,11 +1170,12 @@ class Staging {
 
  private:
   struct Buffer {
-    void* data = nullptr;
+    UploadBuffer memory;
     cudaEvent_t copied = nullptr;
     bool pending = false;
   };
 
+  const bool page_lock_;
   cudaStream_t stream_ = nullptr;
   std::array<Buffer, 2> buffers_;
   int next_ = 1;
@@ -1079,34 +1185,44 @@ class Staging {
 // thread is done. From the heap it would not go back: the C library keeps a
 // heap per thread and does not trim what a thread has freed, so the megabytes
 // each loading thread converts in stayed resident for the rest of the
-// process, on top of what it holds at its largest.
+// process, on top of what it holds at its largest. Where the driver gives
+// out no page-locked memory it is from the heap all the same
+// (AllocateLoaderBuffer): the load goes on.
 class Scratch {
  public:
-  ~Scratch() {
-    if (data_ != nullptr) cudaFreeHost(data_);
-  }
+  explicit Scratch(bool page_lock) : page_lock_(page_lock) {}
+
+  ~Scratch() { FreeLoaderBuffer(&buffer_); }
 
   // At least `bytes` of memory; what an earlier call returned is gone.
   uint8_t* Get(size_t bytes, std::string* error) {
     if (bytes > bytes_) {
-      if (data_ != nullptr) cudaFreeHost(data_);
+      // Freed the way it was obtained: the block before may be of the other
+      // kind than the one that replaces it.
+      FreeLoaderBuffer(&buffer_);
       bytes_ = 0;
-      if (!CudaOk(cudaMallocHost(&data_, bytes), "cudaMallocHost", error)) {
-        data_ = nullptr;
-        return nullptr;
-      }
+      buffer_ = AllocateLoaderBuffer(bytes, page_lock_, error);
+      if (buffer_.data == nullptr) return nullptr;
       bytes_ = bytes;
     }
-    return static_cast<uint8_t*>(data_);
+    return static_cast<uint8_t*>(buffer_.data);
   }
 
  private:
-  void* data_ = nullptr;
+  const bool page_lock_;
+  UploadBuffer buffer_;
   size_t bytes_ = 0;
 };
 
-// What a loading thread keeps from one arena to the next.
+// What a loading thread keeps from one arena to the next. `page_lock`: its
+// buffers are asked for as page-locked memory (upload_buffer.h).
 struct LoadContext {
+  explicit LoadContext(bool page_lock)
+      : staging(page_lock),
+        file_bytes(page_lock),
+        fractions(page_lock),
+        maxima(page_lock) {}
+
   Staging staging;
   Scratch file_bytes;                  // rows as the file holds them
   Scratch fractions;                   // a piece's compact scales
@@ -2665,6 +2781,8 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   const std::vector<float> half_floats = HalfFloats();
   int device = 0;
   const bool device_known = cudaGetDevice(&device) == cudaSuccess;
+  // Read once for the buffers of the batch's loading threads.
+  const bool pinned_upload_buffers = PinnedUploadBuffersEnabled();
   // A host arena whose page-locked allocation fails (the driver gives out a
   // part of the physical memory only) is loaded into device memory instead,
   // where the device has its bytes free over the headroom: the load-time plan
@@ -2676,6 +2794,51 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   const uint64_t host_budget = MoeHostPinnedBudgetBytes();
   const uint64_t host_bytes_before = registry->host_bytes;
   std::atomic<uint64_t> host_bytes_loaded{0};
+  // The arenas of the batch that took the device fallback and were loaded.
+  // One that fell back and then failed to load is not among them: it gave
+  // the device its bytes back.
+  std::atomic<size_t> device_fallbacks{0};
+  // Page-locks the arena of `load`. Under a simulated limit
+  // (MoeFailHostAllocAfterBytes) one arena at a time, so that the limit is
+  // held against the bytes the arenas before it took; without one, the
+  // allocations are not serialized.
+  const int64_t fail_host_alloc_after = MoeFailHostAllocAfterBytes();
+  std::mutex host_alloc_mutex;
+  const auto allocate_host = [&](ArenaLoad& load) {
+    Arena* arena = load.arena.get();
+    if (fail_host_alloc_after < 0) {
+      if (!AllocateArena(arena, &load.error)) return false;
+      host_bytes_loaded.fetch_add(arena->bytes, std::memory_order_relaxed);
+      return true;
+    }
+    std::lock_guard<std::mutex> lock(host_alloc_mutex);
+    if (MoeHostAllocOverLimit(
+            fail_host_alloc_after,
+            MoePlacementSatAdd(
+                host_bytes_before,
+                host_bytes_loaded.load(std::memory_order_relaxed)),
+            static_cast<uint64_t>(arena->bytes))) {
+      arena->memory = nullptr;
+      load.error = "cudaHostAlloc failed: simulated out of memory";
+      return false;
+    }
+    if (!AllocateArena(arena, &load.error)) return false;
+    host_bytes_loaded.fetch_add(arena->bytes, std::memory_order_relaxed);
+    return true;
+  };
+  // Frees the arena of `load`, which allocate_host page-locked and which
+  // failed to load, and takes its bytes off host_bytes_loaded, both under the
+  // lock of the limit: the arena that is page-locked next is held against
+  // the page-locked memory that is left, and the warnings count that.
+  const auto release_host = [&](ArenaLoad& load) {
+    std::lock_guard<std::mutex> lock(host_alloc_mutex);
+    const uint64_t bytes = load.arena->bytes;
+    load.arena.reset();
+    // Not below zero: nothing else subtracts, and this does under the lock.
+    host_bytes_loaded.fetch_sub(
+        std::min(bytes, host_bytes_loaded.load(std::memory_order_relaxed)),
+        std::memory_order_relaxed);
+  };
   std::mutex fallback_mutex;
   const auto fall_back_to_device = [&](ArenaLoad& load) {
     Arena* arena = load.arena.get();
@@ -2720,21 +2883,21 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
                  "[LiteRtNvidiaMoe] WARNING: experts at offset %llu: %s; "
                  "loading the arena (%.1f MiB) into device memory instead "
                  "(%.1f MiB of the device free before it; %.1f MiB of arenas "
-                 "in pinned host memory, budget %.1f MiB)\n",
+                 "in pinned host memory, budget %.1f MiB)%s\n",
                  static_cast<unsigned long long>(load.source.offsets[0]),
                  load.error.c_str(), arena->bytes / 1048576.0,
                  free_now / 1048576.0,
                  (host_bytes_before +
                   host_bytes_loaded.load(std::memory_order_relaxed)) /
                      1048576.0,
-                 host_budget / 1048576.0);
+                 host_budget / 1048576.0, HostMemoryNote().c_str());
     return true;
   };
   std::atomic<size_t> next{0};
   const auto work = [&](bool helper) {
     // A new thread would otherwise use device 0.
     if (helper && device_known) cudaSetDevice(device);
-    LoadContext context;
+    LoadContext context(pinned_upload_buffers);
     context.half_floats = half_floats.data();
     for (;;) {
       const size_t i = next.fetch_add(1);
@@ -2743,15 +2906,22 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       if (load.arena == nullptr) continue;
       const auto start = std::chrono::steady_clock::now();
       bool allocated = load.arena->on_device;
+      // Whether allocate_host page-locked the arena and counted its bytes in
+      // host_bytes_loaded: not for an arena in device memory, by the plan or
+      // by the fallback, nor for one that got no memory.
+      bool host_charged = false;
+      // Whether the arena took the device fallback: counted in
+      // device_fallbacks once it is loaded.
+      bool device_fallback = false;
       if (!allocated) {
-        if (AllocateArena(load.arena.get(), &load.error)) {
+        if (allocate_host(load)) {
           allocated = true;
-          host_bytes_loaded.fetch_add(load.arena->bytes,
-                                      std::memory_order_relaxed);
+          host_charged = true;
         } else if (host_alloc_fallback) {
           static_cast<void>(cudaGetLastError());
           if (fall_back_to_device(load)) {
             allocated = true;
+            device_fallback = true;
             load.error.clear();
           } else {
             load.error += " (pinned host memory exhausted; no device room)";
@@ -2768,7 +2938,13 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
         // The copies under way still write the arena.
         std::string ignored;
         context.staging.Wait(&ignored);
-        load.arena.reset();
+        if (host_charged) {
+          release_host(load);
+        } else {
+          load.arena.reset();
+        }
+      } else if (device_fallback) {
+        device_fallbacks.fetch_add(1, std::memory_order_relaxed);
       }
       load.seconds = std::chrono::duration<double>(
                          std::chrono::steady_clock::now() - start)
@@ -2779,6 +2955,34 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
   for (int t = 1; t < threads; ++t) helpers.emplace_back(work, true);
   work(false);
   for (std::thread& helper : helpers) helper.join();
+  if (const size_t fallbacks = device_fallbacks.load(std::memory_order_relaxed);
+      fallbacks > 0) {
+    // What the arenas that fell back hold of the device was reserved for what
+    // is allocated after the arenas: say how much of the reserve is gone.
+    size_t free_now = 0;
+    size_t total_now = 0;
+    if (QueryDeviceMemInfo(&free_now, &total_now) == cudaSuccess) {
+      std::fprintf(
+          stderr,
+          "[LiteRtNvidiaMoe] WARNING: %zu of the batch's arenas went to "
+          "device memory after the driver refused page-locked host memory; "
+          "the device has %.1f MiB free, %.1f MiB below the %.1f MiB "
+          "reserved for what is allocated after the arenas%s\n",
+          fallbacks, free_now / 1048576.0,
+          MoeReserveShortfallBytes(static_cast<uint64_t>(free_now),
+                                   effective_reserve) /
+              1048576.0,
+          effective_reserve / 1048576.0, HostMemoryNote().c_str());
+    } else {
+      static_cast<void>(cudaGetLastError());
+      std::fprintf(
+          stderr,
+          "[LiteRtNvidiaMoe] WARNING: %zu of the batch's arenas went to "
+          "device memory after the driver refused page-locked host "
+          "memory%s\n",
+          fallbacks, HostMemoryNote().c_str());
+    }
+  }
   return LoadArenasSummary{threads, plan.free_after, force, manual_mode,
                            has_hint};
 }
@@ -4810,6 +5014,11 @@ void SetMoeFailHostAllocForTest(bool fail) noexcept {
 
 void SetMoeHostPinnedBudgetBytesForTest(int64_t bytes) noexcept {
   g_host_pinned_budget_for_test.store(bytes, std::memory_order_relaxed);
+}
+
+void SetMoeFailHostAllocAfterBytesForTest(int64_t bytes) noexcept {
+  g_fail_host_alloc_after_bytes_for_test.store(bytes,
+                                               std::memory_order_relaxed);
 }
 
 int32_t MoeStageWavesForTest(int32_t rows, int32_t top_k, int32_t experts,

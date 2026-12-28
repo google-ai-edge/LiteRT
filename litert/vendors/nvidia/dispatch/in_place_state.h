@@ -133,6 +133,64 @@ inline SharedOutputDisposition ClassifySharedOutput(
   return SharedOutputDisposition::kStagedFallback;
 }
 
+// ClassifySharedOutput()'s answers for the outputs of one invocation context,
+// kept across steps: an answer depends only on the step's input ranges, the
+// output's marked input and the output's range, and a decode loop asks for the
+// same ones at every step. Addresses are compared, never dereferenced.
+class SharedOutputMemo {
+ public:
+  // Starts a step with these input ranges. Answers computed for other ranges
+  // are forgotten.
+  void BeginStep(const std::vector<std::pair<void*, size_t>>& inputs) {
+    if (inputs_ == inputs) {
+      return;
+    }
+    inputs_ = inputs;
+    for (Entry& entry : entries_) {
+      entry.valid = false;
+    }
+  }
+
+  // ClassifySharedOutput(<this step's inputs>, in_place_input, output, bytes)
+  // for the output at `index`.
+  SharedOutputDisposition Classify(size_t index, int in_place_input,
+                                   const void* output, size_t bytes) {
+    if (index >= entries_.size()) {
+      entries_.resize(index + 1);
+    }
+    Entry& entry = entries_[index];
+    if (entry.valid && entry.in_place_input == in_place_input &&
+        entry.output == output && entry.bytes == bytes) {
+      return entry.disposition;
+    }
+    ++computed_;
+    entry.valid = true;
+    entry.in_place_input = in_place_input;
+    entry.output = output;
+    entry.bytes = bytes;
+    entry.disposition =
+        ClassifySharedOutput(inputs_, in_place_input, output, bytes);
+    return entry.disposition;
+  }
+
+  // Answers computed rather than remembered, for tests.
+  uint64_t computed() const { return computed_; }
+
+ private:
+  // The answer for one output and the arguments it was computed for.
+  struct Entry {
+    bool valid = false;
+    int in_place_input = -1;
+    const void* output = nullptr;
+    size_t bytes = 0;
+    SharedOutputDisposition disposition = SharedOutputDisposition::kNotShared;
+  };
+
+  std::vector<std::pair<void*, size_t>> inputs_;
+  std::vector<Entry> entries_;
+  uint64_t computed_ = 0;
+};
+
 inline std::string FormatStagedStateWarning(std::string_view function_name,
                                             std::string_view output_name,
                                             size_t bytes) {
