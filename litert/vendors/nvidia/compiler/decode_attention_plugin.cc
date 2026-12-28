@@ -70,7 +70,8 @@ constexpr char kValueZeroField[] = "v_zero_point";
 constexpr char kWindowField[] = "window";
 // Not 0: the rows are this many tokens of rows / row_tokens query heads per
 // KV head, run on the tensor-core kernel as one launch for the KV heads that
-// reads each cache once (LiteRtNvidiaLaunchGlobalAttentionHeads).
+// reads each cache once (LiteRtNvidiaLaunchGlobalAttentionHeads, or over INT8
+// caches with value columns LiteRtNvidiaLaunchGlobalAttentionHeadsInt8).
 constexpr char kRowTokensField[] = "row_tokens";
 constexpr char kHasRelBiasField[] = "has_rel_bias";
 constexpr char kHasSinkField[] = "has_sink";
@@ -259,7 +260,7 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
        (new_keys || int8_cache != 0 || row_tokens != 0 ||
         (has_rel_bias && !has_pos) || (window != 0 && !has_pos))) ||
       (!bias_mode && window != 0 && (new_keys || int8_cache == 0)) ||
-      (row_tokens != 0 && (new_keys || int8_cache != 0))) {
+      (row_tokens != 0 && (new_keys || window != 0 || int8_cache == 1))) {
     return false;
   }
   const int num_inputs =
@@ -388,6 +389,14 @@ bool ValidDescriptors(const nvinfer1::PluginTensorDesc* inputs,
     return true;
   }
   if (row_tokens != 0) {
+    if (int8_cache != 0) {
+      // The tokens over INT8 caches with value columns (checked above).
+      return mask.d[3] == k.d[2] &&
+             LiteRtNvidiaGlobalAttentionHeadsInt8Supports(
+                 static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+                 row_tokens, static_cast<int32_t>(mask.d[2]),
+                 static_cast<int32_t>(k.d[2]), static_cast<int32_t>(q.d[3]));
+    }
     return mask.d[3] == k.d[2] &&
            LiteRtNvidiaGlobalAttentionHeadsSupports(
                static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
@@ -645,6 +654,12 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
       return LiteRtNvidiaTiledAttentionWorkspaceBytes(&shape);
     }
     if (row_tokens_ != 0) {
+      if (int8_cache_ != 0) {
+        return LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+            static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
+            row_tokens_, static_cast<int32_t>(inputs[3].max.d[2]),
+            static_cast<int32_t>(k.d[2]), static_cast<int32_t>(q.d[3]));
+      }
       return LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
           static_cast<int32_t>(q.d[1]), static_cast<int32_t>(q.d[2]),
           row_tokens_, static_cast<int32_t>(inputs[3].max.d[2]),
@@ -769,6 +784,14 @@ class DecodeAttentionPlugin final : public nvinfer1::IPluginV3,
           &shape, inputs[0], q_bf16, inputs[1], inputs[2], inputs[4], inputs[5],
           static_cast<const bool*>(inputs[3]), fill_, outputs[0], workspace,
           stream);
+    } else if (int8_cache_ != 0 && row_tokens_ != 0) {
+      // The tokens of every KV head over the quantized caches in one launch,
+      // which reads each cache once.
+      const LiteRtNvidiaInt8CacheParams int8 = Int8Params();
+      status = LiteRtNvidiaLaunchGlobalAttentionHeadsInt8(
+          inputs[0], q_bf16, inputs[1], inputs[2], &int8,
+          static_cast<const bool*>(inputs[3]), mask_rows, row_tokens_, heads,
+          rows, seq, depth, fill_, outputs[0], workspace, stream);
     } else if (UsesTiledInt8Kernel(int8_cache_, window_, q, k, mask)) {
       const LiteRtNvidiaInt8CacheParams int8 = Int8Params();
       const LiteRtNvidiaAttentionShape shape = CacheOnlyShape(q, k, mask);
@@ -1027,8 +1050,15 @@ nvinfer1::IPluginV3* CreateDecodeAttentionPlugin(
       return nullptr;
     }
   }
+  // A launch of tokens takes FP16 caches, or INT8 caches as the model stores
+  // them (value columns) with zero points an INT8 holds, and no window.
   if (row_tokens < 0 ||
-      (row_tokens != 0 && (new_keys || int8_cache != nullptr))) {
+      (row_tokens != 0 &&
+       (new_keys || window != 0 ||
+        (int8_cache != nullptr &&
+         (!int8_cache->value_columns || int8_cache->k_zero_point < -128 ||
+          int8_cache->k_zero_point > 127 || int8_cache->v_zero_point < -128 ||
+          int8_cache->v_zero_point > 127))))) {
     return nullptr;
   }
   return new (std::nothrow)

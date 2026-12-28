@@ -2012,6 +2012,37 @@ Expected<ApplyPluginsResult> ApplyPlugins(
   return result;
 }
 
+Expected<void> CheckFallbackAfterPluginFailure(const ApplyPluginsResult& result,
+                                               bool fail_on_plugin_error,
+                                               bool fallback_copies_model,
+                                               uint64_t model_bytes) {
+  const bool failed =
+      result.model_invalidated ||
+      (result.num_applied_plugins == 0 && !result.error_message.empty());
+  if (!failed) {
+    return {};
+  }
+  if (fail_on_plugin_error) {
+    return Unexpected(
+        kLiteRtStatusErrorCompilation,
+        absl::StrCat("Compiler plugin failed: ", result.error_message,
+                     ". The model is not run without compiler plugins: "
+                     "fail_on_compiler_plugin_error is set. The plugin's log "
+                     "has the details."));
+  }
+  if (fallback_copies_model &&
+      model_bytes > kMaxModelBytesCopiedAfterPluginFailure) {
+    return Unexpected(
+        kLiteRtStatusErrorCompilation,
+        absl::StrCat("Compiler plugin failed: ", result.error_message,
+                     ". The model is not run without compiler plugins: that "
+                     "needs a copy of its ",
+                     model_bytes,
+                     " bytes in memory. The plugin's log has the details."));
+  }
+  return {};
+}
+
 Expected<LiteRtCompilerOptionsT> CompilerPlugin::CompilerOptions() const {
   LiteRtCompilerOptionsT result;
   if (options_ == nullptr) {

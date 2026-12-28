@@ -15,7 +15,7 @@
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
-load("//litert/build_common:litert_build_defs.bzl", "litert_dynamic_lib")
+load("//litert/build_common:litert_build_defs.bzl", "if_google", "litert_dynamic_lib")
 load("//third_party/nvidia_cuda:build_defs.bzl", "cuda_library")
 
 package(
@@ -1281,6 +1281,41 @@ cc_test(
     ],
 )
 
+# Dense odml.sdpa_transposed with a float query over INT8 per-tensor KV caches:
+# pure host predicates over the graph and kernel shapes, without TensorRT.
+cc_library(
+    name = "int8_cache_sdpa",
+    hdrs = ["int8_cache_sdpa.h"],
+    deps = [
+        ":cache_extension",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_compiler_context_header",
+        "//litert/cc:litert_element_type",
+        "//litert/compiler/cc:litert_model",
+        "//litert/compiler/cc:litert_op_options",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "int8_cache_sdpa_test",
+    srcs = ["int8_cache_sdpa_test.cc"],
+    deps = [
+        ":cache_extension",
+        ":int8_cache_sdpa",
+        ":quant_attention_test_graph",
+        "//litert/c:litert_model_types",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers",
+    ],
+)
+
 # Pure-host contract for carved (odml.factorized_mlp) and exported
 # (odml.blocked_ffw, odml.block_ffw) factorized-MLP composites, without
 # TensorRT or CUDA.
@@ -1438,6 +1473,7 @@ cc_library(
         ":moe_ext_encoding",
         ":moe_placement",
         ":moe_scale_blocks",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@local_cuda//:cuda_headers",
@@ -1462,6 +1498,7 @@ cc_test(
     }),
     deps = [
         ":moe_plugin",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@com_google_googletest//:gtest_main",
@@ -1857,6 +1894,22 @@ cc_test(
     srcs = ["aux_stream_policy_test.cc"],
     deps = [
         ":aux_stream_policy",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# What a compilation's weight store needs of the process, and what the plugin
+# reports when a graph with "moe" ops is partitioned without it.
+cc_library(
+    name = "weight_store_policy",
+    hdrs = ["weight_store_policy.h"],
+)
+
+cc_test(
+    name = "weight_store_policy_test",
+    srcs = ["weight_store_policy_test.cc"],
+    deps = [
+        ":weight_store_policy",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -2297,6 +2350,7 @@ cc_library(
         ":grouped_prefill_attention",
         ":hc_inject_norm_match",
         ":hyper_connection_plugin",
+        ":int8_cache_sdpa",
         ":int8_cache_write_plugin",
         ":int8_swiglu_match",
         ":kronecker_rotation_plugin",
@@ -2514,6 +2568,7 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":int8_cache_sdpa",
         ":moe_plugin",
         ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
@@ -2586,10 +2641,16 @@ cc_test(
     # the rollback the switch keeps (read once per process, hence a target).
     # The define gives the test its expectation; a filter that selects no
     # test fails.
-    args = [
-        "--gtest_fail_if_no_test_selected",
-        "--gtest_filter=TensorRtGraphBuilderTest.CudaGemmReadsThePrefillPositions",
-    ],
+    args = if_google(
+        [
+            "--gunit_fail_if_no_test_selected",
+            "--gunit_filter=TensorRtGraphBuilderTest.CudaGemmReadsThePrefillPositions",
+        ],
+        [
+            "--gtest_fail_if_no_test_selected",
+            "--gtest_filter=TensorRtGraphBuilderTest.CudaGemmReadsThePrefillPositions",
+        ],
+    ),
     env = {
         "LITERT_NVIDIA_GEMM_INT8_REAL_ROWS": "0",
         "LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS": "bf16",
@@ -2609,6 +2670,7 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":int8_cache_sdpa",
         ":moe_plugin",
         ":quant_attention_test_graph",
         ":tensorrt_graph_builder",
@@ -2755,6 +2817,7 @@ litert_dynamic_lib(
         ":decomposition_source",
         ":diffusion_lowering",
         ":hat_weights",
+        ":moe_ext_op",
         ":partition_filter",
         ":patch_embedding",
         ":product_groups",
@@ -2767,6 +2830,7 @@ litert_dynamic_lib(
         ":vision_pooling_ops",
         ":weight_holder_calibration",
         ":weight_store_builder",
+        ":weight_store_policy",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings:string_view",

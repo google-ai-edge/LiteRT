@@ -73,6 +73,23 @@ cc_test(
     ],
 )
 
+# The order in which a prefill attention launch starts its blocks of query
+# rows: host arithmetic the kernels and their launches share, zero CUDA
+# dependency.
+cc_library(
+    name = "lpt_block_order",
+    hdrs = ["lpt_block_order.h"],
+)
+
+cc_test(
+    name = "lpt_block_order_test",
+    srcs = ["lpt_block_order_test.cc"],
+    deps = [
+        ":lpt_block_order",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
@@ -143,6 +160,7 @@ cuda_library(
     tags = ["manual"],
     deps = [
         ":decode_attention_tc128_policy",
+        ":lpt_block_order",
         ":rotated_linear_prologue_limits",
         ":subbyte_gemm_scale_blocks",
         "@local_cuda//:cuda_runtime",
@@ -877,6 +895,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":lpt_block_order",
         ":qsa_select_plan",
         "@local_cuda//:cuda_runtime",
     ],

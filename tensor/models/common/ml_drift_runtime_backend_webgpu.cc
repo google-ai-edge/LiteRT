@@ -3122,12 +3122,15 @@ absl::StatusOr<std::unique_ptr<ForwardPass>> CompileMlDriftWebGpuLayoutPass(
                               &state->recurrent_states[l]));
           }
         } else {
+          // Leave `conv_state_<l>` on an internal output tensor (matching
+          // `seq_len > 1`) and copy it back in `EncodeStateOutputs`. Aliasing
+          // it to `conv_state_in_<l>` introduces write-after-read hazards when
+          // `conv_state_<l>` is written before a consumer reads
+          // `conv_state_in_<l>` (e.g. decomposed state outputs scheduled
+          // before `logits`), and inter-workgroup data races when sibling
+          // workgroups share a key head in a fused decode conv kernel.
           LRT_TENSOR_RETURN_IF_ERROR(bind_external(
               absl::StrCat("conv_state_in_", l), &state->conv_states[l]));
-          if (graph.seq_len == 1) {
-            LRT_TENSOR_RETURN_IF_ERROR(bind_external(
-                absl::StrCat("conv_state_", l), &state->conv_states[l]));
-          }
           if (spec.kind == LayerStateKind::kConvRecurrent) {
             LRT_TENSOR_RETURN_IF_ERROR(
                 bind_external(absl::StrCat("recurrent_state_in_", l),
