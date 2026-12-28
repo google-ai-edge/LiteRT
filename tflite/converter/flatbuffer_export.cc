@@ -4485,9 +4485,14 @@ std::optional<BufferOffset<tflite::SubGraph>> Translator::BuildSubGraph(
       continue;
     }
 
-    // Skip constant ops whose only uses are streaming casts to f32. Their data
-    // will be converted directly into f32 during the export of the cast ops.
-    if (IsConst(&inst) && AllUsersAreStreamingCasts(&inst)) continue;
+    // Skip unused constant ops (e.g., dead constants left in the parent
+    // subgraph after WhileOutlinePass clones them into loop regions) and
+    // constant ops whose only uses are streaming casts to f32 (whose data will
+    // be converted directly into f32 during export of the cast ops).
+    if (IsConst(&inst) &&
+        (inst.use_empty() || AllUsersAreStreamingCasts(&inst))) {
+      continue;
+    }
 
     std::vector<int32_t> intermediates;
     // Build intermediate tensors for tfl.lstm and insert these tensors into
