@@ -15,11 +15,16 @@ limitations under the License.
 
 #include "tensor/models/common/text_decoder_cli.h"
 
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>  // NOLINT(build/c++17)
 #include <fstream>
 #include <ios>
 #include <iostream>
 #include <string>
+#include <system_error>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -27,8 +32,10 @@ limitations under the License.
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -93,6 +100,10 @@ ABSL_FLAG(int, benchmark_runs, 1,
 ABSL_FLAG(std::string, benchmark_json_output, "",
           "Optional file path to append the JSONL RunRecord when --benchmark "
           "is set.");
+ABSL_FLAG(
+    std::string, performance_report, "",
+    "Optional new file for one JSON performance report (must not exist). "
+    "Works with generation and --benchmark; excludes text and token IDs.");
 // Aliases used by the shared LiteRT benchmark / audit harness
 // (third_party/odml/litert/agent/scripts); when > 0 they override
 // --prefill_tokens, --max_new_tokens and --benchmark_runs respectively.
@@ -153,6 +164,25 @@ absl::StatusOr<TextDecoderCliFlags> ReadTextDecoderCliFlags() {
                          ? absl::GetFlag(FLAGS_num_iterations)
                          : absl::GetFlag(FLAGS_benchmark_runs);
   f.benchmark_json_output = absl::GetFlag(FLAGS_benchmark_json_output);
+  f.performance_report = absl::GetFlag(FLAGS_performance_report);
+  if (!f.performance_report.empty() &&
+      (absl::StrContains(f.performance_report, '\0') ||
+       f.performance_report == f.benchmark_json_output ||
+       f.performance_report == f.weight_cache_path ||
+       f.performance_report == f.gguf_path ||
+       f.performance_report == f.model_dir)) {
+    return absl::InvalidArgumentError(
+        "--performance_report needs a distinct output path");
+  }
+  if (!f.performance_report.empty()) {
+    std::error_code ec;
+    const auto status =
+        std::filesystem::symlink_status(f.performance_report, ec);
+    if (!ec && status.type() != std::filesystem::file_type::not_found) {
+      return absl::AlreadyExistsError(
+          "--performance_report path already exists");
+    }
+  }
   f.benchmark_natural_prompt = absl::GetFlag(FLAGS_benchmark_natural_prompt);
   f.low_memory = absl::GetFlag(FLAGS_low_memory);
   f.int8_head = absl::GetFlag(FLAGS_int8_head);
@@ -181,8 +211,80 @@ absl::StatusOr<TextDecoderCliFlags> ReadTextDecoderCliFlags() {
   return f;
 }
 
+namespace {
+
+struct RunTimings {
+  bool warmup;
+  int num_runs;
+  int prefill_tokens;
+  int decode_steps;
+  ErasedTextDecoderRuntime::CompileTimes compile;
+  double prefill_ms;
+  double decode_ms_per_token;
+  int64_t peak_rss_bytes;
+};
+
+// A standalone, content-free report. Never splice user-provided flags, the
+// generated tokens, or the legacy harness record into the document.
+absl::Status WritePerformanceReport(const TextDecoderCliFlags& flags,
+                                    const ErasedTextDecoderRuntime& runtime,
+                                    const RunTimings& t) {
+  const auto number = [](double v) -> std::string {
+    return v > 0 && std::isfinite(v) ? absl::StrCat(v) : "null";
+  };
+  const absl::string_view backend = runtime.backend_name;
+  const bool known = backend == "xnnpack" || backend == "ynnpack" ||
+                     backend == "ml_drift" || backend == "ml_drift_webgpu";
+  std::string json = absl::StrCat(
+      R"({"schema_version":1,"backend":)",
+      known ? absl::StrCat("\"", backend, "\"") : "null", ",\"mode\":\"",
+      flags.benchmark ? "benchmark" : "generation", "\",\"warmup\":",
+      t.warmup ? "true" : "false", ",\"timing_scope\":\"",
+      flags.benchmark ? "execution_median" : "wall_time_decode_mean",
+      "\",\"num_runs\":", t.num_runs, R"(,"max_seq_len":)", runtime.max_seq_len,
+      R"(,"prefill_tokens":)", t.prefill_tokens, R"(,"decode_steps":)",
+      t.decode_steps, R"(,"initialization_ms":)",
+      number(runtime.initialization_ms), R"(,"prefill_compile_ms":)",
+      number(t.compile.prefill_ms), R"(,"decode_compile_ms":)",
+      number(t.compile.decode_ms), R"(,"prefill_ms":)", number(t.prefill_ms),
+      R"(,"ttft_ms":)", number(t.prefill_ms), R"(,"prefill_tok_per_s":)",
+      number(t.prefill_ms > 0 ? 1000.0 * t.prefill_tokens / t.prefill_ms : 0),
+      R"(,"decode_ms_per_token":)", number(t.decode_ms_per_token),
+      R"(,"decode_tok_per_s":)",
+      number(t.decode_ms_per_token > 0 ? 1000.0 / t.decode_ms_per_token : 0),
+      R"(,"peak_rss_bytes":)",
+      t.peak_rss_bytes > 0 ? absl::StrCat(t.peak_rss_bytes) : "null",
+      R"(,"passes":[)");
+  bool first = true;
+  for (const auto& pass : runtime.performance_passes()) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(const std::string snapshot, pass.ToJson());
+    absl::StrAppend(&json, first ? "" : ",", snapshot);
+    first = false;
+  }
+  absl::StrAppend(&json, "]}\n");
+  // Exclusive creation also protects checkpoint and cache files when the
+  // caller refers to them through an alias rather than the original path.
+  std::FILE* out = std::fopen(flags.performance_report.c_str(), "wbx");
+  if (out == nullptr) {
+    return absl::ErrnoToStatus(errno, "Failed to create --performance_report");
+  }
+  const auto written = std::fwrite(json.data(), 1, json.size(), out);
+  int err = written != json.size() ? errno : 0;
+  if (std::fclose(out) != 0 && err == 0) err = errno;
+  if (written != json.size() || err != 0) {
+    std::remove(flags.performance_report.c_str());
+    return err != 0
+               ? absl::ErrnoToStatus(err, "Failed to write --performance_report")
+               : absl::DataLossError("Failed to write --performance_report");
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
 absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
                                      const ErasedTextDecoderRuntime& runtime) {
+  const bool reporting = !flags.performance_report.empty();
   auto prompt_text = [&] {
     return flags.raw ? flags.prompt : runtime.format_user_turn(flags.prompt);
   };
@@ -225,6 +327,18 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
       }
       out << metrics.ToJsonLine() << "\n";
     }
+    if (reporting) {
+      return WritePerformanceReport(
+          flags, runtime,
+          {.warmup = flags.warmup || !flags.low_memory,
+           .num_runs = metrics.num_runs,
+           .prefill_tokens = metrics.prefill_tokens,
+           .decode_steps = metrics.decode_steps,
+           .compile = {metrics.prefill_compile_ms, metrics.decode_compile_ms},
+           .prefill_ms = metrics.prefill_median_ms,
+           .decode_ms_per_token = metrics.decode_median_ms_per_tok,
+           .peak_rss_bytes = metrics.peak_rss_bytes});
+    }
     return absl::OkStatus();
   }
 
@@ -241,15 +355,20 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
   std::cout << "Prompt (" << prompt.size() << " tokens): " << text << "\n"
             << "Token ids: " << absl::StrJoin(prompt, " ") << "\n";
 
+  ErasedTextDecoderRuntime::CompileTimes compile;
   const bool warmup = flags.warmup && !flags.low_memory;
   if (warmup) {
     const absl::Time warmup_start = absl::Now();
     LRT_TENSOR_ASSIGN_OR_RETURN(int warmup_tok,
                                 runtime.prefill_next_token(prompt));
+    if (reporting) compile = runtime.compile_times();
     if (runtime.position() < runtime.max_seq_len) {
       LRT_TENSOR_ASSIGN_OR_RETURN(warmup_tok,
                                   runtime.decode_next_token(warmup_tok));
       (void)warmup_tok;
+      if (reporting && compile.decode_ms == 0) {
+        compile.decode_ms = runtime.compile_times().decode_ms;
+      }
     }
     std::cout << "Warmup (compile + 1 prefill + 1 decode): "
               << absl::Now() - warmup_start << "\n";
@@ -270,6 +389,7 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
         absl::MakeConstSpan(prefill_logits).last(runtime.vocab_size), history);
   }
   const absl::Duration prefill_time = absl::Now() - prefill_start;
+  if (reporting && !warmup) compile = runtime.compile_times();
 
   std::vector<int> generated;
   absl::Duration decode_time;
@@ -294,7 +414,12 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
     }
     const absl::Duration step_dur = absl::Now() - step_start;
     decode_time += step_dur;
-    if (step == 0) step0_time = step_dur;
+    if (step == 0) {
+      step0_time = step_dur;
+      if (reporting && compile.decode_ms == 0) {
+        compile.decode_ms = runtime.compile_times().decode_ms;
+      }
+    }
     ++step;
   }
   LRT_TENSOR_ASSIGN_OR_RETURN(const std::string answer,
@@ -331,6 +456,19 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
                 << absl::ToDoubleMilliseconds(steady_time) / steady_steps
                 << " ms/token)\n";
     }
+  }
+  if (reporting) {
+    return WritePerformanceReport(
+        flags, runtime,
+        {.warmup = warmup,
+         .num_runs = 1,
+         .prefill_tokens = static_cast<int>(prompt.size()),
+         .decode_steps = step,
+         .compile = compile,
+         .prefill_ms = absl::ToDoubleMilliseconds(prefill_time),
+         .decode_ms_per_token =
+             step > 0 ? absl::ToDoubleMilliseconds(decode_time) / step : 0,
+         .peak_rss_bytes = runtime_internal::GetPeakRssBytes()});
   }
   return absl::OkStatus();
 }

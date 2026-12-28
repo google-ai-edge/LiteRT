@@ -1154,6 +1154,7 @@ struct MlDriftDeviceState {
   bool env_initialized = false;
   ml_drift::CalculationsPrecision precision =
       ml_drift::CalculationsPrecision::kF32;
+  bool performance_reporting = false;
   bool allow_8bit_convs = false;
   bool convert_weights_on_gpu = false;
   bool prefer_performance_cores = true;
@@ -2587,6 +2588,10 @@ class MlDriftLayoutForwardPass : public ForwardPass {
         has_bound_device_state_(has_bound_device_state),
         in_graph_kv_writes_(std::move(in_graph_kv_writes)) {}
 
+  std::string PerformanceReportJson() const override {
+    return runner_->CollectedPerformanceReportJson();
+  }
+
   absl::Status InitPointers() {
     if (const char* env = std::getenv("LRT_KV_COPY_KERNEL"); env != nullptr) {
       kv_copy_kernel_ = std::string_view(env) != "0";
@@ -3425,6 +3430,10 @@ std::shared_ptr<MlDriftDeviceState> CreateMlDriftDeviceState(
   return state;
 }
 
+void SetMlDriftPerformanceReporting(MlDriftDeviceState& state, bool enabled) {
+  state.performance_reporting = enabled;
+}
+
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI
 absl::Status CheckMlDriftAvailable() {
   const absl::Status status = ml_drift::cl::LoadOpenCL();
@@ -3650,6 +3659,9 @@ absl::StatusOr<std::unique_ptr<ForwardPass>> CompileMlDriftLayoutPass(
       std::move(runner_inputs), std::move(runner_outputs), state->precision,
       &state->env, &state->shared_weights, state->allow_8bit_convs);
   runner->SetConvertWeightsOnGpu(state->convert_weights_on_gpu);
+  if (state->performance_reporting) {
+    runner->EnablePerformanceReporting();
+  }
   const absl::Time prepare_start = absl::Now();
   const size_t programs_before =
       state->env.program_cache() != nullptr

@@ -74,6 +74,32 @@ using ::testing::Pointwise;
 using Runtime = TextDecoderRuntime<LocalGlobalTestTraits>;
 using MlDriftBackend = MlDriftRuntimeBackend<LocalGlobalTestTraits>;
 
+TEST(LocalGlobalAttentionMlDriftTest, ReportsPassesWithoutAdvancingDecode) {
+  if (absl::Status s = MlDriftBackend::CheckAvailable(); !s.ok()) {
+    GTEST_SKIP() << s.message();
+  }
+  const LocalGlobalTestConfig config;
+  ASSERT_OK_AND_ASSIGN(
+      auto runtime,
+      Runtime::CreateSynthetic(
+          config, {.max_seq_len = 8, .enable_performance_reporting = true},
+          std::make_unique<MlDriftBackend>()));
+  ASSERT_OK(runtime->Prefill({1, 4}).status());
+  ASSERT_OK(runtime->Decode(2).status());
+  const auto reports = runtime->PerformancePasses();
+  ASSERT_EQ(reports.size(), 2);
+  EXPECT_EQ(reports[0].phase, PassPerformanceReport::Phase::kPrefill);
+  EXPECT_EQ(reports[1].phase, PassPerformanceReport::Phase::kDecode);
+  EXPECT_THAT(reports[0].json, ::testing::HasSubstr(R"("sdpa":{)"));
+  EXPECT_THAT(reports[1].json, ::testing::HasSubstr(R"("decode_)"));
+  EXPECT_THAT(reports[1].json, ::testing::HasSubstr(R"("execution":null)"));
+  EXPECT_EQ(runtime->position(), 3);
+  ASSERT_OK_AND_ASSIGN(const auto next, runtime->Decode(7));
+  ASSERT_OK_AND_ASSIGN(const auto full, runtime->Prefill({1, 4, 2, 7}));
+  EXPECT_THAT(next, Pointwise(FloatNear(1e-4f), absl::MakeConstSpan(full).last(
+                                                    config.vocab_size)));
+}
+
 TEST(LocalGlobalAttentionMlDriftTest, DecodePastTheLocalWindowMatchesPrefill) {
   if (absl::Status s = MlDriftBackend::CheckAvailable(); !s.ok()) {
     GTEST_SKIP() << s.message();

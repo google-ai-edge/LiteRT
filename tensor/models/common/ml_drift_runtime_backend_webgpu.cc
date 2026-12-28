@@ -1287,6 +1287,7 @@ struct MlDriftWebGpuDeviceState {
   // Declared first so that it is destroyed after every tensor below.
   MlDriftWebGpuEnvironment env;
   bool env_initialized = false;
+  bool performance_reporting = false;
   ml_drift::CalculationsPrecision precision =
       ml_drift::CalculationsPrecision::kF32;
   bool allow_8bit_convs = false;
@@ -2018,6 +2019,10 @@ class MlDriftWebGpuLayoutForwardPass : public ForwardPass {
         runner_(std::move(runner)),
         has_bound_device_state_(has_bound_device_state),
         in_graph_kv_writes_(std::move(in_graph_kv_writes)) {}
+
+  std::string PerformanceReportJson() const override {
+    return runner_->CollectedPerformanceReportJson();
+  }
 
   ~MlDriftWebGpuLayoutForwardPass() override {
     if (absl::Status s = DrainDeferredSteps(); !s.ok()) {
@@ -2949,6 +2954,11 @@ std::shared_ptr<MlDriftWebGpuDeviceState> CreateMlDriftWebGpuDeviceState(
   return state;
 }
 
+void SetMlDriftWebGpuPerformanceReporting(MlDriftWebGpuDeviceState& state,
+                                         bool enabled) {
+  state.performance_reporting = enabled;
+}
+
 absl::Status CheckMlDriftWebGpuAvailable() {
   static const absl::Status* const kStatus = [] {
     // Creating the instance and requesting an adapter is cheap compared to a
@@ -3056,6 +3066,9 @@ absl::StatusOr<std::unique_ptr<ForwardPass>> CompileMlDriftWebGpuLayoutPass(
   auto runner = std::make_unique<WebGpuRunner>(
       std::move(runner_inputs), std::move(runner_outputs), state->precision,
       &state->env, &state->shared_weights, state->allow_8bit_convs);
+  if (state->performance_reporting) {
+    runner->EnablePerformanceReporting();
+  }
   const absl::Time prepare_start = absl::Now();
   LRT_TENSOR_RETURN_IF_ERROR(runner->Prepare());
   const absl::Duration prepare_time = absl::Now() - prepare_start;

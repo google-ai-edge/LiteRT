@@ -78,6 +78,7 @@ limitations under the License.
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/examples/gguf/gguf_loader.h"
+#include "tensor/examples/utils/minijson.h"
 #include "tensor/examples/utils/safetensor_loader.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/models/common/decoder_forward_pass.h"
@@ -138,6 +139,26 @@ absl::StatusOr<TensorHandle> QuantizeRowsToInt8(absl::string_view name,
        .shape = {rows, cols},
        .buffer = std::vector<float>(matrix.begin(), matrix.end())});
   return QuantizeTensorToInt8Channel(name, src);
+}
+
+absl::StatusOr<std::string> PassPerformanceReport::ToJson() const {
+  if (!json.empty()) {
+    // Backend serializers must supply exactly one object. Do not emit an
+    // invalid document or include the offending payload in the error.
+    const char* cursor = json.c_str();
+    minijson::value value;
+    if (minijson::parse(cursor, value) != minijson::no_error ||
+        !value.is<minijson::object>() ||
+        !absl::StripAsciiWhitespace(
+             absl::string_view(json).substr(cursor - json.c_str()))
+             .empty()) {
+      return absl::InternalError("Invalid backend performance report JSON");
+    }
+  }
+  return absl::StrCat(R"({"phase":")",
+                      phase == Phase::kPrefill ? "prefill" : "decode",
+                      R"(","seq_len":)", seq_len, R"(,"cache_len":)", cache_len,
+                      R"(,"report":)", json.empty() ? "null" : json, "}");
 }
 
 std::string MemorySnapshot::ToJson() const {

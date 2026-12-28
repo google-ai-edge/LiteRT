@@ -46,6 +46,8 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/time/clock.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/models/common/sampler.h"
 #include "tensor/models/common/text_decoder_runtime.h"
@@ -74,6 +76,7 @@ struct TextDecoderCliFlags {
   bool benchmark = false;
   int benchmark_runs = 1;
   std::string benchmark_json_output;
+  std::string performance_report;
   bool benchmark_natural_prompt = false;
   bool low_memory = false;
   WeightQuantization weight_quantization = WeightQuantization::kNone;
@@ -82,13 +85,15 @@ struct TextDecoderCliFlags {
   SamplingOptions sampling;
 
   RuntimeOptions ToRuntimeOptions() const {
-    return RuntimeOptions{.model_dir = model_dir,
-                          .gguf_path = gguf_path,
-                          .max_seq_len = max_seq_len,
-                          .prefill_chunk_size = prefill_chunk_size,
-                          .release_prefill_pass_after_run = low_memory,
-                          .weight_quantization = weight_quantization,
-                          .quantize_tied_head = int8_head};
+    return RuntimeOptions{
+        .model_dir = model_dir,
+        .gguf_path = gguf_path,
+        .max_seq_len = max_seq_len,
+        .prefill_chunk_size = prefill_chunk_size,
+        .release_prefill_pass_after_run = low_memory,
+        .weight_quantization = weight_quantization,
+        .quantize_tied_head = int8_head,
+        .enable_performance_reporting = !performance_report.empty()};
   }
 };
 
@@ -118,6 +123,14 @@ struct ErasedTextDecoderRuntime {
   absl::FunctionRef<absl::StatusOr<int>(int)> decode_next_token;
   absl::FunctionRef<absl::StatusOr<BenchmarkMetrics>(const BenchmarkOptions&)>
       benchmark;
+  struct CompileTimes {
+    double prefill_ms = 0;
+    double decode_ms = 0;
+  };
+  absl::string_view backend_name;
+  double initialization_ms;
+  absl::FunctionRef<CompileTimes()> compile_times;
+  absl::FunctionRef<std::vector<PassPerformanceReport>()> performance_passes;
 };
 
 absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
@@ -140,6 +153,8 @@ absl::Status RunTextDecoderCli(
     SyntheticConfigFactory<Runtime> make_synthetic_config) {
   LRT_TENSOR_ASSIGN_OR_RETURN(const TextDecoderCliFlags flags,
                               ReadTextDecoderCliFlags());
+  const bool reporting = !flags.performance_report.empty();
+  const absl::Time start = reporting ? absl::Now() : absl::Time();
   LRT_TENSOR_ASSIGN_OR_RETURN(
       std::unique_ptr<typename Runtime::Backend> backend, make_backend(flags));
   const RuntimeOptions runtime_options = flags.ToRuntimeOptions();
@@ -185,6 +200,13 @@ absl::Status RunTextDecoderCli(
     return runtime->Benchmark(opts);
   };
 
+  auto compile_times = [&] {
+    return ErasedTextDecoderRuntime::CompileTimes{
+        absl::ToDoubleMilliseconds(runtime->last_prefill_compile_duration()),
+        absl::ToDoubleMilliseconds(runtime->last_decode_compile_duration())};
+  };
+  auto performance_passes = [&] { return runtime->PerformancePasses(); };
+
   const ErasedTextDecoderRuntime erased{
       .max_seq_len = runtime->max_seq_len(),
       .vocab_size = runtime->layout().vocab_size,
@@ -198,6 +220,11 @@ absl::Status RunTextDecoderCli(
       .decode = decode,
       .decode_next_token = decode_next_token,
       .benchmark = benchmark,
+      .backend_name = runtime->backend_name(),
+      .initialization_ms =
+          reporting ? absl::ToDoubleMilliseconds(absl::Now() - start) : 0,
+      .compile_times = compile_times,
+      .performance_passes = performance_passes,
   };
   return RunTextDecoderCliErased(flags, erased);
 }

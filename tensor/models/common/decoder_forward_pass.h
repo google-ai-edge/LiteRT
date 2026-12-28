@@ -494,6 +494,11 @@ class ForwardPass {
   virtual ~ForwardPass() = default;
   virtual absl::StatusOr<ForwardOutputs> Run(const ForwardInputs& inputs) = 0;
 
+  // Snapshot of this compiled pass, without replaying work. Return a single
+  // JSON object with no input text, token IDs or paths, or empty if
+  // unavailable.
+  virtual std::string PerformanceReportJson() const { return {}; }
+
   // True when the pass supports the deferred steps below.
   virtual bool SupportsDeferredSteps() const { return false; }
   // Enqueues a step of one token at `inputs.start_pos` that samples its greedy
@@ -577,6 +582,10 @@ class RuntimeBackend {
  public:
   virtual ~RuntimeBackend() = default;
   virtual absl::string_view Name() const = 0;
+
+  // Opt in before compiling any passes. Unsupported backends need not collect
+  // additional data: the CLI still reports host measurements.
+  virtual void SetPerformanceReporting(bool /*enabled*/) {}
   // True when the backend keeps the per-layer sequence state on device across
   // `Prefill` and `Decode` with zero host <-> device copies.
   virtual bool SupportsDeviceState() const { return false; }

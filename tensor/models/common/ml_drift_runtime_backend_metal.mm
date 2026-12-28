@@ -1761,6 +1761,7 @@ struct MlDriftDeviceState {
       ml_drift::CalculationsPrecision::kF32;
   int max_seq_len = 0;
   int num_layers = 0;
+  bool performance_reporting = false;
   bool allow_8bit_convs = false;
   // Latched once per `MlDriftDeviceState` so `MaybeOpenWeightCache()` and every
   // `MetalRunner` agree even if iOS available memory changes between calls.
@@ -2751,6 +2752,10 @@ class MlDriftLayoutForwardPass : public ForwardPass {
       steps_ = {};
       runner_.reset();
     }
+  }
+
+  std::string PerformanceReportJson() const override {
+    return runner_->CollectedPerformanceReportJson();
   }
 
   absl::Status InitPointers() {
@@ -3787,6 +3792,10 @@ std::shared_ptr<MlDriftDeviceState> CreateMlDriftDeviceState(
   return state;
 }
 
+void SetMlDriftPerformanceReporting(MlDriftDeviceState& state, bool enabled) {
+  state.performance_reporting = enabled;
+}
+
 absl::Status CheckMlDriftAvailable() {
   static const bool kHasMetalDevice = [] {
     @autoreleasepool {
@@ -4137,6 +4146,9 @@ absl::StatusOr<std::unique_ptr<PreparedMlDriftPass>> PrepareMlDriftLayoutPass(
     auto runner = std::make_unique<MetalRunner>(std::move(runner_inputs), std::move(runner_outputs),
                                                 state->precision, &state->env,
                                                 &state->shared_weights, state->Use8BitConvs());
+    if (state->performance_reporting) {
+      runner->EnablePerformanceReporting();
+    }
     const absl::Time prepare_start = absl::Now();
     LRT_TENSOR_RETURN_IF_ERROR(runner->Prepare());
     const absl::Duration prepare_time = absl::Now() - prepare_start;

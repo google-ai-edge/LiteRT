@@ -70,6 +70,8 @@ std::shared_ptr<MlDriftWebGpuDeviceState> CreateMlDriftWebGpuDeviceState(
   return std::make_shared<MlDriftWebGpuDeviceState>();
 }
 
+void SetMlDriftWebGpuPerformanceReporting(MlDriftWebGpuDeviceState&, bool) {}
+
 absl::Status CheckMlDriftWebGpuAvailable() { return NotCompiledIn(); }
 
 absl::Status ResetMlDriftWebGpuDeviceState(const DecoderLayout& layout,

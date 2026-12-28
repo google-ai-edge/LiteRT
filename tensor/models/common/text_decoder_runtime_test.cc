@@ -38,6 +38,9 @@ limitations under the License.
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/cleanup/cleanup.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/flags/declare.h"  // from @com_google_absl
+#include "absl/flags/flag.h"  // from @com_google_absl
+#include "absl/flags/reflection.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -50,11 +53,13 @@ limitations under the License.
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
+#include "tensor/examples/utils/minijson.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/internal/type_id.h"
 #include "tensor/models/common/decoder_forward_pass.h"
 #include "tensor/models/common/sampler.h"
 #include "tensor/models/common/testing/test_file_util.h"
+#include "tensor/models/common/text_decoder_cli.h"
 #include "tensor/models/common/tflite_weight_source.h"
 #include "tensor/models/common/weight_hooks.h"
 #include "tensor/models/common/weight_map.h"
@@ -65,6 +70,14 @@ limitations under the License.
 #if defined(LITERT_TENSOR_ENABLE_TOKENIZERS_CPP)
 #include "include/tokenizers_cpp.h"  // from @tokenizers_cpp
 #endif
+
+ABSL_DECLARE_FLAG(bool, benchmark);
+ABSL_DECLARE_FLAG(bool, low_memory);
+ABSL_DECLARE_FLAG(int, max_new_tokens);
+ABSL_DECLARE_FLAG(std::string, performance_report);
+ABSL_DECLARE_FLAG(std::string, prompt);
+ABSL_DECLARE_FLAG(std::string, synthetic);
+ABSL_DECLARE_FLAG(bool, warmup);
 
 namespace litert::tensor::models::common::runtime_internal {
 namespace {
@@ -675,6 +688,9 @@ struct FakePipelinedTraits {
 };
 
 struct FakeDeferredControl {
+  bool reporting = false;
+  std::string report_json;
+  int run_calls = 0;
   bool supports_deferred = true;
   int max_deferred_top_k = 8;
   int fail_wait_on_call = -1;
@@ -716,7 +732,12 @@ class FakeDeferredForwardPass : public ForwardPass {
                           FakeDeferredControl* ctrl)
       : vocab_size_(vocab_size), seq_len_(seq_len), ctrl_(ctrl) {}
 
+  std::string PerformanceReportJson() const override {
+    return ctrl_->reporting ? ctrl_->report_json : "";
+  }
+
   absl::StatusOr<ForwardOutputs> Run(const ForwardInputs& inputs) override {
+    ++ctrl_->run_calls;
     ForwardOutputs out;
     const int hidden =
         static_cast<int>(inputs.embedded_input.size()) / seq_len_;
@@ -856,8 +877,14 @@ class FakeDeferredForwardPass : public ForwardPass {
 
 class FakeDeferredBackend : public RuntimeBackend<FakePipelinedConfig> {
  public:
-  explicit FakeDeferredBackend(FakeDeferredControl* ctrl) : ctrl_(ctrl) {}
-  absl::string_view Name() const override { return "fake_deferred"; }
+  explicit FakeDeferredBackend(
+      FakeDeferredControl* ctrl,
+      absl::string_view backend_name = "fake_deferred")
+      : ctrl_(ctrl), backend_name_(backend_name) {}
+  absl::string_view Name() const override { return backend_name_; }
+  void SetPerformanceReporting(bool enabled) override {
+    ctrl_->reporting = enabled;
+  }
   bool SupportsDeviceState() const override { return true; }
   absl::Status ResetState(const FakePipelinedConfig&, int) override {
     return absl::OkStatus();
@@ -888,7 +915,134 @@ class FakeDeferredBackend : public RuntimeBackend<FakePipelinedConfig> {
 
  private:
   FakeDeferredControl* ctrl_;
+  std::string backend_name_;
 };
+
+std::string MakeReportDir(absl::string_view name) {
+  const std::string dir = testing::JoinPath(::testing::TempDir(), name);
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  ec.clear();
+  std::filesystem::create_directories(dir, ec);
+  EXPECT_FALSE(ec) << ec.message();
+  return dir;
+}
+
+absl::Status RunSyntheticCli(
+    FakeDeferredControl* ctrl, const std::string& path, bool benchmark = false,
+    bool warmup = false, absl::string_view backend_name = "fake_deferred") {
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_benchmark, benchmark);
+  absl::SetFlag(&FLAGS_low_memory, benchmark);
+  absl::SetFlag(&FLAGS_warmup, warmup);
+  absl::SetFlag(&FLAGS_synthetic, "private-preset");
+  absl::SetFlag(&FLAGS_prompt, "private-prompt");
+  absl::SetFlag(&FLAGS_max_new_tokens, 1);
+  absl::SetFlag(&FLAGS_performance_report, path);
+  return RunTextDecoderCli<TextDecoderRuntime<FakePipelinedTraits>>(
+      [ctrl, backend_name](const TextDecoderCliFlags&)
+          -> absl::StatusOr<
+              std::unique_ptr<RuntimeBackend<FakePipelinedConfig>>> {
+        return std::make_unique<FakeDeferredBackend>(ctrl, backend_name);
+      },
+      [](absl::string_view) { return FakePipelinedConfig{}; });
+}
+
+TEST(PerformanceReportTest, GenerationIsOptInAndDoesNotReplayOrExposeText) {
+  FakeDeferredControl ctrl;
+  ASSERT_OK(RunSyntheticCli(&ctrl, ""));
+  EXPECT_FALSE(ctrl.reporting);
+  const std::string dir = MakeReportDir("perf_generation");
+  const std::string path = testing::JoinPath(dir, "generation.json");
+  ASSERT_OK(RunSyntheticCli(&ctrl, path));
+  EXPECT_TRUE(ctrl.reporting);
+  EXPECT_EQ(ctrl.run_calls, 2);  // Just one prefill per invocation.
+  ASSERT_OK_AND_ASSIGN(const std::string json, testing::ReadFileContents(path));
+  const char* cursor = json.c_str();
+  minijson::value root;
+  ASSERT_EQ(minijson::parse(cursor, root), minijson::no_error);
+  ASSERT_TRUE(root.is<minijson::object>());
+  EXPECT_THAT(json, Not(HasSubstr("private-")));
+  EXPECT_THAT(json, Not(HasSubstr("generated_tokens")));
+  EXPECT_THAT(json, HasSubstr(R"("backend":null)"));
+  EXPECT_THAT(json, HasSubstr(R"("decode_steps":0)"));
+  EXPECT_THAT(json, HasSubstr(R"("decode_ms_per_token":null)"));
+  EXPECT_THAT(json, HasSubstr(R"("report":null)"));
+}
+
+TEST(PerformanceReportTest, BenchmarkIncludesReleasedPrefillAndDecode) {
+  FakeDeferredControl ctrl;
+  ctrl.report_json = R"({"dispatches":7})";
+  const std::string dir = MakeReportDir("perf_benchmark");
+  const std::string path = testing::JoinPath(dir, "benchmark.json");
+  ASSERT_OK(RunSyntheticCli(&ctrl, path, /*benchmark=*/true));
+  ASSERT_OK_AND_ASSIGN(const std::string json, testing::ReadFileContents(path));
+  const char* cursor = json.c_str();
+  minijson::value root;
+  ASSERT_EQ(minijson::parse(cursor, root), minijson::no_error);
+  const auto* object = root.as<minijson::object>();
+  ASSERT_NE(object, nullptr);
+  minijson::value passes;
+  ASSERT_TRUE(object->at("passes", &passes));
+  const auto* array = passes.as<minijson::array>();
+  ASSERT_NE(array, nullptr);
+  ASSERT_EQ(array->size(), 2);
+  EXPECT_THAT(json, HasSubstr(R"("warmup":false)"));
+  EXPECT_THAT(
+      json,
+      HasSubstr(
+          R"("phase":"prefill","seq_len":64,"cache_len":0,"report":{"dispatches":7})"));
+  EXPECT_THAT(
+      json,
+      HasSubstr(
+          R"("phase":"decode","seq_len":1,"cache_len":256,"report":{"dispatches":7})"));
+  EXPECT_THAT(json, Not(HasSubstr("generated_tokens")));
+
+  const std::string warm_path = testing::JoinPath(dir, "benchmark_warm.json");
+  ASSERT_OK(RunSyntheticCli(&ctrl, warm_path, /*benchmark=*/true,
+                            /*warmup=*/true, /*backend_name=*/"ml_drift"));
+  ASSERT_OK_AND_ASSIGN(const std::string warm_json,
+                       testing::ReadFileContents(warm_path));
+  EXPECT_THAT(warm_json, HasSubstr(R"("backend":"ml_drift")"));
+  EXPECT_THAT(warm_json, HasSubstr(R"("warmup":true)"));
+}
+
+TEST(PerformanceReportTest, ReportsOpenAndMalformedBackendErrors) {
+  FakeDeferredControl ctrl;
+  const std::string dir = MakeReportDir("perf_errors");
+  const std::string path = testing::JoinPath(dir, "do_not_overwrite.json");
+  ASSERT_OK(RunSyntheticCli(&ctrl, path));
+  const int calls_before = ctrl.run_calls;
+  ASSERT_OK_AND_ASSIGN(const std::string before, testing::ReadFileContents(path));
+  EXPECT_THAT(RunSyntheticCli(&ctrl, path),
+              ::absl_testing::StatusIs(absl::StatusCode::kAlreadyExists));
+  EXPECT_EQ(ctrl.run_calls, calls_before);
+  ASSERT_OK_AND_ASSIGN(const std::string after, testing::ReadFileContents(path));
+  EXPECT_EQ(after, before);
+  ctrl.report_json = "{}{}";
+  EXPECT_THAT(RunSyntheticCli(&ctrl, testing::JoinPath(dir, "bad.json")),
+              ::absl_testing::StatusIs(absl::StatusCode::kInternal));
+}
+
+TEST(PerformanceReportTest, IncludesBothInitialAndCachedBucketShapes) {
+  using Runtime = TextDecoderRuntime<FakePipelinedTraits>;
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Runtime> rt,
+      Runtime::CreateSynthetic({},
+                               {.max_seq_len = 512,
+                                .prefill_buckets = {256},
+                                .enable_performance_reporting = true},
+                               std::make_unique<FakeDeferredBackend>(&ctrl)));
+  const std::vector<int> prompt(512, 1);
+  ASSERT_OK(rt->PrefillNextToken(prompt).status());
+  const auto passes = rt->PerformancePasses();
+  ASSERT_EQ(passes.size(), 2);
+  EXPECT_EQ(passes[0].seq_len, 256);
+  EXPECT_EQ(passes[0].cache_len, 0);
+  EXPECT_EQ(passes[1].seq_len, 256);
+  EXPECT_EQ(passes[1].cache_len, 512);
+}
 
 TEST(ExtractTopKLogitsTest, OrdersByLogitThenTokenAndSkipsNaN) {
   const std::vector<float> values = {1.0f, std::nanf(""), 3.0f, 1.0f, 3.0f};

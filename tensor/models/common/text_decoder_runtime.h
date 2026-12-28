@@ -270,6 +270,20 @@ struct RuntimeOptions {
   // the backend weight cache.
   std::string weight_cache_path;
   std::string weight_cache_model_token;
+  // Collect optional backend snapshots for PerformancePasses().
+  bool enable_performance_reporting = false;
+};
+
+// A snapshot is scoped to a compiled graph, not a timed iteration: the decode
+// pass can also handle a prefill remainder. Empty JSON means unavailable.
+struct PassPerformanceReport {
+  enum class Phase { kPrefill, kDecode };
+  Phase phase;
+  int seq_len;
+  int cache_len;
+  std::string json;
+
+  absl::StatusOr<std::string> ToJson() const;
 };
 
 struct BenchmarkOptions {
@@ -919,6 +933,10 @@ class TextDecoderRuntime {
   absl::Span<const MemorySnapshot> memory_stages() const {
     return memory_stages_;
   }
+  // Snapshots of the available passes, in deterministic shape order. Includes
+  // the last low-memory prefill even after its compiled graph was released.
+  std::vector<PassPerformanceReport> PerformancePasses() const;
+
   // Hardware GPU + host breakdown of the last pipelined `DecodeGreedy` /
   // `DecodeSampled` call.
   ForwardPass::DecodeTimingBreakdown last_decode_timing_breakdown() const {
@@ -1065,6 +1083,7 @@ class TextDecoderRuntime {
                                            bool sample_argmax_only,
                                            int sample_top_k = 0);
   absl::Status CompileDecodePass();
+  void ReleasePrefillPass();
   // Whether `Append` / `AppendNextToken` at position 0 go through `Prefill` /
   // `PrefillNextToken` (one pass of the prompt length) rather than the append
   // passes: without prefill buckets (or chunks), or for prompts longer than
@@ -1179,6 +1198,8 @@ class TextDecoderRuntime {
   int max_seq_len_;
   int prefill_chunk_size_ = 0;
   bool release_prefill_pass_after_run_;
+  bool enable_performance_reporting_;
+  std::optional<PassPerformanceReport> released_prefill_report_;
   WeightQuantization weight_quantization_;
   bool quantize_tied_head_;
   bool is_gguf_ = false;
@@ -1721,8 +1742,10 @@ TextDecoderRuntime<T>::TextDecoderRuntime(const Config& config,
       max_seq_len_(options.max_seq_len),
       prefill_chunk_size_(options.prefill_chunk_size),
       release_prefill_pass_after_run_(options.release_prefill_pass_after_run),
+      enable_performance_reporting_(options.enable_performance_reporting),
       weight_quantization_(options.weight_quantization),
       quantize_tied_head_(options.quantize_tied_head) {
+  if (enable_performance_reporting_) backend_->SetPerformanceReporting(true);
   absl::Span<const int> default_buckets;
   if constexpr (runtime_internal::HasDefaultFixedPrefillBuckets<T>::value) {
     if (backend_->PrefersFixedPrefillShapes() &&
@@ -1749,6 +1772,50 @@ TextDecoderRuntime<T>::TextDecoderRuntime(const Config& config,
                                      &value_caches_, &conv_states_,
                                      &recurrent_states_);
   }
+}
+
+template <class T>
+void TextDecoderRuntime<T>::ReleasePrefillPass() {
+  if (enable_performance_reporting_) {
+    released_prefill_report_ = PassPerformanceReport{
+        PassPerformanceReport::Phase::kPrefill, prefill_seq_len_,
+        prefill_cache_len_, prefill_pass_->PerformanceReportJson()};
+  }
+  prefill_pass_.reset();
+  prefill_seq_len_ = 0;
+  prefill_cache_len_ = 0;
+  prefill_last_token_only_ = false;
+  prefill_kv_only_ = false;
+}
+
+template <class T>
+std::vector<PassPerformanceReport> TextDecoderRuntime<T>::PerformancePasses()
+    const {
+  using Phase = PassPerformanceReport::Phase;
+  std::vector<PassPerformanceReport> passes;
+  if (!enable_performance_reporting_) return passes;
+  if (prefill_pass_) {
+    passes.push_back({Phase::kPrefill, prefill_seq_len_, prefill_cache_len_,
+                      prefill_pass_->PerformanceReportJson()});
+  } else if (released_prefill_report_) {
+    passes.push_back(*released_prefill_report_);
+  }
+  for (const int bucket : prefill_buckets_) {
+    if (auto it = initial_append_passes_.find(bucket);
+        it != initial_append_passes_.end()) {
+      passes.push_back(
+          {Phase::kPrefill, bucket, 0, it->second->PerformanceReportJson()});
+    }
+    if (auto it = append_passes_.find(bucket); it != append_passes_.end()) {
+      passes.push_back({Phase::kPrefill, bucket, max_seq_len_,
+                        it->second->PerformanceReportJson()});
+    }
+  }
+  if (decode_pass_) {
+    passes.push_back({Phase::kDecode, 1, max_seq_len_,
+                      decode_pass_->PerformanceReportJson()});
+  }
+  return passes;
 }
 
 template <class T>
@@ -1815,6 +1882,7 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunChunkedPrefillInternal(
         prefill_last_token_only_ != last_token_logits_only ||
         prefill_kv_only_ != use_kv_only) {
       prefill_pass_.reset();
+      released_prefill_report_.reset();
       const absl::Time compile_start = absl::Now();
       if (use_kv_only) {
         LRT_TENSOR_ASSIGN_OR_RETURN(
@@ -1857,11 +1925,7 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunChunkedPrefillInternal(
 
   if (release_prefill_pass_after_run_ &&
       !backend_->SharesWeightsAcrossPasses() && prefill_pass_ != nullptr) {
-    prefill_pass_.reset();
-    prefill_seq_len_ = 0;
-    prefill_cache_len_ = 0;
-    prefill_last_token_only_ = false;
-    prefill_kv_only_ = false;
+    ReleasePrefillPass();
   }
 
   while (offset < seq_len) {
@@ -1934,6 +1998,7 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunPrefillInternal(
     if (prefill_pass_ == nullptr || prefill_seq_len_ != prefix_len ||
         prefill_cache_len_ != 0 || !prefill_kv_only_) {
       prefill_pass_.reset();
+      released_prefill_report_.reset();
       const absl::Time start = absl::Now();
       LRT_TENSOR_ASSIGN_OR_RETURN(
           prefill_pass_,
@@ -1968,11 +2033,7 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunPrefillInternal(
     absl::Duration run_dur = absl::Now() - run_start;
     if (release_prefill_pass_after_run_ &&
         !backend_->SharesWeightsAcrossPasses()) {
-      prefill_pass_.reset();
-      prefill_seq_len_ = 0;
-      prefill_cache_len_ = 0;
-      prefill_last_token_only_ = false;
-      prefill_kv_only_ = false;
+      ReleasePrefillPass();
     }
 
     if (decode_pass_ == nullptr) {
@@ -1999,6 +2060,7 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunPrefillInternal(
       prefill_cache_len_ != 0 ||
       prefill_last_token_only_ != last_token_logits_only || prefill_kv_only_) {
     prefill_pass_.reset();
+    released_prefill_report_.reset();
     const absl::Time start = absl::Now();
     LRT_TENSOR_ASSIGN_OR_RETURN(
         prefill_pass_,
@@ -2036,11 +2098,7 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunPrefillInternal(
                  << seq_len / absl::ToDoubleSeconds(run_dur) << " tok/s)";
   if (release_prefill_pass_after_run_ &&
       !backend_->SharesWeightsAcrossPasses()) {
-    prefill_pass_.reset();
-    prefill_seq_len_ = 0;
-    prefill_cache_len_ = 0;
-    prefill_last_token_only_ = false;
-    prefill_kv_only_ = false;
+    ReleasePrefillPass();
   }
   ReleaseLoadedWeightsIfCached();
   return outputs;
@@ -3000,10 +3058,7 @@ absl::StatusOr<BenchmarkMetrics> TextDecoderRuntime<T>::Benchmark(
       self->release_prefill_pass_after_run_ = saved;
       if (saved && !self->backend_->SharesWeightsAcrossPasses() &&
           self->prefill_pass_ != nullptr) {
-        self->prefill_pass_.reset();
-        self->prefill_seq_len_ = 0;
-        self->prefill_cache_len_ = 0;
-        self->prefill_last_token_only_ = false;
+        self->ReleasePrefillPass();
       }
     }
   } restore_release_guard{this, saved_release_prefill_pass};

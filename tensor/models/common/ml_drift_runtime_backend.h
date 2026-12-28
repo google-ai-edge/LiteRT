@@ -145,6 +145,8 @@ namespace internal {
 std::shared_ptr<MlDriftDeviceState> CreateMlDriftDeviceState(
     const MlDriftBackendOptions& options);
 
+void SetMlDriftPerformanceReporting(MlDriftDeviceState& state, bool enabled);
+
 absl::Status CheckMlDriftAvailable();
 
 absl::Status ResetMlDriftDeviceState(const DecoderLayout& layout,
@@ -307,6 +309,8 @@ void PackMetalRowFloat16ForTesting(absl::Span<const float> src, int w, int c,
 bool MlDriftWebGpuCompiledIn();
 std::shared_ptr<MlDriftWebGpuDeviceState> CreateMlDriftWebGpuDeviceState(
     const MlDriftBackendOptions& options);
+void SetMlDriftWebGpuPerformanceReporting(MlDriftWebGpuDeviceState& state,
+                                         bool enabled);
 absl::Status CheckMlDriftWebGpuAvailable();
 absl::Status ResetMlDriftWebGpuDeviceState(const DecoderLayout& layout,
                                            int max_seq_len,
@@ -528,6 +532,14 @@ class MlDriftRuntimeBackend
 
   absl::string_view Name() const override {
     return webgpu_state_ != nullptr ? "ml_drift_webgpu" : "ml_drift";
+  }
+
+  void SetPerformanceReporting(bool enabled) override {
+    if (webgpu_state_ != nullptr) {
+      internal::SetMlDriftWebGpuPerformanceReporting(*webgpu_state_, enabled);
+    } else if (state_ != nullptr) {
+      internal::SetMlDriftPerformanceReporting(*state_, enabled);
+    }
   }
 
   bool SupportsDeviceState() const override { return true; }
