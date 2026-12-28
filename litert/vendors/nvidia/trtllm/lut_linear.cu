@@ -34,7 +34,8 @@ __global__ void __launch_bounds__(Threads)
     GemvKernel(const void* __restrict__ activation, int activation_type,
                LiteRtNvidiaLutWeights w, LutParams tables,
                void* __restrict__ output, int output_type, int input_size,
-               int output_size, int activation_fn) {
+               int output_size, int activation_fn,
+               float activation_limit) {
   constexpr int kWarps = Threads / kWarpSize;
   __shared__ float code_lut[Bits == 4 ? 16 : 256];
   __shared__ float scale_lut[256];
@@ -111,7 +112,7 @@ __global__ void __launch_bounds__(Threads)
     for (int s = 0; s < kWarps; ++s) sum += warp_sums[t * kWarps + s];
     StoreOutput(output, output_type,
                 static_cast<size_t>(r) * output_size + n0 + i,
-                Activate(sum * w.tensor_scale, activation_fn));
+                Activate(sum * w.tensor_scale, activation_fn, activation_limit));
   }
 }
 
@@ -125,11 +126,13 @@ cudaError_t LaunchGemv(const LiteRtNvidiaLutLinearArgs& a,
   if (chunks <= 64) {
     GemvKernel<Rows, Bits, 64, kTileRows><<<grid, 64, 0, stream>>>(
         a.activation, a.activation_type, a.weights, tables, a.output,
-        a.output_type, a.input_size, a.output_size, a.activation_fn);
+        a.output_type, a.input_size, a.output_size, a.activation_fn,
+        a.activation_limit);
   } else {
     GemvKernel<Rows, Bits, 128, kTileRows><<<grid, 128, 0, stream>>>(
         a.activation, a.activation_type, a.weights, tables, a.output,
-        a.output_type, a.input_size, a.output_size, a.activation_fn);
+        a.output_type, a.input_size, a.output_size, a.activation_fn,
+        a.activation_limit);
   }
   return cudaGetLastError();
 }
@@ -158,7 +161,8 @@ __global__ void __launch_bounds__(kGemmThreads)
     GemmKernel(const void* __restrict__ activation, int activation_type,
                LiteRtNvidiaLutWeights w, LutParams tables,
                void* __restrict__ output, int output_type, int rows,
-               int input_size, int output_size, int activation_fn) {
+               int input_size, int output_size, int activation_fn,
+               float activation_limit) {
   __shared__ float code_lut[Bits == 4 ? 16 : 256];
   __shared__ float scale_lut[256];
   __shared__ __align__(16) __nv_bfloat16 a_hi[kBm * kRowStride];
@@ -197,7 +201,7 @@ __global__ void __launch_bounds__(kGemmThreads)
           StoreOutput(output, output_type,
                       static_cast<size_t>(m) * output_size + n,
                       Activate(acc[mi][ni][2 * h + j] * w.tensor_scale,
-                               activation_fn));
+                               activation_fn, activation_limit));
         }
       }
     }
@@ -211,11 +215,13 @@ cudaError_t LaunchGemm(const LiteRtNvidiaLutLinearArgs& a,
   if (a.activation_type == kLiteRtNvidiaLutFloat32) {
     GemmKernel<Bits, true><<<grid, kGemmThreads, 0, stream>>>(
         a.activation, a.activation_type, a.weights, tables, a.output,
-        a.output_type, a.rows, a.input_size, a.output_size, a.activation_fn);
+        a.output_type, a.rows, a.input_size, a.output_size, a.activation_fn,
+        a.activation_limit);
   } else {
     GemmKernel<Bits, false><<<grid, kGemmThreads, 0, stream>>>(
         a.activation, a.activation_type, a.weights, tables, a.output,
-        a.output_type, a.rows, a.input_size, a.output_size, a.activation_fn);
+        a.output_type, a.rows, a.input_size, a.output_size, a.activation_fn,
+        a.activation_limit);
   }
   return cudaGetLastError();
 }

@@ -36,6 +36,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+#include "litert/runtime/weight_stream_sources.h"
 #include "weight_loader/external_weight_loader_litert.h"
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #if !defined(LITERT_DISABLE_NPU)
@@ -532,6 +533,22 @@ class LiteRtCompiledModelT {
   litert::Expected<void> ResolveExternalWeightsForCompilation(
       LiteRtModelT& model, LiteRtOptions jit_compilation_options,
       LiteRtEnvironmentT& env);
+
+  // Locates the streamed external buffers of `model` (expert banks, which
+  // are read from storage a record at a time and never mapped for a compiled
+  // model) in files, and attaches the resulting weight stream source table to
+  // `options` as an opaque node, for the compiler plugins and the dispatch
+  // library. Create() removes the node before it returns. Fails with
+  // kLiteRtStatusErrorFileIO if a streamed buffer is in no file or its file
+  // is truncated. Also keeps the weight streaming nodes out of what the
+  // compilation cache key depends on. No-op for a model without streamed
+  // buffers.
+  litert::Expected<void> PublishWeightStreamSources(LiteRtModelT& model,
+                                                    LiteRtOptions options);
+
+  // Whether `external_buffer_id` is a streamed buffer that this model does
+  // not map up front.
+  bool IsUnmappedStreamedBuffer(uint32_t external_buffer_id) const;
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
 #if !defined(LITERT_DISABLE_NPU)
@@ -614,6 +631,10 @@ class LiteRtCompiledModelT {
   // It may point to weight_loader_owned_ or the weight loader owned by the
   // client. If there are no external weights to use, this will be nullptr.
   weight_loader::WeightLoader* weight_loader_ = nullptr;
+  // Where the streamed external buffers of the model are in files. Null if
+  // the model has none, or runs on the CPU only (which maps them). Owns the
+  // payload of the opaque node that Create() attaches for its duration.
+  std::unique_ptr<litert::internal::WeightStreamSources> weight_stream_sources_;
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
   std::vector<std::unique_ptr<litert::internal::CustomOpDispatcher>>

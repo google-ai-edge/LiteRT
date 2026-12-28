@@ -55,6 +55,7 @@
 #include "litert/cc/options/litert_runtime_options.h"
 #include "litert/cc/options/litert_samsung_options.h"
 #include "litert/cc/options/litert_webnn_options.h"
+#include "litert/cc/options/litert_weight_streaming_options.h"
 
 namespace {
 

@@ -68,10 +68,12 @@
 #include "litert/vendors/nvidia/compiler/factorized_mlp_form.h"
 #include "litert/vendors/nvidia/compiler/float_fused_attention.h"
 #include "litert/vendors/nvidia/compiler/float_head_chunks.h"
+#include "litert/vendors/nvidia/compiler/dsa_plugin.h"
 #include "litert/vendors/nvidia/compiler/float_ring_fused_sdpa.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_rotated_join.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_row_states.h"
+#include "litert/vendors/nvidia/compiler/gdp3_plugin.h"
 #include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/grouped_batch_matmul.h"
 #include "litert/vendors/nvidia/compiler/grouped_prefill_attention.h"
@@ -83,6 +85,11 @@
 #include "litert/vendors/nvidia/compiler/kv_row_cast.h"
 #include "litert/vendors/nvidia/compiler/logits_rows.h"
 #include "litert/vendors/nvidia/compiler/lut_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin_fields.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin_op.h"
+#include "litert/vendors/nvidia/compiler/mamba2_lowering.h"
+#include "litert/vendors/nvidia/compiler/mamba2_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_ext_op.h"
 #include "litert/vendors/nvidia/compiler/moe_input_rotation.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
@@ -106,21 +113,30 @@
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
+#include "litert/vendors/nvidia/compiler/wide_residual_plugin.h"
+#include "litert/vendors/nvidia/compiler/windowed_moe_op.h"
+#include "litert/vendors/nvidia/compiler/windowed_moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/windowed_router_anchor.h"
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.h"
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_plugin.h"
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
+#include "litert/vendors/nvidia/trtllm/clamped_relu_square.h"
 #include "litert/vendors/nvidia/trtllm/concat_last_axis.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
+#include "litert/vendors/nvidia/trtllm/dsa_attention.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_block.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_net.h"
+#include "litert/vendors/nvidia/trtllm/gdp3_block.h"
 #include "litert/vendors/nvidia/trtllm/general_attention.h"
+#include "litert/vendors/nvidia/trtllm/wide_residual.h"
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
 #include "litert/vendors/nvidia/trtllm/hyper_connection.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/lut_linear_formats.h"
 #include "litert/vendors/nvidia/trtllm/moe_int8.h"
 #include "litert/vendors/nvidia/trtllm/ple_tail.h"
 #include "litert/vendors/nvidia/trtllm/qkv_norm_rope.h"
@@ -2523,6 +2539,10 @@ struct MoeCustomOp {
   int32_t hidden_rot_q1_index = -1;
   int32_t hidden_rot_d = 0;
   int32_t hidden_rot_m = 0;
+  bool streamed = false;
+  uint32_t stream_external_buffer_id = 0;
+  uint32_t stream_record_stride = 0;
+  uint64_t stream_piece_sizes[6] = {};
 
   bool HasHiddenRotation() const { return hidden_rot_q2_index >= 0; }
   bool HasExtensions() const {
@@ -2665,35 +2685,58 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(
     return std::nullopt;
   }
   moe.rows = static_cast<int32_t>(rows);
-  // The experts: INT4 weights and their scales, all constants.
-  const size_t gate_values =
-      static_cast<size_t>(moe.hidden_dim) * moe.experts * moe.model_dim;
-  const size_t down_values =
-      static_cast<size_t>(moe.model_dim) * moe.experts * moe.hidden_dim;
-  for (int i : {3, 5, 7}) {
-    const Tensor weights = op.Inputs()[i];
-    const Tensor scales = op.Inputs()[i + 1];
-    const size_t values = i == 7 ? down_values : gate_values;
-    if (weights.ElementType() != litert::ElementType::Int4 ||
-        !weights.HasWeights() ||
-        weights.Weights().Bytes().size() != values / 2 ||
-        !scales.HasWeights()) {
-      return std::nullopt;
+  // Check whether the six expert inputs reference a single streamed block
+  // ("odml.moe_expert_records.v1", §7). Any partial or mismatched streaming
+  // configuration declines the op immediately.
+  ResolvedStreamedMoeBlock streamed_block;
+  const char* stream_reject = nullptr;
+  const StreamedMoeSixInputsStatus stream_status = ResolveStreamedMoeSixInputs(
+      op, CurrentTensorRtWeightStreamSources(), moe.experts, moe.model_dim,
+      moe.hidden_dim, moe.weight_encoding, &streamed_block, &stream_reject);
+  if (stream_status == StreamedMoeSixInputsStatus::kStreamedInvalid) {
+    if (reject_reason != nullptr) *reject_reason = stream_reject;
+    return std::nullopt;
+  }
+  if (stream_status == StreamedMoeSixInputsStatus::kStreamedValid) {
+    moe.streamed = true;
+    moe.stream_external_buffer_id = streamed_block.external_buffer_id;
+    moe.stream_record_stride = streamed_block.record_stride;
+    moe.scale_type = streamed_block.scale_type;
+    for (int i = 0; i < 6; ++i) {
+      moe.stream_piece_sizes[i] = streamed_block.piece_sizes[i];
     }
-    const auto scale_type = scales.ElementType();
-    const int32_t type_code =
-        scale_type == litert::ElementType::Float32
-            ? 0
-            : (scale_type == litert::ElementType::Float16 ? 1 : -1);
-    // A scale per block of the piece's input columns that the plugin's
-    // loader takes: 32 of them, or a multiple.
-    const uint64_t columns = i == 7 ? moe.hidden_dim : moe.model_dim;
-    if (type_code < 0 || (i > 3 && type_code != moe.scale_type) ||
-        MoeScaleRepeat(scales.Weights().Bytes().size(), type_code == 0 ? 4 : 2,
-                       values / columns, columns) == 0) {
-      return std::nullopt;
+  } else {
+    // The experts: INT4 weights and their scales, all constants.
+    const size_t gate_values =
+        static_cast<size_t>(moe.hidden_dim) * moe.experts * moe.model_dim;
+    const size_t down_values =
+        static_cast<size_t>(moe.model_dim) * moe.experts * moe.hidden_dim;
+    for (int i : {3, 5, 7}) {
+      const Tensor weights = op.Inputs()[i];
+      const Tensor scales = op.Inputs()[i + 1];
+      const size_t values = i == 7 ? down_values : gate_values;
+      if (weights.ElementType() != litert::ElementType::Int4 ||
+          !weights.HasWeights() ||
+          weights.Weights().Bytes().size() != values / 2 ||
+          !scales.HasWeights()) {
+        return std::nullopt;
+      }
+      const auto scale_type = scales.ElementType();
+      const int32_t type_code =
+          scale_type == litert::ElementType::Float32
+              ? 0
+              : (scale_type == litert::ElementType::Float16 ? 1 : -1);
+      // A scale per block of the piece's input columns that the plugin's
+      // loader takes: 32 of them, or a multiple.
+      const uint64_t columns = i == 7 ? moe.hidden_dim : moe.model_dim;
+      if (type_code < 0 || (i > 3 && type_code != moe.scale_type) ||
+          MoeScaleRepeat(scales.Weights().Bytes().size(),
+                         type_code == 0 ? 4 : 2, values / columns,
+                         columns) == 0) {
+        return std::nullopt;
+      }
+      moe.scale_type = type_code;
     }
-    moe.scale_type = type_code;
   }
   const Tensor expert_scale = op.Inputs()[9];
   if (expert_scale.ElementType() != litert::ElementType::Float32 ||
@@ -3589,6 +3632,10 @@ Expected<bool> IsCustomOpSupported(const Op& op) {
   if (ParseGatedDeltaUpdate(op).has_value()) {
     return true;
   }
+  if (IsWindowedMoeFamilyOp(op)) {
+    return WindowedMoeRejectReason(op) == nullptr;
+  }
+  if (lut_ops::Name(op)) return lut_ops::Parse(op, nullptr) == nullptr;
   const auto code = op.CustomCode();
   if (!code || *code != kMoeCustomCode) {
     return false;
@@ -4174,6 +4221,10 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   if (name == kRotatedLinearCompositeName) {
     return RotatedLinearRejectReason(op) == nullptr;
   }
+  if (IsWindowedMoeFamilyOp(op)) {
+    return WindowedMoeRejectReason(op) == nullptr;
+  }
+  if (lut_ops::Name(op)) return lut_ops::Parse(op, nullptr) == nullptr;
   if (name == "odml.rms_norm") {
     if (op.Inputs().size() < 1 || op.Inputs().size() > 2 ||
         op.Outputs().size() != 1) {
@@ -6832,6 +6883,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindGatedDeltaNetBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindHcMixBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindFusedGatedDeltaBlocks(subgraph));
+    LITERT_RETURN_IF_ERROR(FindNemotronBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindPleTailBlocks(subgraph));
     FindShortConvRowStates(subgraph);
     FindStateWindows(subgraph);
@@ -6898,6 +6950,9 @@ class TensorRtGraphBuilder {
                  grouped_batch_matmuls_);
     }
     LITERT_RETURN_IF_ERROR(MarkDebugTensors(subgraph));
+    // On the whole network: the anchors that put each windowed router ahead
+    // of the trunk before its MoE layer (windowed_moe_lowering.inc).
+    LITERT_RETURN_IF_ERROR(AddWindowedRouterAsapAnchors());
     memory_profiler_.Log("graph_lowered");
 
     LITERT_RETURN_IF_ERROR(AddWeightHolders());
@@ -11547,6 +11602,9 @@ class TensorRtGraphBuilder {
         break;
       case kLiteRtOpCodeTflLog:
         operation = nvinfer1::UnaryOperation::kLOG;
+        break;
+      case kLiteRtOpCodeTflRound:
+        operation = nvinfer1::UnaryOperation::kROUND;
         break;
       default:
         return Error(kLiteRtStatusErrorUnsupported,
@@ -26636,11 +26694,15 @@ class TensorRtGraphBuilder {
     if (const auto delta = ParseGatedDeltaUpdate(op); delta.has_value()) {
       return LowerGatedDeltaUpdate(op, *delta);
     }
+    if (IsWindowedMoeFamilyOp(op)) {
+      return LowerWindowedMoeOp(op);
+    }
+    if (lut_ops::Name(op)) return LowerLutOp(op);
     const auto moe = ParseMoeCustomOp(op);
     if (!moe.has_value()) {
       return Error(kLiteRtStatusErrorUnsupported, "Unsupported custom op");
     }
-    if (weight_store_ == nullptr) {
+    if (!moe->streamed && weight_store_ == nullptr) {
       return Error(kLiteRtStatusErrorUnsupported,
                    "The moe op needs the weight store's model file mapping");
     }
@@ -26650,18 +26712,26 @@ class TensorRtGraphBuilder {
                    "The moe op needs BF16 activations");
     }
     MoeExpertSource source;
-    source.model_path = weight_store_->source_path();
-    source.model_size = weight_store_->source_size();
     source.scale_type = moe->scale_type;
     source.weight_encoding = moe->weight_encoding;
     source.hidden_rot_d = moe->hidden_rot_d;
     source.hidden_rot_q1 = moe->hidden_rot_q1_index >= 0 ? 1 : 0;
-    const int piece_inputs[6] = {3, 5, 7, 4, 6, 8};
-    for (int i = 0; i < 6; ++i) {
-      const auto bytes = op.Inputs()[piece_inputs[i]].Weights().Bytes();
-      LITERT_ASSIGN_OR_RETURN(source.offsets[i],
-                              weight_store_->SourceOffset(bytes));
-      source.sizes[i] = bytes.size();
+    if (moe->streamed) {
+      source.stream_external_buffer_id = moe->stream_external_buffer_id;
+      source.stream_record_stride = moe->stream_record_stride;
+      for (int i = 0; i < 6; ++i) {
+        source.sizes[i] = moe->stream_piece_sizes[i];
+      }
+    } else {
+      source.model_path = weight_store_->source_path();
+      source.model_size = weight_store_->source_size();
+      const int piece_inputs[6] = {3, 5, 7, 4, 6, 8};
+      for (int i = 0; i < 6; ++i) {
+        const auto bytes = op.Inputs()[piece_inputs[i]].Weights().Bytes();
+        LITERT_ASSIGN_OR_RETURN(source.offsets[i],
+                                weight_store_->SourceOffset(bytes));
+        source.sizes[i] = bytes.size();
+      }
     }
     const auto scale_bytes = op.Inputs()[9].Weights().Bytes();
     std::vector<float> expert_scales(moe->experts);
@@ -26680,10 +26750,12 @@ class TensorRtGraphBuilder {
     std::optional<MoeBlockFusion> planned_block;
     std::optional<MoeLogitsRouting> logits_routing;
     if (const auto plan = moe_plans_.find(op.Get()); plan != moe_plans_.end()) {
-      routing = plan->second.routing;
-      planned_block = plan->second.block;
+      if (!moe->streamed) {
+        routing = plan->second.routing;
+        planned_block = plan->second.block;
+      }
       logits_routing = plan->second.logits_routing;
-    } else {
+    } else if (!moe->streamed) {
       routing = FindMoeRouting(op, *moe);
     }
     if (routing.has_value()) {
@@ -29974,6 +30046,13 @@ class TensorRtGraphBuilder {
     if (name == kRotatedLinearCompositeName) {
       return LowerCompositeRotatedLinear(op);
     }
+    if (IsWindowedMoeFamilyOp(op)) {
+      return LowerWindowedMoeOp(op);
+    }
+    if (lut_ops::Name(op)) return LowerLutOp(op);
+    if (IsGdpWrDsaCompositeName(name)) {
+      return LowerGdpWrDsaComposite(op, name);
+    }
     if (name == "odml.rms_norm") {
       return LowerCompositeRmsNorm(op);
     }
@@ -31134,6 +31213,10 @@ class TensorRtGraphBuilder {
         fgdb != fused_gdb_anchor_ops_.end()) {
       return LowerFusedGatedDeltaBlock(op, fgdb->second);
     }
+    if (auto m2 = mamba2_anchor_ops_.find(op.Get());
+        m2 != mamba2_anchor_ops_.end()) {
+      return LowerMamba2Block(op, m2->second);
+    }
     if (auto mix = hc_mix_anchor_ops_.find(op.Get());
         mix != hc_mix_anchor_ops_.end()) {
       return LowerHcMixBlock(mix->second);
@@ -31205,6 +31288,7 @@ class TensorRtGraphBuilder {
       case kLiteRtOpCodeTflSqrt:
       case kLiteRtOpCodeTflAbs:
       case kLiteRtOpCodeTflSign:
+      case kLiteRtOpCodeTflRound:
         return LowerUnary(op);
       case kLiteRtOpCodeTflGelu:
         return LowerGelu(op);
@@ -31577,8 +31661,12 @@ class TensorRtGraphBuilder {
 #include "litert/vendors/nvidia/compiler/float_prefill_attention_lowering.inc"
 #include "litert/vendors/nvidia/compiler/hc_inject_norm_lowering.inc"
 #include "litert/vendors/nvidia/compiler/moe_ext_lowering.inc"
+#include "litert/vendors/nvidia/compiler/windowed_moe_lowering.inc"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin_lowering.inc"
 #include "litert/vendors/nvidia/compiler/rotated_linear_lowering.inc"
 #include "litert/vendors/nvidia/compiler/scaled_dot_product_attention_lowering.inc"
+#include "litert/vendors/nvidia/compiler/nemochonk_ops_lowering.inc"
+#include "litert/vendors/nvidia/compiler/nemotron_lowering.inc"
 };
 
 bool IsFactorizedMlpProduct(const Op& op) {
@@ -31655,6 +31743,7 @@ bool IsTensorRtOpSupported(const Op& op) {
     case kLiteRtOpCodeTflLog:
     case kLiteRtOpCodeTflSqrt:
     case kLiteRtOpCodeTflAbs:
+    case kLiteRtOpCodeTflRound:
       result = IsUnaryActivationSupported(op);
       break;
     case kLiteRtOpCodeTflSign:
@@ -31762,7 +31851,11 @@ bool IsTensorRtOpSupported(const Op& op) {
       result = IsResizeNearestNeighborSupported(op);
       break;
     case kLiteRtOpCodeShloComposite:
-      result = IsCompositeSupported(op);
+      if (TensorRtGraphBuilder::IsGdpWrDsaComposite(op)) {
+        result = TensorRtGraphBuilder::GdpWrDsaCompositeSupported(op);
+      } else {
+        result = IsCompositeSupported(op);
+      }
       break;
     case kLiteRtOpCodeTflCustom:
       result = IsCustomOpSupported(op);
@@ -31804,6 +31897,15 @@ TensorRtTrackedOp DescribeTrackedTensorRtOp(const Op& op) {
     return {kElementScatterTrackedKind,
             MatchElementScatter(op, RegionBody(op), MaxTensorRtFillBytes())
                 .reject_reason};
+  }
+  if (const char* name = lut_ops::Name(op)) {
+    return {name, lut_ops::Parse(op, nullptr)};
+  }
+  if (IsWindowedMoeFamilyOp(op)) {
+    return {IsWindowedRouterSelectOp(op)
+                ? weight_loader::streaming::kWindowedRouterSelectOp
+                : weight_loader::streaming::kWindowedMoeOp,
+            WindowedMoeRejectReason(op)};
   }
   if (op.Code() == kLiteRtOpCodeShloComposite) {
     const std::string name = CompositeOpName(op);

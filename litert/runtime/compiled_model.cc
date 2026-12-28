@@ -125,7 +125,10 @@
 #include "litert/runtime/tensor_identifier.h"
 #include "litert/runtime/tfl_utils.h"
 #if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+#include "litert/c/internal/litert_weight_stream_sources.h"
+#include "litert/runtime/weight_stream_sources.h"
 #include "weight_loader/external_weight_loader_litert.h"
+#include "weight_loader/streaming/stream_packing.h"
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #include "tflite/converter/allocation.h"
 #include "tflite/builtin_ops.h"
@@ -877,6 +880,14 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
       const auto* ext_buffers = fb_model_->GetModel()->external_buffers();
       if (ext_buffers != nullptr) {
         for (const auto* ext_buf : *ext_buffers) {
+          // A streamed buffer is not mapped up front. If an op that reads it
+          // stays on the CPU, RestoreExternalWeightsForCpu() maps it then.
+          if (ext_buf != nullptr && weight_stream_sources_ != nullptr &&
+              ext_buf->packing() != nullptr &&
+              weight_loader::streaming::IsStreamedPacking(
+                  ext_buf->packing()->c_str())) {
+            continue;
+          }
           if (ext_buf != nullptr) {
             prepare_status = weight_loader_->PrepareAccessForBuffer(
                 ext_buf->id(), request, env);
@@ -969,17 +980,41 @@ Expected<void> LiteRtCompiledModelT::ResolveExternalWeightsForCompilation(
   weight_loader::WeightAccessRequest request;
   request.cpu = true;
   request.opencl = false;
-  if (LiteRtStatus status = weight_loader_->PrepareAccess(request, &env);
-      status != kLiteRtStatusOk) {
-    return litert::Unexpected(
-        status,
-        "External weight loader: failed to map the external weights for "
-        "compilation");
+  // A model with streamed buffers maps its other external buffers one by one:
+  // a streamed buffer is never mapped for compilation, and a compiler plugin
+  // sees its constant with no bytes (it learns where the buffer is from the
+  // weight stream source table instead).
+  const bool has_streamed_buffers = weight_stream_sources_ != nullptr;
+  if (!has_streamed_buffers) {
+    if (LiteRtStatus status = weight_loader_->PrepareAccess(request, &env);
+        status != kLiteRtStatusOk) {
+      return litert::Unexpected(
+          status,
+          "External weight loader: failed to map the external weights for "
+          "compilation");
+    }
   }
 
+  size_t num_mapped = 0;
   for (const auto id : external_ids) {
     auto context = buffers->GetContext(id);
     const auto& external = context->get().external;
+    if (has_streamed_buffers) {
+      if (weight_loader::streaming::IsStreamedPacking(
+              external->packing.c_str())) {
+        continue;
+      }
+      if (LiteRtStatus status = weight_loader_->PrepareAccessForBuffer(
+              external->id, request, &env);
+          status != kLiteRtStatusOk) {
+        return litert::Unexpected(
+            status,
+            absl::StrCat("External weight loader: failed to map external "
+                         "buffer id ",
+                         external->id, " for compilation"));
+      }
+    }
+    ++num_mapped;
     const weight_loader::WeightAccess* access =
         weight_loader_->GetExternalWeightByBuffer(external->id);
     LiteRtTensorBuffer host_buffer =
@@ -1003,9 +1038,141 @@ Expected<void> LiteRtCompiledModelT::ResolveExternalWeightsForCompilation(
   jit_compilation_options->weight_loader = weight_loader_;
   LITERT_LOG(LITERT_INFO,
              "External weight loader: %zu external constants mapped for "
-             "compilation",
-             external_ids.size());
+             "compilation, %zu streamed",
+             num_mapped, external_ids.size() - num_mapped);
   return {};
+}
+
+namespace {
+
+// The streamed external buffers of `model`: those that its constants refer
+// to, and those that only its flatbuffer still lists (a model that was
+// compiled ahead of time has no constant left for a bank that a compiled
+// partition reads).
+std::vector<litert::internal::StreamedBufferInfo> CollectStreamedBuffers(
+    LiteRtModelT& model) {
+  std::vector<litert::internal::StreamedBufferInfo> streamed;
+  const std::vector<std::string>& groups = model.ExternalBufferGroups();
+  auto* buffers = model.Buffers();
+  for (LiteRtModelT::BufferId id = 1; id < buffers->NumBuffers(); ++id) {
+    auto context = buffers->GetContext(id);
+    if (!context || !context->get().external.has_value()) {
+      continue;
+    }
+    const auto& external = *context->get().external;
+    if (!weight_loader::streaming::IsStreamedPacking(
+            external.packing.c_str())) {
+      continue;
+    }
+    litert::internal::StreamedBufferInfo info;
+    info.external_buffer_id = external.id;
+    info.model_buffer_id = static_cast<int32_t>(id);
+    info.packing = external.packing;
+    if (external.group < groups.size()) {
+      info.group_name = groups[external.group];
+    }
+    info.group_offset = external.offset;
+    info.length = external.length;
+    streamed.push_back(std::move(info));
+  }
+
+  const tflite::Model* packed_model =
+      litert::internal::GetTflFlatbuffer(model).PackedModel();
+  if (packed_model != nullptr && packed_model->external_buffers() != nullptr) {
+    const auto* packed_groups = packed_model->external_buffer_groups();
+    for (const tflite::ExternalBuffer* external :
+         *packed_model->external_buffers()) {
+      if (external == nullptr || external->packing() == nullptr ||
+          !weight_loader::streaming::IsStreamedPacking(
+              external->packing()->c_str())) {
+        continue;
+      }
+      litert::internal::StreamedBufferInfo info;
+      info.external_buffer_id = external->id();
+      info.model_buffer_id = -1;
+      info.packing = external->packing()->str();
+      if (packed_groups != nullptr &&
+          external->group() < packed_groups->size() &&
+          packed_groups->Get(external->group()) != nullptr &&
+          packed_groups->Get(external->group())->name() != nullptr) {
+        info.group_name = packed_groups->Get(external->group())->name()->str();
+      }
+      info.group_offset = external->offset();
+      info.length = external->length();
+      // After the constants: Build() keeps the first of an id, and adds the
+      // model buffer id of a later one.
+      streamed.push_back(std::move(info));
+    }
+  }
+  return streamed;
+}
+
+}  // namespace
+
+Expected<void> LiteRtCompiledModelT::PublishWeightStreamSources(
+    LiteRtModelT& model, LiteRtOptions options) {
+  // The values of the weight streaming options are runtime settings: they
+  // never change the compilation cache key.
+  litert::internal::SetConstantHashOnWeightStreamingOptions(options->options);
+
+  std::vector<litert::internal::StreamedBufferInfo> streamed =
+      CollectStreamedBuffers(model);
+  if (streamed.empty()) {
+    return {};
+  }
+  LITERT_ASSIGN_OR_RETURN(
+      const std::vector<litert::internal::WeightBankDescriptor> banks,
+      litert::internal::GetWeightBankDescriptors(options->options));
+
+  // The loader that tells where the other streamed buffers are. It is the
+  // loader that the compilation and the runtime go on to use.
+  if (options->weight_loader != nullptr) {
+    weight_loader_ = options->weight_loader;
+  } else if (const tflite::Model* packed_model =
+                 litert::internal::GetTflFlatbuffer(model).PackedModel();
+             packed_model != nullptr) {
+    weight_loader_owned_ = weight_loader::CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), packed_model, model_directory_,
+        std::move(options->scoped_weight_source),
+        static_cast<const weight_loader::WeightInMemoryMap*>(
+            options->weight_in_memory_map),
+        std::static_pointer_cast<weight_loader::WebWeightUploader>(
+            options->web_weight_uploader));
+    weight_loader_ = weight_loader_owned_.get();
+  }
+
+  LITERT_ASSIGN_OR_RETURN(weight_stream_sources_,
+                          litert::internal::WeightStreamSources::Build(
+                              std::move(streamed), banks, weight_loader_));
+  LITERT_ASSIGN_OR_RETURN(LiteRtOpaqueOptions node,
+                          weight_stream_sources_->CreateOptionsNode());
+  if (LiteRtStatus status = LiteRtAppendOpaqueOptions(&options->options, node);
+      status != kLiteRtStatusOk) {
+    LiteRtDestroyOpaqueOptions(node);
+    return litert::Unexpected(
+        status, "Failed to attach the weight stream source table");
+  }
+  // Share the loader with the compilation and runtime steps of Create();
+  // Create() restores options->weight_loader before returning so the caller's
+  // options never retain a pointer to weight_loader_owned_.
+  if (options->weight_loader == nullptr) {
+    options->weight_loader = weight_loader_;
+  }
+  LITERT_LOG(LITERT_INFO,
+             "Weight streaming: %zu streamed external buffers located",
+             weight_stream_sources_->size());
+  return {};
+}
+
+bool LiteRtCompiledModelT::IsUnmappedStreamedBuffer(
+    uint32_t external_buffer_id) const {
+  if (weight_stream_sources_ == nullptr || weight_loader_ == nullptr) {
+    return false;
+  }
+  const weight_loader::WeightInfo* info =
+      weight_loader_->FindWeightInfoByBuffer(external_buffer_id);
+  return info != nullptr &&
+         weight_loader::streaming::IsStreamedPacking(info->packing);
 }
 
 Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
@@ -1023,6 +1190,24 @@ Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
     for (const auto& [tensor_index, external_buffer_id] : external_buffer_ids) {
       const weight_loader::WeightAccess* weight_access =
           weight_loader_->GetExternalWeightByBuffer(external_buffer_id);
+      if ((weight_access == nullptr ||
+           weight_access->GetHostBuffer() == nullptr) &&
+          IsUnmappedStreamedBuffer(external_buffer_id)) {
+        // A streamed buffer whose op was left on the CPU: map it now, as a
+        // CPU-only model does, and let the operating system page it in.
+        weight_loader::WeightAccessRequest request;
+        request.cpu = true;
+        if (LiteRtStatus status = weight_loader_->PrepareAccessForBuffer(
+                external_buffer_id, request, env_);
+            status != kLiteRtStatusOk) {
+          return litert::Unexpected(
+              status, absl::StrCat("Failed to map streamed external buffer id ",
+                                   external_buffer_id, " for the CPU (tensor ",
+                                   tensor_index, ")"));
+        }
+        weight_access =
+            weight_loader_->GetExternalWeightByBuffer(external_buffer_id);
+      }
       if (!weight_access) {
         return litert::Unexpected(
             kLiteRtStatusErrorRuntimeFailure,
@@ -1241,6 +1426,15 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
   const bool maybe_using_compiler_plugin =
       (hw_accelerators & (kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorGpu)) !=
       0;
+
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  // Before a compiler plugin is loaded (it reads the options when it is) and
+  // whether or not the model is compiled already: the dispatch library needs
+  // the table as well. A CPU-only model maps its streamed buffers instead.
+  if (maybe_using_compiler_plugin && options != nullptr) {
+    LITERT_RETURN_IF_ERROR(PublishWeightStreamSources(model, options));
+  }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
   // If a compiler plugin may be used then apply the plugins to the model and
   // initialize the compiled model from the translated LiteRt model.
@@ -1476,8 +1670,37 @@ Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
     }
   }
 
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  // InitializeModel() attaches the weight stream source table to the options
+  // of a model with streamed buffers, and may temporarily publish the
+  // compiled model's own weight loader on `jit_compilation_options` while
+  // compilation and delegates run. Both are undone on every way out of this
+  // function: the table payload and `weight_loader_owned_` belong to the
+  // compiled model, and the table's file handles to this call. Declared
+  // before the modifier below, so that it runs after it and finds the node at
+  // the end of the list again.
+  weight_loader::WeightLoader* const caller_weight_loader =
+      jit_compilation_options->weight_loader;
+  auto restore_weight_streaming_options = absl::MakeCleanup([&]() {
+    jit_compilation_options->weight_loader = caller_weight_loader;
+    if (!litert::internal::PopWeightStreamSourcesNode(
+            &jit_compilation_options->options)) {
+      LITERT_LOG(LITERT_ERROR,
+                 "The weight stream sources node is not at the end of the "
+                 "options and cannot be removed.");
+    }
+  });
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+
   LITERT_RETURN_IF_ERROR(compiled_model->InitializeModel(
       *model, hardware_accelerators, jit_compilation_options, *env));
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  if (compiled_model->weight_stream_sources_ != nullptr) {
+    // The model that the buffer ids belong to is compiled, or was not for a
+    // plugin to see: from here on a buffer is known by its external id.
+    compiled_model->weight_stream_sources_->ClearModelBufferIds();
+  }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
   LITERT_RETURN_IF_ERROR(compiled_model->InitializeRuntime(
       env, hardware_accelerators, jit_compilation_options));
@@ -2299,6 +2522,12 @@ Expected<void> PrepareExternalWeightsForJit(
       continue;
     }
     const uint32_t ext_buf_id = ctx->get().external->id;
+    if (weight_loader::streaming::IsStreamedPacking(
+            ctx->get().external->packing.c_str())) {
+      // Never mapped for compilation: the plugin sees a constant without
+      // bytes and the weight stream source table.
+      continue;
+    }
     if (loader->FindWeightInfoByBuffer(ext_buf_id) == nullptr) {
       continue;
     }

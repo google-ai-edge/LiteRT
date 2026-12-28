@@ -127,8 +127,12 @@ constexpr char kPostAllocBytesField[] = "post_alloc_bytes";
 constexpr char kPostAllocDeviceField[] = "post_alloc_device";
 constexpr char kGateSoftcapField[] = "gate_softcap";
 constexpr char kUpSoftcapField[] = "up_softcap";
-constexpr int kMaxExtraFields = 12;
-constexpr int kCreatorFields = kFields + 13;
+// Optional trailing field serialized ONLY for streamed sources (§7):
+// 2 x int64 = {external_buffer_id, record_stride}. Resident models omit it and
+// serialize byte-identically to before.
+constexpr char kStreamBlockField[] = "stream_block";
+constexpr int kMaxExtraFields = 13;
+constexpr int kCreatorFields = kFields + 14;
 constexpr int kPieces = 14;
 static_assert(kMoeHiddenRotationMaxDim == kLiteRtNvidiaMoeHiddenRotationMaxDim);
 static_assert(kMoeStageMaxSlots == kLiteRtNvidiaMoeStageMaxSlots);
@@ -651,6 +655,10 @@ struct Arena {
   int32_t top_k = 0;
   int32_t model_dim = 0;
   int32_t hidden_dim = 0;
+  // Non-owning registry tracking for automatic release when the last plugin
+  // owning this arena is destroyed.
+  std::string registry_key;
+  bool registered_in_registry = false;
 };
 
 std::string ArenaKey(const MoeExpertSource& source) {
@@ -1472,6 +1480,15 @@ bool SetArenaPointers(const MoeExpertSource& source, const ArenaLayout& layout,
   return true;
 }
 
+// Shared box held by an unattached deserialized MoePlugin so that when the
+// first plugin of an engine attaches and triggers a parallel batch load of all
+// announced layers, the other plugins of the engine take ownership of their
+// preloaded arenas without the global registry holding strong references.
+struct AnnouncedArenaBox {
+  std::mutex mutex;
+  std::shared_ptr<Arena> arena;
+};
+
 // An arena to load, and what became of it.
 struct ArenaLoad {
   MoeExpertSource source;
@@ -1487,6 +1504,7 @@ struct ArenaLoad {
   // several times a token) and its place in the order of the announcements.
   size_t use_count = 1;
   size_t announce_order = 0;
+  std::vector<std::weak_ptr<AnnouncedArenaBox>> boxes;
 };
 
 // The threads that load a batch of arenas, a layer each at a time:
@@ -1595,7 +1613,7 @@ struct PrefillPrefetchPlan {
 };
 
 struct PendingPromotionBatch {
-  std::vector<std::shared_ptr<Arena>> arenas;
+  std::vector<std::weak_ptr<Arena>> arenas;
   uint64_t planned_free_after = 0;
   uint64_t post_alloc_hint = 0;
   bool manual_mode = false;
@@ -1604,7 +1622,9 @@ struct PendingPromotionBatch {
 
 struct Registry {
   std::mutex mutex;
-  std::map<std::string, std::shared_ptr<Arena>> arenas;
+  // Non-owning index: arenas are owned by the plugins attached to them and are
+  // freed automatically when the last engine/plugin referencing them dies.
+  std::map<std::string, std::weak_ptr<Arena>> arenas;
   // The arenas the plugins of deserialized engines will ask for, with their
   // cumulative use counts and announcement order, until the first of them is
   // asked for.
@@ -1624,11 +1644,77 @@ struct Registry {
   size_t prefetch_buffer_bytes = 0;
   size_t device_bytes = 0;
   size_t host_bytes = 0;
+  // Test-only retention for standalone LoadMoeArena() calls without a plugin.
+  std::vector<std::shared_ptr<Arena>> test_loaded_arenas;
 };
 
 Registry& GetRegistry() {
   static auto* const registry = new Registry();
   return *registry;
+}
+
+void DestroyRegisteredArena(Arena* arena) {
+  if (arena == nullptr) return;
+  void* prefetch_to_free = nullptr;
+  if (arena->registered_in_registry) {
+    // Declare keep_alive outside the lock so no other Arena can drop to zero
+    // refcount while registry.mutex is held.
+    std::vector<std::shared_ptr<Arena>> keep_alive;
+    Registry& registry = GetRegistry();
+    {
+      std::lock_guard<std::mutex> lock(registry.mutex);
+      if (arena->on_device) {
+        registry.device_bytes = registry.device_bytes >= arena->bytes
+                                    ? registry.device_bytes - arena->bytes
+                                    : 0;
+      } else {
+        registry.host_bytes = registry.host_bytes >= arena->bytes
+                                  ? registry.host_bytes - arena->bytes
+                                  : 0;
+      }
+      if (!arena->registry_key.empty()) {
+        auto it = registry.arenas.find(arena->registry_key);
+        if (it != registry.arenas.end() && it->second.expired()) {
+          registry.arenas.erase(it);
+        }
+      }
+      for (auto it = registry.pending_batches.begin();
+           it != registry.pending_batches.end();) {
+        const bool any_live = std::any_of(
+            it->second.arenas.begin(), it->second.arenas.end(),
+            [](const std::weak_ptr<Arena>& w) { return !w.expired(); });
+        if (!any_live) {
+          it = registry.pending_batches.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (registry.prefetch_buffer != nullptr) {
+        bool any_prefetch = false;
+        for (auto it = registry.arenas.begin(); it != registry.arenas.end();) {
+          if (auto live = it->second.lock()) {
+            if (!live->on_device && live->use_prefetch_buffer) {
+              any_prefetch = true;
+            }
+            keep_alive.push_back(std::move(live));
+            ++it;
+          } else {
+            it = registry.arenas.erase(it);
+          }
+        }
+        if (!any_prefetch) {
+          prefetch_to_free = registry.prefetch_buffer;
+          registry.prefetch_buffer = nullptr;
+          registry.prefetch_buffer_bytes = 0;
+        }
+      }
+    }
+  }
+  RelaxedCaptureScope relaxed;
+  if (prefetch_to_free != nullptr) {
+    cudaFree(prefetch_to_free);
+  }
+  delete arena;
 }
 
 void DisablePrefetchGroupLocked(PrefillPrefetchGroup* group,
@@ -1873,17 +1959,29 @@ void ForkNextPrefillPrefetch(PrefillPrefetchGroup* group,
   }
 }
 
-void SyncHostedPrefetchPointers(Registry* registry) {
-  for (auto& entry : registry->arenas) {
-    Arena* a = entry.second.get();
-    if (a != nullptr && !a->on_device && a->use_prefetch_buffer) {
+void SyncHostedPrefetchPointers(
+    Registry* registry,
+    std::vector<std::shared_ptr<Arena>>* keep_alive = nullptr) {
+  for (auto it = registry->arenas.begin(); it != registry->arenas.end();) {
+    auto a = it->second.lock();
+    if (!a) {
+      it = registry->arenas.erase(it);
+      continue;
+    }
+    if (!a->on_device && a->use_prefetch_buffer) {
       a->prefetch_buffer = registry->prefetch_buffer;
       a->prefetch_buffer_bytes = registry->prefetch_buffer_bytes;
     }
+    if (keep_alive != nullptr) {
+      keep_alive->push_back(std::move(a));
+    }
+    ++it;
   }
 }
 
-bool EnsurePrefetchBuffer(Registry* registry, size_t needed_bytes) {
+bool EnsurePrefetchBuffer(
+    Registry* registry, size_t needed_bytes,
+    std::vector<std::shared_ptr<Arena>>* keep_alive = nullptr) {
   if (needed_bytes == 0) return true;
   if (g_fail_device_alloc_for_test.load(std::memory_order_relaxed)) {
     return false;
@@ -1903,7 +2001,7 @@ bool EnsurePrefetchBuffer(Registry* registry, size_t needed_bytes) {
   }
   registry->prefetch_buffer = new_buf;
   registry->prefetch_buffer_bytes = needed_bytes;
-  SyncHostedPrefetchPointers(registry);
+  SyncHostedPrefetchPointers(registry, keep_alive);
   return true;
 }
 
@@ -2261,7 +2359,12 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
         any_device_fallback = true;
       }
     }
-    auto arena = std::make_shared<Arena>();
+    std::shared_ptr<Arena> arena(new (std::nothrow) Arena(),
+                                 DestroyRegisteredArena);
+    if (arena == nullptr) {
+      load.error = "failed to allocate Arena object";
+      continue;
+    }
     if (on_device) {
       arena->bytes = load.layout.total;
       arena->on_device = true;
@@ -2788,35 +2891,52 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
 // the announced ones in with it, several at a time (AcquireArena). Repeated
 // announcements (shared or looped layers, several signatures) raise
 // `use_count`, so the arenas read most often take device memory first.
-void AnnounceArena(const MoeExpertSource& source, int32_t experts,
-                   int32_t top_k, int32_t model_dim, int32_t hidden_dim,
-                   uint64_t post_alloc_hint = 0,
-                   bool post_alloc_device = false) {
-  Registry& registry = GetRegistry();
-  std::lock_guard<std::mutex> lock(registry.mutex);
-  std::string key = ArenaKey(source);
-  if (registry.arenas.count(key) != 0) return;
-  uint64_t& announced_hint = post_alloc_device
-                                 ? registry.announced_post_alloc_device_hint
-                                 : registry.announced_post_alloc_hint;
-  if (post_alloc_hint > announced_hint) announced_hint = post_alloc_hint;
-  for (auto& announced : registry.announced) {
-    if (announced.first == key) {
-      if (top_k > announced.second.top_k) {
-        announced.second.top_k = top_k;
+std::shared_ptr<AnnouncedArenaBox> AnnounceArena(
+    const MoeExpertSource& source, int32_t experts, int32_t top_k,
+    int32_t model_dim, int32_t hidden_dim, uint64_t post_alloc_hint = 0,
+    bool post_alloc_device = false) {
+  auto box = std::make_shared<AnnouncedArenaBox>();
+  std::shared_ptr<Arena> existing;
+  {
+    Registry& registry = GetRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    std::string key = ArenaKey(source);
+    if (const auto found = registry.arenas.find(key);
+        found != registry.arenas.end()) {
+      existing = found->second.lock();
+      if (existing != nullptr) {
+        box->arena = existing;
+        return box;
       }
-      ++announced.second.use_count;
-      return;
+      registry.arenas.erase(found);
     }
+    uint64_t& announced_hint = post_alloc_device
+                                   ? registry.announced_post_alloc_device_hint
+                                   : registry.announced_post_alloc_hint;
+    if (post_alloc_hint > announced_hint) announced_hint = post_alloc_hint;
+    for (auto& announced : registry.announced) {
+      if (announced.first == key) {
+        if (top_k > announced.second.top_k) {
+          announced.second.top_k = top_k;
+        }
+        ++announced.second.use_count;
+        announced.second.boxes.push_back(box);
+        return box;
+      }
+    }
+    ArenaLoad load{source, experts, top_k, model_dim, hidden_dim};
+    load.announce_order = registry.next_announce_order++;
+    load.boxes.push_back(box);
+    registry.announced.emplace_back(std::move(key), std::move(load));
   }
-  ArenaLoad load{source, experts, top_k, model_dim, hidden_dim};
-  load.announce_order = registry.next_announce_order++;
-  registry.announced.emplace_back(std::move(key), std::move(load));
+  return box;
 }
 
 // Closes a pending promotion batch without promoting any arena. Requires
 // `registry->mutex` to be held.
-void CloseBatchUnpromotedLocked(Registry* registry, Arena* arena) {
+void CloseBatchUnpromotedLocked(
+    Registry* registry, Arena* arena,
+    std::vector<std::shared_ptr<Arena>>* keep_alive) {
   if (arena == nullptr ||
       !arena->promotion_pending.load(std::memory_order_relaxed)) {
     return;
@@ -2825,8 +2945,11 @@ void CloseBatchUnpromotedLocked(Registry* registry, Arena* arena) {
   if (batch_it != registry->pending_batches.end()) {
     PendingPromotionBatch batch = std::move(batch_it->second);
     registry->pending_batches.erase(batch_it);
-    for (const std::shared_ptr<Arena>& a : batch.arenas) {
-      a->promotion_pending.store(false, std::memory_order_release);
+    for (const std::weak_ptr<Arena>& weak_a : batch.arenas) {
+      if (auto a = weak_a.lock()) {
+        a->promotion_pending.store(false, std::memory_order_release);
+        keep_alive->push_back(std::move(a));
+      }
     }
   } else {
     arena->promotion_pending.store(false, std::memory_order_release);
@@ -2842,10 +2965,11 @@ void CloseBatchUnpromotedLocked(Registry* registry, Arena* arena) {
 // Requires `registry->mutex`, a stream that is not capturing, and the batch's
 // arenas still pending promotion.
 void ReplanBatchAtFirstRun(Registry* registry,
-                           const PendingPromotionBatch& batch,
+                           const std::vector<std::shared_ptr<Arena>>& batch_arenas,
                            uint64_t batch_id, cudaStream_t stream,
-                           uint64_t cur_free, uint64_t headroom_bytes) {
-  const size_t n = batch.arenas.size();
+                           uint64_t cur_free, uint64_t headroom_bytes,
+                           std::vector<std::shared_ptr<Arena>>* keep_alive) {
+  const size_t n = batch_arenas.size();
   const auto round_up = [](uint64_t bytes) {
     return MoePlacementRoundUp(bytes, kMoeDeviceGranuleBytes);
   };
@@ -2855,10 +2979,18 @@ void ReplanBatchAtFirstRun(Registry* registry,
   // Whether an arena the plan does not move keeps the shared prefetch buffer
   // in use: it is then free to share and never released.
   bool others_use_prefetch = false;
-  for (const auto& entry : registry->arenas) {
-    const Arena* a = entry.second.get();
-    if (a == nullptr || a->on_device || !a->use_prefetch_buffer) continue;
-    if (a->batch_id != batch_id || !is_movable(*a)) others_use_prefetch = true;
+  for (auto it = registry->arenas.begin(); it != registry->arenas.end();) {
+    auto a = it->second.lock();
+    if (!a) {
+      it = registry->arenas.erase(it);
+      continue;
+    }
+    if (!a->on_device && a->use_prefetch_buffer &&
+        (a->batch_id != batch_id || !is_movable(*a))) {
+      others_use_prefetch = true;
+    }
+    keep_alive->push_back(std::move(a));
+    ++it;
   }
 
   const int32_t stage_slots_cfg = MoeStageSlotsConfig();
@@ -2868,7 +3000,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
   bool any_movable = false;
   bool movable_use_prefetch = false;
   for (size_t i = 0; i < n; ++i) {
-    const Arena& a = *batch.arenas[i];
+    const Arena& a = *batch_arenas[i];
     MoeOffloadArena& planned = plan_arenas[i];
     planned.device_bytes = a.bytes;
     planned.host_bytes = a.bytes;
@@ -2965,7 +3097,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
   // if only they use it, the prefetch buffer.
   static_cast<void>(cudaStreamSynchronize(stream));
   for (size_t i = 0; i < n; ++i) {
-    Arena* a = batch.arenas[i].get();
+    Arena* a = batch_arenas[i].get();
     if (plan_arenas[i].movable == 0) continue;
     if (a->stage_memory != nullptr) {
       cudaFree(a->stage_memory);
@@ -2988,7 +3120,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
   uint64_t promoted_bytes = 0;
   bool stopped = false;
   for (size_t i = 0; i < n && !stopped; ++i) {
-    Arena* a = batch.arenas[i].get();
+    Arena* a = batch_arenas[i].get();
     if (plan_arenas[i].movable == 0 || plan.on_device[i] == 0) continue;
     if (!fits(a->bytes, promote_headroom)) {
       std::fprintf(stderr,
@@ -3053,7 +3185,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
   if (plan.prefetch_bytes > 0) {
     const size_t need = static_cast<size_t>(plan.prefetch_bytes);
     if (registry->prefetch_buffer_bytes >= need || fits(need, headroom_bytes)) {
-      prefetch_ok = EnsurePrefetchBuffer(registry, need);
+      prefetch_ok = EnsurePrefetchBuffer(registry, need, keep_alive);
     }
   }
   const bool stage_sticky = MoeStageStickyEnabled();
@@ -3064,7 +3196,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
   uint64_t pinned_total = 0;
   bool any_stage = false;
   for (size_t i = 0; i < n; ++i) {
-    Arena* a = batch.arenas[i].get();
+    Arena* a = batch_arenas[i].get();
     const MoeOffloadArena& planned = plan_arenas[i];
     if (planned.movable == 0 || a->on_device) continue;
     ++hosted_count;
@@ -3102,7 +3234,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
   // 4. The zeroed stages are visible to every stream, and the hosted arenas
   // point at the prefetch buffer there is now.
   if (any_stage) static_cast<void>(cudaStreamSynchronize(nullptr));
-  SyncHostedPrefetchPointers(registry);
+  SyncHostedPrefetchPointers(registry, keep_alive);
 
   size_t after_free = 0;
   size_t after_total = 0;
@@ -3145,6 +3277,9 @@ void ReplanBatchAtFirstRun(Registry* registry,
 // and `pointers` never change for the life of the arena.
 void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
   if (trigger_arena == nullptr) return;
+  // Declared before registry.mutex so Arenas never destruct while locked.
+  std::vector<std::shared_ptr<Arena>> keep_alive;
+  std::vector<std::shared_ptr<Arena>> live_arenas;
   Registry& registry = GetRegistry();
   std::lock_guard<std::mutex> lock(registry.mutex);
   if (!trigger_arena->promotion_pending.load(std::memory_order_relaxed)) {
@@ -3161,7 +3296,7 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
                  "[LiteRtNvidiaMoe] first run: closing batch unpromoted (%s)\n",
                  cap_err != cudaSuccess ? "cudaStreamIsCapturing failed"
                                         : "stream is capturing");
-    CloseBatchUnpromotedLocked(&registry, trigger_arena);
+    CloseBatchUnpromotedLocked(&registry, trigger_arena, &keep_alive);
     return;
   }
 
@@ -3174,6 +3309,16 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
 
   PendingPromotionBatch batch = std::move(batch_it->second);
   registry.pending_batches.erase(batch_it);
+  live_arenas.reserve(batch.arenas.size());
+  for (const std::weak_ptr<Arena>& weak_a : batch.arenas) {
+    if (auto a = weak_a.lock()) {
+      live_arenas.push_back(std::move(a));
+    }
+  }
+  if (live_arenas.empty()) {
+    trigger_arena->promotion_pending.store(false, std::memory_order_release);
+    return;
+  }
 
   // Another thread may be capturing globally; keep promotion's CUDA calls in
   // relaxed capture mode for the duration of this scope.
@@ -3218,20 +3363,21 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
       MoeSafePromoteEnabled() && MoeFinalFreeBytes() >= 0 &&
       !g_fail_device_alloc_for_test.load(std::memory_order_relaxed) &&
       std::any_of(
-          batch.arenas.begin(), batch.arenas.end(),
+          live_arenas.begin(), live_arenas.end(),
           [](const std::shared_ptr<Arena>& a) { return a->multi_row_stage; })) {
-    ReplanBatchAtFirstRun(&registry, batch, batch_id, stream, cur_free,
-                          static_cast<uint64_t>(MoeFinalFreeBytes()));
+    ReplanBatchAtFirstRun(&registry, live_arenas, batch_id, stream, cur_free,
+                          static_cast<uint64_t>(MoeFinalFreeBytes()),
+                          &keep_alive);
     replanned = true;
   }
 
   if (!replanned && mem_ok && MoePromoteEnabled() && !batch.manual_mode &&
-      batch.has_hint && !batch.arenas.empty()) {
-    std::vector<uint8_t> current_on_device(batch.arenas.size(), 1);
-    std::vector<MoeArenaCost> costs(batch.arenas.size());
+      batch.has_hint && !live_arenas.empty()) {
+    std::vector<uint8_t> current_on_device(live_arenas.size(), 1);
+    std::vector<MoeArenaCost> costs(live_arenas.size());
     bool any_host_promotable = false;
-    for (size_t i = 0; i < batch.arenas.size(); ++i) {
-      const Arena& a = *batch.arenas[i];
+    for (size_t i = 0; i < live_arenas.size(); ++i) {
+      const Arena& a = *live_arenas[i];
       const bool keep_pinned = a.on_device || !a.promotable;
       current_on_device[i] = keep_pinned ? 1 : 0;
       if (!keep_pinned) any_host_promotable = true;
@@ -3254,8 +3400,8 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
                            current_on_device, costs);
 
       std::vector<Arena*> to_promote;
-      for (size_t i = 0; i < batch.arenas.size(); ++i) {
-        Arena* a = batch.arenas[i].get();
+      for (size_t i = 0; i < live_arenas.size(); ++i) {
+        Arena* a = live_arenas[i].get();
         if (!a->on_device && a->promotable && promo.on_device[i] != 0) {
           to_promote.push_back(a);
         }
@@ -3275,32 +3421,38 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
         };
         size_t max_remaining_prefetch = 0;
         bool other_batch_uses_prefetch = false;
-        for (const auto& entry : registry.arenas) {
-          const Arena* a = entry.second.get();
-          if (a == nullptr || a->on_device || !a->use_prefetch_buffer ||
-              is_promoting(a)) {
+        for (auto it = registry.arenas.begin(); it != registry.arenas.end();) {
+          auto a = it->second.lock();
+          if (!a) {
+            it = registry.arenas.erase(it);
             continue;
           }
-          if (a->batch_id != batch_id) {
-            other_batch_uses_prefetch = true;
+          if (!a->on_device && a->use_prefetch_buffer &&
+              !is_promoting(a.get())) {
+            if (a->batch_id != batch_id) {
+              other_batch_uses_prefetch = true;
+            }
+            if (a->bytes > max_remaining_prefetch) {
+              max_remaining_prefetch = a->bytes;
+            }
           }
-          if (a->bytes > max_remaining_prefetch) {
-            max_remaining_prefetch = a->bytes;
-          }
+          keep_alive.push_back(std::move(a));
+          ++it;
         }
         if (max_remaining_prefetch == 0 &&
             registry.prefetch_buffer != nullptr) {
           cudaFree(registry.prefetch_buffer);
           registry.prefetch_buffer = nullptr;
           registry.prefetch_buffer_bytes = 0;
-          SyncHostedPrefetchPointers(&registry);
+          SyncHostedPrefetchPointers(&registry, &keep_alive);
         } else if (!other_batch_uses_prefetch && max_remaining_prefetch > 0 &&
                    max_remaining_prefetch < registry.prefetch_buffer_bytes) {
           cudaFree(registry.prefetch_buffer);
           registry.prefetch_buffer = nullptr;
           registry.prefetch_buffer_bytes = 0;
-          if (!EnsurePrefetchBuffer(&registry, max_remaining_prefetch)) {
-            SyncHostedPrefetchPointers(&registry);
+          if (!EnsurePrefetchBuffer(&registry, max_remaining_prefetch,
+                                    &keep_alive)) {
+            SyncHostedPrefetchPointers(&registry, &keep_alive);
           }
         }
 
@@ -3471,7 +3623,7 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
     }
   }
 
-  for (const std::shared_ptr<Arena>& a : batch.arenas) {
+  for (const std::shared_ptr<Arena>& a : live_arenas) {
     a->promotion_pending.store(false, std::memory_order_release);
   }
 }
@@ -3481,12 +3633,19 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
                                     int32_t model_dim, int32_t hidden_dim,
                                     uint64_t post_alloc_hint = 0,
                                     bool post_alloc_device = false) {
+  // Keep any temporary loads alive until after registry.mutex unlocks so
+  // DestroyRegisteredArena cannot re-enter registry.mutex.
+  std::vector<ArenaLoad> loads;
+  std::shared_ptr<Arena> result;
   Registry& registry = GetRegistry();
   std::lock_guard<std::mutex> lock(registry.mutex);
   const std::string key = ArenaKey(source);
   if (const auto found = registry.arenas.find(key);
       found != registry.arenas.end()) {
-    return found->second;
+    if (auto existing = found->second.lock()) {
+      return existing;
+    }
+    registry.arenas.erase(found);
   }
   // The announced arenas and this one, the ones read most often first, and
   // among equally used ones this arena, then the others as announced: the
@@ -3497,7 +3656,14 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
   raw_loads.reserve(registry.announced.size() + 1);
   bool has_requested = false;
   for (auto& announced : registry.announced) {
-    if (announced.first == key) {
+    const bool is_requested = (announced.first == key);
+    const bool any_live_box = std::any_of(
+        announced.second.boxes.begin(), announced.second.boxes.end(),
+        [](const std::weak_ptr<AnnouncedArenaBox>& b) { return !b.expired(); });
+    if (!is_requested && !any_live_box) {
+      continue;
+    }
+    if (is_requested) {
       has_requested = true;
       if (top_k > announced.second.top_k) {
         announced.second.top_k = top_k;
@@ -3520,7 +3686,6 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
                           raw_keys[i] == key ? 0 : load.announce_order + 1});
   }
   std::vector<std::string> keys;
-  std::vector<ArenaLoad> loads;
   keys.reserve(raw_loads.size());
   loads.reserve(raw_loads.size());
   for (const size_t idx : OrderMoeArenaPlacement(priorities)) {
@@ -3590,9 +3755,21 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
     }
     load.arena->batch_id = batch_id;
     load.arena->arena_id = registry.next_arena_id++;
+    load.arena->registry_key = keys[i];
+    load.arena->registered_in_registry = true;
     load.arena->promotion_pending.store(true, std::memory_order_release);
     pending_batch.arenas.push_back(load.arena);
-    registry.arenas.emplace(keys[i], load.arena);
+    registry.arenas[keys[i]] = load.arena;
+    // Hand ownership of preloaded sibling arenas to their deserialized plugins.
+    for (const std::weak_ptr<AnnouncedArenaBox>& wb : load.boxes) {
+      if (auto box = wb.lock()) {
+        std::lock_guard<std::mutex> box_lock(box->mutex);
+        box->arena = load.arena;
+      }
+    }
+    if (keys[i] == key) {
+      result = load.arena;
+    }
   }
   if (!pending_batch.arenas.empty()) {
     registry.pending_batches.emplace(batch_id, std::move(pending_batch));
@@ -3603,10 +3780,7 @@ std::shared_ptr<Arena> AcquireArena(const MoeExpertSource& source,
                  "%d threads\n",
                  loads.size(), loaded_bytes / 1073741824.0, seconds, threads);
   }
-  for (size_t i = 0; i < keys.size(); ++i) {
-    if (keys[i] == key) return loads[i].arena;
-  }
-  return nullptr;
+  return result;
 }
 
 int64_t ActivationRows(const nvinfer1::Dims& dims, int32_t model_dim) {
@@ -3623,6 +3797,18 @@ int64_t ActivationRows(const nvinfer1::Dims& dims, int32_t model_dim) {
   }
   return rows;
 }
+
+struct StreamedStage {
+  void* buffer = nullptr;
+  int32_t slots = 0;
+  size_t bytes = 0;
+  ~StreamedStage() {
+    if (buffer != nullptr) {
+      cudaFree(buffer);
+      buffer = nullptr;
+    }
+  }
+};
 
 class MoePlugin final : public nvinfer1::IPluginV3,
                         public nvinfer1::IPluginV3OneCore,
@@ -3745,6 +3931,12 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       fields_[field_count++] = {kUpSoftcapField, &up_softcap_,
                                 nvinfer1::PluginFieldType::kFLOAT32, 1};
     }
+    if (source_.IsStreamed()) {
+      stream_block_[0] = static_cast<int64_t>(source_.stream_external_buffer_id);
+      stream_block_[1] = static_cast<int64_t>(source_.stream_record_stride);
+      fields_[field_count++] = {kStreamBlockField, stream_block_.data(),
+                                nvinfer1::PluginFieldType::kINT64, 2};
+    }
     field_collection_ = {field_count, fields_.data()};
   }
 
@@ -3770,9 +3962,22 @@ class MoePlugin final : public nvinfer1::IPluginV3,
         post_alloc_bytes_, post_alloc_device_, gate_softcap_, up_softcap_);
     if (copy != nullptr) {
       copy->arena_ = arena_;
+      copy->loading_enabled_ = loading_enabled_;
+      copy->runtime_phase_ = runtime_phase_;
+      copy->announced_box_ = announced_box_;
+      copy->pool_binder_ = pool_binder_;
+      copy->pool_binding_ = pool_binding_;
+      copy->pool_binding_valid_ = pool_binding_valid_;
+      copy->streamed_stage_ = streamed_stage_;
     }
     return copy;
   }
+
+  void SetLoadingEnabled(bool enabled) noexcept { loading_enabled_ = enabled; }
+  void SetAnnouncedBox(std::shared_ptr<AnnouncedArenaBox> box) noexcept {
+    announced_box_ = std::move(box);
+  }
+  void SetPoolBinder(MoePoolBinder* binder) noexcept { pool_binder_ = binder; }
 
   const char* getPluginName() const noexcept override { return kPluginName; }
   const char* getPluginVersion() const noexcept override {
@@ -3882,6 +4087,9 @@ class MoePlugin final : public nvinfer1::IPluginV3,
     }
     const LiteRtNvidiaMoeShape shape =
         Shape(ActivationRows(inputs[0].max, model_dim_));
+    if (source_.IsStreamed()) {
+      return LiteRtNvidiaMoeStreamedWorkspaceBytes(&shape);
+    }
     if (source_.weight_encoding == kMoeWeightsInt8) {
       return LiteRtNvidiaMoeInt8WorkspaceBytes(&shape);
     }
@@ -3899,15 +4107,81 @@ class MoePlugin final : public nvinfer1::IPluginV3,
       return 1;
     }
     if (SkipPluginFamily("moe")) return 0;
+    if (source_.IsStreamed()) {
+      if (!runtime_phase_) {
+        // Engine build tactic timing without a runtime streaming session.
+        return 0;
+      }
+      if (!pool_binding_valid_ || streamed_stage_ == nullptr ||
+          streamed_stage_->buffer == nullptr) {
+        return 1;
+      }
+      const int64_t rows = ActivationRows(input_desc[0].dims, model_dim_);
+      const LiteRtNvidiaMoeShape shape = Shape(rows);
+      if (rows < 1 || !LiteRtNvidiaMoeSupports(&shape) ||
+          workspace == nullptr) {
+        return 1;
+      }
+      LiteRtNvidiaMoePool pool = {};
+      pool.mailbox = pool_binding_.device_mailbox;
+      pool.pool_slot = pool_binding_.device_pool_slot;
+      pool.pool_records = pool_binding_.device_pool_records;
+      pool.pool_slots = pool_binding_.pool_slots;
+      pool.pool_slot_stride = pool_binding_.pool_slot_stride;
+      for (int p = 0; p < 9; ++p) {
+        pool.piece_offsets[p] = pool_binding_.piece_offsets[p];
+      }
+      pool.compact_scales = pool_binding_.compact_scales;
+      pool.group_rows = GroupRows() ? 1 : 0;
+      pool.weight_bits = pool_binding_.weight_bits;
+      pool.centered = pool_binding_.centered;
+      if (source_.hidden_rot_d != 0) {
+        const int32_t rot_base = BaseInputCount();
+        pool.hidden_rot_q2 = static_cast<const float*>(inputs[rot_base]);
+        pool.hidden_rot_q1 =
+            source_.hidden_rot_q1 != 0
+                ? static_cast<const float*>(inputs[rot_base + 1])
+                : nullptr;
+        pool.hidden_rot_d = source_.hidden_rot_d;
+      }
+      const LiteRtNvidiaMoeStage stage = {streamed_stage_->buffer,
+                                          streamed_stage_->slots,
+                                          /*sticky=*/1};
+      cudaError_t status = cudaSuccess;
+      if (logits_routed_ != 0) {
+        int32_t logits_stride = 0;
+        if (!LogitsStride(input_desc[1].dims, rows, &logits_stride)) {
+          return 1;
+        }
+        status = LiteRtNvidiaLaunchMoeInt4BlockLogitsStreamed(
+            &shape, &pool, &stage, inputs[0], inputs[1], logits_offset_,
+            logits_stride, logits_renormalize_, select_bf16_prob_, logits_fp32_,
+            static_cast<const float*>(inputs[2]), workspace, outputs[0],
+            stream);
+      } else {
+        status = LiteRtNvidiaLaunchMoeInt4BlockStreamed(
+            &shape, &pool, &stage, inputs[0],
+            static_cast<const int32_t*>(inputs[2]),
+            static_cast<const float*>(inputs[1]),
+            static_cast<const float*>(inputs[3]), workspace, outputs[0],
+            stream);
+      }
+      if (status != cudaSuccess) {
+        std::fprintf(stderr,
+                     "[LiteRtNvidiaMoe] streamed CUDA launch failed: %s (%d): "
+                     "%s\n",
+                     cudaGetErrorName(status), static_cast<int>(status),
+                     cudaGetErrorString(status));
+        return 1;
+      }
+      return 0;
+    }
     if (arena_ == nullptr) {
-      if (!MoeArenaLoadingEnabled()) {
+      if (!ArenaLoadingAllowed()) {
         // An engine build times the plugin without experts: nothing to do.
         return 0;
       }
-      arena_ = AcquireArena(
-          source_, experts_, top_k_, model_dim_, hidden_dim_,
-          post_alloc_bytes_ > 0 ? static_cast<uint64_t>(post_alloc_bytes_) : 0,
-          post_alloc_device_ != 0);
+      arena_ = AcquireOrTakeAnnouncedArena();
       if (arena_ == nullptr) {
         return 1;
       }
@@ -4194,25 +4468,95 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   nvinfer1::IPluginV3* attachToContext(
       nvinfer1::IPluginResourceContext* context) noexcept override {
     auto* copy = static_cast<MoePlugin*>(clone());
-    if (copy != nullptr && copy->arena_ == nullptr &&
-        MoeArenaLoadingEnabled()) {
-      copy->arena_ = AcquireArena(
-          source_, experts_, top_k_, model_dim_, hidden_dim_,
-          post_alloc_bytes_ > 0 ? static_cast<uint64_t>(post_alloc_bytes_) : 0,
-          post_alloc_device_ != 0);
+    if (copy == nullptr) return nullptr;
+    if (source_.IsStreamed()) {
+      if (copy->runtime_phase_ && copy->pool_binder_ != nullptr &&
+          !copy->pool_binding_valid_) {
+        ArenaLayout layout;
+        if (!LayoutArena(source_, experts_, model_dim_, hidden_dim_,
+                         /*compact=*/true, /*native_int2=*/false, &layout)) {
+          delete copy;
+          return nullptr;
+        }
+        MoePoolBindSpec spec;
+        spec.external_buffer_id = source_.stream_external_buffer_id;
+        spec.bank_length = static_cast<uint64_t>(experts_) *
+                           static_cast<uint64_t>(source_.stream_record_stride);
+        spec.experts = experts_;
+        spec.top_k = top_k_;
+        spec.model_dim = model_dim_;
+        spec.hidden_dim = hidden_dim_;
+        spec.scale_type = source_.scale_type;
+        spec.weight_encoding = source_.weight_encoding;
+        for (int i = 0; i < 3; ++i) {
+          spec.scale_repeat[i] =
+              static_cast<uint32_t>(layout.scale_repeat[i]);
+        }
+        spec.record_stride = source_.stream_record_stride;
+
+        MoePoolBinding binding;
+        if (!copy->pool_binder_->BindPool(spec, &binding) ||
+            binding.device_mailbox == nullptr ||
+            binding.device_pool_slot == nullptr ||
+            binding.device_pool_records == nullptr ||
+            binding.pool_slots < top_k_ || binding.pool_slots > experts_) {
+          delete copy;
+          return nullptr;
+        }
+
+        const int32_t max_stage =
+            std::min<int32_t>(experts_, kLiteRtNvidiaMoeStageMaxSlots);
+        const int32_t requested_stage =
+            binding.stage_slots > 0
+                ? binding.stage_slots
+                : std::min<int32_t>(experts_, std::max<int32_t>(top_k_, 32));
+        const int32_t stage_slots =
+            std::clamp(requested_stage, top_k_, max_stage);
+
+        LiteRtNvidiaMoeShape probe_shape = Shape(1);
+        LiteRtNvidiaMoeArena probe_arena = {};
+        probe_arena.compact_scales = binding.compact_scales;
+        probe_arena.expert_major = 1;
+        probe_arena.weight_bits = binding.weight_bits;
+        probe_arena.centered = binding.centered;
+        const size_t stage_bytes =
+            LiteRtNvidiaMoeStageBytes(&probe_shape, &probe_arena, stage_slots);
+        if (stage_bytes == 0) {
+          delete copy;
+          return nullptr;
+        }
+
+        auto stage = std::make_shared<StreamedStage>();
+        stage->slots = stage_slots;
+        stage->bytes = stage_bytes;
+        {
+          RelaxedCaptureScope relaxed;
+          if (cudaMalloc(&stage->buffer, stage_bytes) != cudaSuccess ||
+              cudaMemset(stage->buffer, 0, stage_bytes) != cudaSuccess) {
+            static_cast<void>(cudaGetLastError());
+            delete copy;
+            return nullptr;
+          }
+        }
+        copy->pool_binding_ = std::move(binding);
+        copy->pool_binding_valid_ = true;
+        copy->streamed_stage_ = std::move(stage);
+      }
+      return copy;
+    }
+    if (copy->arena_ == nullptr && copy->ArenaLoadingAllowed()) {
+      copy->arena_ = copy->AcquireOrTakeAnnouncedArena();
       arena_ = copy->arena_;
     }
-    if (copy != nullptr) {
-      copy->prefetch_group_ =
-          GetOrCreatePrefetchGroup(static_cast<const void*>(context));
-      if (copy->arena_ != nullptr) {
-        RegisterArenaInPrefetchGroup(copy->prefetch_group_, copy->arena_);
-        copy->arena_registered_in_group_ = true;
-      }
-      if (block_ != 0) {
-        // Made here, outside any graph capture of the context's stream.
-        copy->EnsureSideResources();
-      }
+    copy->prefetch_group_ =
+        GetOrCreatePrefetchGroup(static_cast<const void*>(context));
+    if (copy->arena_ != nullptr) {
+      RegisterArenaInPrefetchGroup(copy->prefetch_group_, copy->arena_);
+      copy->arena_registered_in_group_ = true;
+    }
+    if (block_ != 0) {
+      // Made here, outside any graph capture of the context's stream.
+      copy->EnsureSideResources();
     }
     return copy;
   }
@@ -4222,6 +4566,10 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   const nvinfer1::PluginFieldCollection* getFieldsToSerialize() noexcept
       override {
     return &field_collection_;
+  }
+
+  void SetRuntimePhase(bool runtime_phase) noexcept {
+    runtime_phase_ = runtime_phase;
   }
 
  private:
@@ -4340,7 +4688,32 @@ class MoePlugin final : public nvinfer1::IPluginV3,
   int64_t model_size_;
   std::array<int64_t, kPieces> offsets_{};
   std::array<int64_t, kPieces> sizes_{};
+  bool ArenaLoadingAllowed() const noexcept {
+    return loading_enabled_ || MoeArenaLoadingEnabled();
+  }
+
+  std::shared_ptr<Arena> AcquireOrTakeAnnouncedArena() noexcept {
+    if (announced_box_ != nullptr) {
+      std::lock_guard<std::mutex> box_lock(announced_box_->mutex);
+      if (announced_box_->arena != nullptr) {
+        return announced_box_->arena;
+      }
+    }
+    return AcquireArena(
+        source_, experts_, top_k_, model_dim_, hidden_dim_,
+        post_alloc_bytes_ > 0 ? static_cast<uint64_t>(post_alloc_bytes_) : 0,
+        post_alloc_device_ != 0);
+  }
+
   std::shared_ptr<Arena> arena_;
+  std::shared_ptr<AnnouncedArenaBox> announced_box_;
+  bool loading_enabled_ = false;
+  bool runtime_phase_ = false;
+  MoePoolBinder* pool_binder_ = nullptr;
+  MoePoolBinding pool_binding_;
+  bool pool_binding_valid_ = false;
+  std::shared_ptr<StreamedStage> streamed_stage_;
+  std::array<int64_t, 2> stream_block_{};
   std::shared_ptr<PrefillPrefetchGroup> prefetch_group_;
   bool arena_registered_in_group_ = false;
   std::array<nvinfer1::PluginField, kFields + kMaxExtraFields> fields_;
@@ -4349,8 +4722,11 @@ class MoePlugin final : public nvinfer1::IPluginV3,
 
 class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
  public:
-  MoePluginCreator() noexcept
-      : fields_{{
+  explicit MoePluginCreator(bool loading_enabled = false,
+                            MoePoolBinder* pool_binder = nullptr) noexcept
+      : loading_enabled_(loading_enabled),
+        pool_binder_(pool_binder),
+        fields_{{
             {kExpertsField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
             {kTopKField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
             {kModelDimField, nullptr, nvinfer1::PluginFieldType::kINT32, 1},
@@ -4395,6 +4771,7 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
             {kGateSoftcapField, nullptr, nvinfer1::PluginFieldType::kFLOAT32,
              1},
             {kUpSoftcapField, nullptr, nvinfer1::PluginFieldType::kFLOAT32, 1},
+            {kStreamBlockField, nullptr, nvinfer1::PluginFieldType::kINT64, 2},
         }},
         field_collection_{static_cast<int32_t>(fields_.size()),
                           fields_.data()} {}
@@ -4475,6 +4852,17 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         } else if (std::strcmp(field.name, kPostAllocBytesField) == 0 &&
                    field.length == 1) {
           post_alloc_bytes = wide[0] > 0 ? wide[0] : 0;
+        } else if (std::strcmp(field.name, kStreamBlockField) == 0) {
+          if (field.length != 2 || wide[0] < 0 ||
+              wide[0] > static_cast<int64_t>(
+                            std::numeric_limits<uint32_t>::max()) ||
+              wide[1] <= 0 ||
+              wide[1] > static_cast<int64_t>(
+                            std::numeric_limits<uint32_t>::max())) {
+            return nullptr;
+          }
+          source.stream_external_buffer_id = static_cast<uint32_t>(wide[0]);
+          source.stream_record_stride = static_cast<uint32_t>(wide[1]);
         }
         continue;
       }
@@ -4538,14 +4926,23 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
         logits_routed != 0, logits_offset, logits_renormalize != 0,
         select_bf16_prob != 0, logits_fp32 != 0, post_alloc_bytes,
         post_alloc_device != 0, gate_softcap, up_softcap);
-    if (plugin != nullptr && phase == nvinfer1::TensorRTPhase::kRUNTIME &&
-        MoeArenaLoadingEnabled()) {
-      // An engine being deserialized: its layers' arenas are wanted together
-      // when its execution context is created.
-      AnnounceArena(
-          source, experts, top_k, model_dim, hidden_dim,
-          post_alloc_bytes > 0 ? static_cast<uint64_t>(post_alloc_bytes) : 0,
-          post_alloc_device != 0);
+    if (plugin != nullptr) {
+      auto* moe_plugin = static_cast<MoePlugin*>(plugin);
+      const bool is_runtime = (phase == nvinfer1::TensorRTPhase::kRUNTIME);
+      moe_plugin->SetRuntimePhase(is_runtime);
+      if (source.IsStreamed()) {
+        // §6.1 Lazy attach: record binder only; defer BindPool + stage alloc
+        // to attachToContext() so AOT metadata probes start no threads.
+        moe_plugin->SetPoolBinder(pool_binder_);
+      } else if (is_runtime && (loading_enabled_ || MoeArenaLoadingEnabled())) {
+        moe_plugin->SetLoadingEnabled(loading_enabled_);
+        // An engine being deserialized: its layers' arenas are wanted together
+        // when its execution context is created.
+        moe_plugin->SetAnnouncedBox(AnnounceArena(
+            source, experts, top_k, model_dim, hidden_dim,
+            post_alloc_bytes > 0 ? static_cast<uint64_t>(post_alloc_bytes) : 0,
+            post_alloc_device != 0));
+      }
     }
     return plugin;
   }
@@ -4562,6 +4959,8 @@ class MoePluginCreator final : public nvinfer1::IPluginCreatorV3One {
   }
 
  private:
+  bool loading_enabled_ = false;
+  MoePoolBinder* pool_binder_ = nullptr;
   std::array<nvinfer1::PluginField, kCreatorFields> fields_;
   nvinfer1::PluginFieldCollection field_collection_;
 };
@@ -4614,7 +5013,13 @@ nvinfer1::IPluginV3* NewMoePlugin(
       source.weight_encoding != kMoeWeightsInt4 || source.hidden_rot_d != 0;
   // The softcaps exist in the plain INT4 expert kernels only.
   const bool has_softcaps = gate_softcap > 0.0f || up_softcap > 0.0f;
-  if (!shape_supported || source.model_path.empty() || source.model_size == 0 ||
+  const bool is_streamed = source.IsStreamed();
+  if (!shape_supported ||
+      (!is_streamed && (source.model_path.empty() || source.model_size == 0)) ||
+      (is_streamed &&
+       (source.stream_record_stride < 4096 ||
+        (source.stream_record_stride % 4096) != 0 || routed || block ||
+        slot_rows || is_int8)) ||
       (source.weight_encoding != kMoeWeightsInt4 &&
        source.weight_encoding != kMoeWeightsInt2 &&
        source.weight_encoding != kMoeWeightsCenteredInt2 &&
@@ -4649,10 +5054,12 @@ nvinfer1::IPluginV3* NewMoePlugin(
                    &layout)) {
     return nullptr;
   }
-  for (int i = 0; i < kPieces; ++i) {
-    if (source.offsets[i] > source.model_size ||
-        source.sizes[i] > source.model_size - source.offsets[i]) {
-      return nullptr;
+  if (!is_streamed) {
+    for (int i = 0; i < kPieces; ++i) {
+      if (source.offsets[i] > source.model_size ||
+          source.sizes[i] > source.model_size - source.offsets[i]) {
+        return nullptr;
+      }
     }
   }
   return new (std::nothrow) MoePlugin(
@@ -4702,18 +5109,17 @@ void EnsureMoePluginRegistered() noexcept {
   EnsureKroneckerRotationPluginRegistered();
 }
 
-void SetMoeArenaLoadingEnabled(bool enabled) noexcept {
-  g_loading_enabled.store(enabled);
-  setenv("LITERT_NVIDIA_MOE_LOAD_EXPERTS", enabled ? "1" : "0", 1);
+std::unique_ptr<nvinfer1::IPluginCreatorV3One> NewMoePluginCreator(
+    bool loading_enabled, MoePoolBinder* pool_binder) {
+  return std::make_unique<MoePluginCreator>(loading_enabled, pool_binder);
 }
 
-// The plugin library is linked into both the compiler and the dispatch
-// library, and TensorRT's registry keeps whichever creator registered first,
-// so the flag is also carried in the environment, which every copy sees.
+void SetMoeArenaLoadingEnabled(bool enabled) noexcept {
+  g_loading_enabled.store(enabled, std::memory_order_release);
+}
+
 bool MoeArenaLoadingEnabled() noexcept {
-  if (g_loading_enabled.load()) return true;
-  const char* value = std::getenv("LITERT_NVIDIA_MOE_LOAD_EXPERTS");
-  return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+  return g_loading_enabled.load(std::memory_order_acquire);
 }
 
 std::vector<size_t> OrderMoeArenaPlacement(
@@ -4753,10 +5159,14 @@ std::vector<MoeArenaPriorityEntry> AnnouncedMoeArenasForTest() {
 }
 
 void ClearAnnouncedMoeArenasForTest() noexcept {
+  std::vector<std::shared_ptr<Arena>> old_test_arenas;
   Registry& registry = GetRegistry();
-  std::lock_guard<std::mutex> lock(registry.mutex);
-  registry.announced.clear();
-  registry.next_announce_order = 0;
+  {
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    registry.announced.clear();
+    registry.next_announce_order = 0;
+    old_test_arenas.swap(registry.test_loaded_arenas);
+  }
 }
 
 bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
@@ -4765,11 +5175,22 @@ bool LoadMoeArena(const MoeExpertSource& source, int32_t experts,
   const std::shared_ptr<Arena> arena =
       AcquireArena(source, experts, /*top_k=*/0, model_dim, hidden_dim);
   if (arena == nullptr) return false;
+  std::vector<std::shared_ptr<Arena>> keep_alive;
   Registry& registry = GetRegistry();
-  std::lock_guard<std::mutex> lock(registry.mutex);
-  CloseBatchUnpromotedLocked(&registry, arena.get());
-  if (pieces != nullptr) *pieces = arena->pointers;
-  if (on_device != nullptr) *on_device = arena->on_device;
+  {
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    CloseBatchUnpromotedLocked(&registry, arena.get(), &keep_alive);
+    const bool already_retained = std::any_of(
+        registry.test_loaded_arenas.begin(), registry.test_loaded_arenas.end(),
+        [&](const std::shared_ptr<Arena>& retained) {
+          return retained.get() == arena.get();
+        });
+    if (!already_retained) {
+      registry.test_loaded_arenas.push_back(arena);
+    }
+    if (pieces != nullptr) *pieces = arena->pointers;
+    if (on_device != nullptr) *on_device = arena->on_device;
+  }
   return true;
 }
 
@@ -4872,45 +5293,59 @@ void SetMoePrefillPrefetchOverrideForTest(int32_t mode) noexcept {
 bool GetMoeArenaOffloadForTest(const MoeExpertSource& source,
                                LiteRtNvidiaMoeStage* stage, size_t* stage_bytes,
                                size_t* prefetch_bytes) noexcept {
+  std::shared_ptr<Arena> arena;
   Registry& registry = GetRegistry();
-  std::lock_guard<std::mutex> lock(registry.mutex);
-  const auto found = registry.arenas.find(ArenaKey(source));
-  if (found == registry.arenas.end() || found->second == nullptr) {
-    return false;
-  }
-  const Arena& a = *found->second;
-  if (stage != nullptr) {
-    stage->buffer = a.stage_memory;
-    stage->slots = a.stage_slots;
-    stage->sticky = a.stage_sticky ? 1 : 0;
-  }
-  if (stage_bytes != nullptr) *stage_bytes = a.stage_bytes;
-  if (prefetch_bytes != nullptr) {
-    *prefetch_bytes = a.use_prefetch_buffer ? a.prefetch_buffer_bytes : 0;
+  {
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.arenas.find(ArenaKey(source));
+    if (found == registry.arenas.end()) {
+      return false;
+    }
+    arena = found->second.lock();
+    if (arena == nullptr) {
+      return false;
+    }
+    const Arena& a = *arena;
+    if (stage != nullptr) {
+      stage->buffer = a.stage_memory;
+      stage->slots = a.stage_slots;
+      stage->sticky = a.stage_sticky ? 1 : 0;
+    }
+    if (stage_bytes != nullptr) *stage_bytes = a.stage_bytes;
+    if (prefetch_bytes != nullptr) {
+      *prefetch_bytes = a.use_prefetch_buffer ? a.prefetch_buffer_bytes : 0;
+    }
   }
   return true;
 }
 
 bool GetMoeArenaOffloadInfoForTest(const MoeExpertSource& source,
                                    MoeArenaOffloadInfo* info) noexcept {
+  if (info == nullptr) return false;
+  std::shared_ptr<Arena> arena;
   Registry& registry = GetRegistry();
-  std::lock_guard<std::mutex> lock(registry.mutex);
-  const auto found = registry.arenas.find(ArenaKey(source));
-  if (found == registry.arenas.end() || found->second == nullptr ||
-      info == nullptr) {
-    return false;
+  {
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.arenas.find(ArenaKey(source));
+    if (found == registry.arenas.end()) {
+      return false;
+    }
+    arena = found->second.lock();
+    if (arena == nullptr) {
+      return false;
+    }
+    const Arena& a = *arena;
+    info->on_device = a.on_device;
+    info->promotable = a.promotable;
+    info->multi_row_stage = a.multi_row_stage;
+    info->stage_buffer = a.stage_memory;
+    info->stage_slots = a.stage_slots;
+    info->stage_sticky = a.stage_sticky ? 1 : 0;
+    info->stage_bytes = a.stage_bytes;
+    info->prefetch_bytes = a.use_prefetch_buffer ? a.prefetch_buffer_bytes : 0;
+    info->pinned_memory = a.pinned_memory;
+    info->pinned_bytes = a.pinned_bytes;
   }
-  const Arena& a = *found->second;
-  info->on_device = a.on_device;
-  info->promotable = a.promotable;
-  info->multi_row_stage = a.multi_row_stage;
-  info->stage_buffer = a.stage_memory;
-  info->stage_slots = a.stage_slots;
-  info->stage_sticky = a.stage_sticky ? 1 : 0;
-  info->stage_bytes = a.stage_bytes;
-  info->prefetch_bytes = a.use_prefetch_buffer ? a.prefetch_buffer_bytes : 0;
-  info->pinned_memory = a.pinned_memory;
-  info->pinned_bytes = a.pinned_bytes;
   return true;
 }
 
