@@ -15,6 +15,7 @@
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include "cuda_runtime_api.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
@@ -642,6 +644,55 @@ TEST_P(MoePluginTest, HostAllocFailureFallsBackToDevice) {
     // With them free it loads into device memory.
     SetMoeDeviceFreeBytesForTest(int64_t{514} << 20);
     ExpectArena(layers[0], /*expect_device=*/true, ExpertMajor());
+  }
+}
+
+// The loader's staging and working buffers in pageable host memory, as they
+// are where the driver gives out no page-locked memory for them: the arenas
+// hold the bytes of the file all the same, in device memory and in host
+// memory.
+TEST_P(MoePluginTest, LoadsArenasThroughPageableBuffers) {
+  struct ScopedPageableBuffers {
+    ScopedPageableBuffers() {
+      setenv("LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS", "0", 1);
+    }
+    ~ScopedPageableBuffers() {
+      unsetenv("LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS");
+    }
+  } pageable;
+  {
+    // Gemma 4 26B-A4B's layer: every expert piece spans several staging
+    // buffers, which take turns.
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+    const std::vector<Layer> layers = WriteModel(
+        Path("pageable_26b_layer"), {128, 2816, 704, 2112, 1}, 1, 46);
+    ASSERT_EQ(layers.size(), 1u);
+    const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(layers[0]);
+    ASSERT_NE(plugin, nullptr);
+    ExpectArena(layers[0], /*expect_device=*/true, ExpertMajor());
+  }
+  int seed = 47;
+  for (const char* placement : {"device", "host"}) {
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", placement, 1);
+    const bool on_device = std::strcmp(placement, "device") == 0;
+    // FP32 scales are converted in the working buffers, FP16 ones are not.
+    for (const int scale_type : {0, 1}) {
+      SCOPED_TRACE(::testing::Message()
+                   << placement << ", scale type " << scale_type);
+      const std::vector<Layer> layers = WriteModel(
+          Path(std::string("pageable_") + placement + "_" +
+               std::to_string(scale_type)),
+          {16, 704, 128, 96, scale_type}, 3, ++seed);
+      ASSERT_EQ(layers.size(), 3u);
+      std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+      for (const Layer& layer : layers) {
+        plugins.push_back(Deserialize(layer));
+        ASSERT_NE(plugins.back(), nullptr);
+      }
+      for (const Layer& layer : layers) {
+        ExpectArena(layer, on_device, ExpertMajor());
+      }
+    }
   }
 }
 
@@ -2029,6 +2080,7 @@ struct ScopedOffloadOverrides {
     SetMoePostAllocMbOverrideForTest(-1);
     SetMoeFailDeviceAllocForTest(false);
     SetMoeFailHostAllocForTest(false);
+    SetMoeFailHostAllocAfterBytesForTest(-1);
     SetMoeSafePromoteOverrideForTest(-1);
     SetMoePromoteHeadroomMbOverrideForTest(-1);
     SetMoeAllDeviceFreeMbOverrideForTest(0);
@@ -2617,6 +2669,230 @@ TEST_P(MoePluginTest, OffloadSwitchesOffRevertToBaseline) {
   }
 }
 
+// Page-locked host memory that runs out partway through a batch: the arenas
+// up to the limit are hosted, the ones after it are loaded into device
+// memory, and every arena holds the bytes of the file.
+TEST_P(MoePluginTest, HostAllocLimitHostsArenasUpToItAndFallsBackAfter) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  struct ScopedLimit {
+    ~ScopedLimit() { SetMoeFailHostAllocAfterBytesForTest(-1); }
+  } restore;
+  const Shape shape = {16, 256, 96, 64, 0};
+  // The bytes of an arena of the shape, from one that is hosted.
+  size_t device_before = 0;
+  size_t host_before = 0;
+  MoeArenaBytes(&device_before, &host_before);
+  {
+    const std::vector<Layer> probe =
+        WriteModel(Path("host_alloc_limit_probe"), shape, 1, 53);
+    ASSERT_EQ(probe.size(), 1u);
+    const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(probe[0]);
+    ASSERT_NE(plugin, nullptr);
+    ExpectArena(probe[0], /*expect_device=*/false, ExpertMajor());
+  }
+  size_t device_start = 0;
+  size_t host_start = 0;
+  MoeArenaBytes(&device_start, &host_start);
+  ASSERT_EQ(device_start, device_before);
+  ASSERT_GT(host_start, host_before);
+  const size_t arena_bytes = host_start - host_before;
+
+  // Page-locked memory for one more arena and half of another.
+  SetMoeFailHostAllocAfterBytesForTest(
+      static_cast<int64_t>(host_start + arena_bytes + arena_bytes / 2));
+  const std::vector<Layer> layers =
+      WriteModel(Path("host_alloc_limit"), shape, 3, 54);
+  ASSERT_EQ(layers.size(), 3u);
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+  for (const Layer& layer : layers) {
+    plugins.push_back(Deserialize(layer));
+    ASSERT_NE(plugins.back(), nullptr);
+  }
+  ScopedStderrCapture capture;
+  int hosted = 0;
+  for (const Layer& layer : layers) {
+    LiteRtNvidiaMoeArena arena{};
+    bool on_device = false;
+    ASSERT_TRUE(LoadMoeArena(layer.source, layer.shape.experts,
+                             layer.shape.model_dim, layer.shape.hidden_dim,
+                             &arena, &on_device));
+    if (!on_device) ++hosted;
+    ExpectArena(layer, on_device, ExpertMajor());
+  }
+  const std::string log = capture.Finish();
+  EXPECT_EQ(hosted, 1);
+  size_t device_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(host_after - host_start, arena_bytes);
+  EXPECT_EQ(device_after - device_start, 2 * arena_bytes);
+  // The limit refuses two arenas, each with a warning of its own, and the
+  // batch says how many went to the device.
+  const std::string refusal = "simulated out of memory; loading the arena";
+  const size_t first_refusal = log.find(refusal);
+  ASSERT_NE(first_refusal, std::string::npos) << log;
+  const size_t second_refusal = log.find(refusal, first_refusal + 1);
+  EXPECT_NE(second_refusal, std::string::npos) << log;
+  if (second_refusal != std::string::npos) {
+    EXPECT_EQ(log.find(refusal, second_refusal + 1), std::string::npos) << log;
+  }
+  EXPECT_NE(log.find("2 of the batch's arenas went to device memory"),
+            std::string::npos)
+      << log;
+}
+
+// A hosted arena that fails to load gives the page-locked bytes the limit
+// counted for it back: with one loading thread and room for one arena, the
+// layer after one whose read of the file fails is hosted all the same.
+TEST_P(MoePluginTest, HostAllocLimitGetsBackTheBytesOfAnArenaThatFailsToLoad) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  // One loading thread: the arenas of a batch load one after the other.
+  setenv("LITERT_NVIDIA_MOE_LOAD_THREADS", "1", 1);
+  struct ScopedLimit {
+    ~ScopedLimit() {
+      SetMoeFailHostAllocAfterBytesForTest(-1);
+      setenv("LITERT_NVIDIA_MOE_LOAD_THREADS", "", 1);
+    }
+  } restore;
+  // Nothing that was announced and not loaded joins the batches.
+  ClearAnnouncedMoeArenasForTest();
+  const Shape shape = {16, 256, 96, 64, 0};
+  // The bytes of an arena of the shape, from one that is hosted.
+  size_t device_before = 0;
+  size_t host_before = 0;
+  MoeArenaBytes(&device_before, &host_before);
+  {
+    const std::vector<Layer> probe =
+        WriteModel(Path("host_alloc_refund_probe"), shape, 1, 55);
+    ASSERT_EQ(probe.size(), 1u);
+    const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(probe[0]);
+    ASSERT_NE(plugin, nullptr);
+    ExpectArena(probe[0], /*expect_device=*/false, ExpertMajor());
+  }
+  size_t device_start = 0;
+  size_t host_start = 0;
+  MoeArenaBytes(&device_start, &host_start);
+  ASSERT_EQ(device_start, device_before);
+  ASSERT_GT(host_start, host_before);
+  const size_t arena_bytes = host_start - host_before;
+
+  // Page-locked memory for one more arena and half of another.
+  SetMoeFailHostAllocAfterBytesForTest(
+      static_cast<int64_t>(host_start + arena_bytes + arena_bytes / 2));
+  const std::vector<Layer> layers =
+      WriteModel(Path("host_alloc_refund"), shape, 2, 56);
+  ASSERT_EQ(layers.size(), 2u);
+  // The first layer with its first piece where the file ends: its arena is
+  // page-locked, and the read into it fails.
+  MoeExpertSource failing = layers[0].source;
+  failing.offsets[0] = failing.model_size;
+  // The second layer is announced, so that it loads in the batch of the
+  // first, which is the one asked for: after it.
+  const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(layers[1]);
+  ASSERT_NE(plugin, nullptr);
+  ASSERT_EQ(AnnouncedMoeArenasForTest().size(), 1u);
+  ScopedStderrCapture capture;
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  EXPECT_FALSE(LoadMoeArena(failing, shape.experts, shape.model_dim,
+                            shape.hidden_dim, &arena, &on_device));
+  const std::string log = capture.Finish();
+  // One thread loaded the batch, the read of the first layer failed, and no
+  // arena was refused page-locked memory or went to the device.
+  EXPECT_NE(log.find(" by 1 threads"), std::string::npos) << log;
+  EXPECT_NE(log.find("failed: read failed: unexpected end of file"),
+            std::string::npos)
+      << log;
+  EXPECT_EQ(log.find("simulated out of memory"), std::string::npos) << log;
+  EXPECT_EQ(log.find("device memory"), std::string::npos) << log;
+  // The second layer is loaded by now, in page-locked host memory: the one
+  // arena more that the limit has room for. The first is not loaded.
+  MoeArenaOffloadInfo info;
+  ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layers[1].source, &info));
+  EXPECT_FALSE(info.on_device);
+  EXPECT_FALSE(GetMoeArenaOffloadInfoForTest(failing, &info));
+  size_t device_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(host_after - host_start, arena_bytes);
+  EXPECT_EQ(device_after, device_start);
+  ExpectArena(layers[1], /*expect_device=*/false, ExpertMajor());
+  // Checking it loaded nothing more.
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(host_after - host_start, arena_bytes);
+  EXPECT_EQ(device_after, device_start);
+}
+
+// The line a batch logs about its fallbacks counts the arenas that are in
+// device memory when it is written: one that fell back and then failed to
+// load gave the device its bytes back, and is not among them.
+TEST_P(MoePluginTest, FallbackSummaryCountsTheArenasThatLoaded) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  struct ScopedLimit {
+    ~ScopedLimit() { SetMoeFailHostAllocAfterBytesForTest(-1); }
+  } restore;
+  // Nothing that was announced and not loaded joins the batches.
+  ClearAnnouncedMoeArenasForTest();
+  const Shape shape = {16, 256, 96, 64, 0};
+  const std::vector<Layer> layers =
+      WriteModel(Path("fallback_summary"), shape, 2, 57);
+  ASSERT_EQ(layers.size(), 2u);
+  // The first layer with its first piece where the file ends: the read into
+  // its arena fails.
+  MoeExpertSource failing = layers[0].source;
+  failing.offsets[0] = failing.model_size;
+  size_t device_start = 0;
+  size_t host_start = 0;
+  MoeArenaBytes(&device_start, &host_start);
+  // No page-locked memory for any arena: every one takes the fallback.
+  SetMoeFailHostAllocAfterBytesForTest(0);
+  const std::string summary = " of the batch's arenas went to device memory";
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  {
+    // Alone, the layer falls back and fails: no arena of the batch is in
+    // device memory, and the batch has no such line.
+    ScopedStderrCapture capture;
+    EXPECT_FALSE(LoadMoeArena(failing, shape.experts, shape.model_dim,
+                              shape.hidden_dim, &arena, &on_device));
+    const std::string log = capture.Finish();
+    EXPECT_NE(log.find("simulated out of memory; loading the arena"),
+              std::string::npos)
+        << log;
+    EXPECT_NE(log.find("failed: read failed: unexpected end of file"),
+              std::string::npos)
+        << log;
+    EXPECT_EQ(log.find(summary), std::string::npos) << log;
+  }
+  size_t device_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(device_after, device_start);
+  EXPECT_EQ(host_after, host_start);
+
+  // In a batch with a layer that loads, one arena went to the device: the
+  // layer that loads.
+  const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(layers[1]);
+  ASSERT_NE(plugin, nullptr);
+  ASSERT_EQ(AnnouncedMoeArenasForTest().size(), 1u);
+  {
+    ScopedStderrCapture capture;
+    EXPECT_FALSE(LoadMoeArena(failing, shape.experts, shape.model_dim,
+                              shape.hidden_dim, &arena, &on_device));
+    const std::string log = capture.Finish();
+    EXPECT_NE(log.find("WARNING: 1" + summary), std::string::npos) << log;
+    EXPECT_EQ(log.find("WARNING: 2" + summary), std::string::npos) << log;
+  }
+  MoeArenaOffloadInfo info;
+  ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layers[1].source, &info));
+  EXPECT_TRUE(info.on_device);
+  EXPECT_FALSE(GetMoeArenaOffloadInfoForTest(failing, &info));
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_GT(device_after, device_start);
+  EXPECT_EQ(host_after, host_start);
+  ExpectArena(layers[1], /*expect_device=*/true, ExpertMajor());
+}
+
 // The hosted arenas of a load stay within the pinned host budget: the plan
 // gives up some of the reserve for what is allocated after the arenas, down
 // to the headroom at most, to keep more arenas on the device.
@@ -3083,6 +3359,152 @@ TEST_P(MoePluginTest, SoftcapSerializationAndEnqueueMatchesReference) {
     }
   }
   EXPECT_NE(capped_decode, uncapped_decode);
+}
+
+// What the tests below have answer the loader's requests for page-locked
+// memory in the driver's place (CudaPageLockCallForTest): the status it
+// answers with, how often it was asked, how often the driver's own call
+// failed, and whether the call that fails left its error behind.
+std::atomic<int> g_page_lock_answer{0};
+std::atomic<int> g_page_lock_calls{0};
+std::atomic<int> g_page_lock_failures{0};
+std::atomic<bool> g_page_lock_left_error{false};
+
+// Answers g_page_lock_answer and gives no memory, after a cudaMallocHost
+// that fails: a failed call leaves its error behind for cudaGetLastError,
+// and so does this one.
+int AnswerPageLock(void** data, size_t bytes) {
+  static_cast<void>(bytes);
+  g_page_lock_calls.fetch_add(1);
+  *data = nullptr;
+  // More than any host has: the driver refuses at once.
+  void* unused = nullptr;
+  if (cudaMallocHost(&unused, size_t{1} << 60) == cudaSuccess) {
+    cudaFreeHost(unused);
+  }
+  g_page_lock_left_error.store(cudaPeekAtLastError() != cudaSuccess);
+  return g_page_lock_answer.load();
+}
+
+// The driver's own call, counted.
+int CountPageLock(void** data, size_t bytes) {
+  g_page_lock_calls.fetch_add(1);
+  const cudaError_t status = cudaMallocHost(data, bytes);
+  if (status != cudaSuccess) g_page_lock_failures.fetch_add(1);
+  return static_cast<int>(status);
+}
+
+// Has the loader ask for page-locked buffers, whatever the environment of
+// the run says and whatever the driver refused before, and has `call` answer
+// in the driver's place. Puts back, when it goes, the environment, the
+// refusal that was remembered, the driver's call and a CUDA with no error
+// left behind.
+class ScopedPageLockCall {
+ public:
+  ScopedPageLockCall(CudaPageLockCall call, int answer)
+      : refused_(PinnedUploadBuffersRefused().exchange(false)) {
+    if (const char* pinned = std::getenv(kPinnedUploadBuffersEnv)) {
+      had_pinned_ = true;
+      pinned_ = pinned;
+    }
+    setenv(kPinnedUploadBuffersEnv, "1", 1);
+    static_cast<void>(cudaGetLastError());
+    Use(call, answer);
+  }
+  ~ScopedPageLockCall() {
+    CudaPageLockCallForTest().store(nullptr);
+    PinnedUploadBuffersRefused().store(refused_);
+    if (had_pinned_) {
+      setenv(kPinnedUploadBuffersEnv, pinned_.c_str(), 1);
+    } else {
+      unsetenv(kPinnedUploadBuffersEnv);
+    }
+    static_cast<void>(cudaGetLastError());
+  }
+
+  // `call` from here on, with `answer` and the counts starting over.
+  void Use(CudaPageLockCall call, int answer) {
+    g_page_lock_answer.store(answer);
+    g_page_lock_calls.store(0);
+    g_page_lock_failures.store(0);
+    g_page_lock_left_error.store(false);
+    CudaPageLockCallForTest().store(call);
+  }
+
+ private:
+  const bool refused_;
+  bool had_pinned_ = false;
+  std::string pinned_;
+};
+
+// A driver that refuses page-locked memory for a buffer of the loader, with
+// either status a refusal comes with: the arena is loaded through pageable
+// buffers, the error of the refusal is not left behind, and the driver is
+// not asked again.
+TEST_P(MoePluginTest, PageLockRefusalLeavesTheLoaderBuffersPageable) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+  // The one arena of each batch below is loaded on this thread.
+  ClearAnnouncedMoeArenasForTest();
+  int seed = 400;
+  for (const int status :
+       {kCudaErrorMemoryAllocation, kCudaErrorAlreadyMapped}) {
+    SCOPED_TRACE(status);
+    const std::vector<Layer> layers =
+        WriteModel(Path("page_lock_refused_" + std::to_string(status)),
+                   {16, 704, 128, 96, 0}, 1, ++seed);
+    ASSERT_EQ(layers.size(), 1u);
+    const Layer& layer = layers[0];
+    ScopedPageLockCall call(AnswerPageLock, status);
+    LiteRtNvidiaMoeArena arena{};
+    bool on_device = false;
+    ASSERT_TRUE(LoadMoeArena(layer.source, layer.shape.experts,
+                             layer.shape.model_dim, layer.shape.hidden_dim,
+                             &arena, &on_device));
+    // The refusal left its error behind, and the loader took it away.
+    EXPECT_TRUE(g_page_lock_left_error.load());
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    // Asked once, for the first buffer: the ones after it are pageable
+    // unasked.
+    EXPECT_EQ(g_page_lock_calls.load(), 1);
+    EXPECT_TRUE(PinnedUploadBuffersRefused().load());
+    ExpectArena(layer, /*expect_device=*/true, ExpertMajor());
+  }
+}
+
+// Any other error of cudaMallocHost fails the load and is not taken for a
+// refusal: nothing is remembered, and the load after it asks the driver, is
+// given page-locked buffers and succeeds.
+TEST_P(MoePluginTest, AnotherPageLockErrorFailsTheLoadAndIsNotRemembered) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+  // The one arena of each batch below is loaded on this thread.
+  ClearAnnouncedMoeArenasForTest();
+  const std::vector<Layer> layers =
+      WriteModel(Path("page_lock_failed"), {16, 704, 128, 96, 0}, 1, 403);
+  ASSERT_EQ(layers.size(), 1u);
+  const Layer& layer = layers[0];
+  ScopedPageLockCall call(AnswerPageLock,
+                          static_cast<int>(cudaErrorInvalidValue));
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  {
+    ScopedStderrCapture capture;
+    EXPECT_FALSE(LoadMoeArena(layer.source, layer.shape.experts,
+                              layer.shape.model_dim, layer.shape.hidden_dim,
+                              &arena, &on_device));
+    const std::string log = capture.Finish();
+    EXPECT_NE(log.find("failed: cudaMallocHost failed: "), std::string::npos)
+        << log;
+  }
+  EXPECT_EQ(g_page_lock_calls.load(), 1);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  // The error the failing call left behind is this test's to take away.
+  static_cast<void>(cudaGetLastError());
+
+  call.Use(CountPageLock, 0);
+  ExpectArena(layer, /*expect_device=*/true, ExpertMajor());
+  EXPECT_GT(g_page_lock_calls.load(), 0);
+  EXPECT_EQ(g_page_lock_failures.load(), 0);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
 }
 
 }  // namespace

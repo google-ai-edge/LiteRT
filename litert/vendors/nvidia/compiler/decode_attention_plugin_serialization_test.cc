@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention_tc128.h"
+#include "litert/vendors/nvidia/trtllm/global_attention.h"
 #include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 
 namespace {
@@ -812,6 +814,393 @@ TEST(DecodeAttentionPluginSerializationTest,
     EXPECT_EQ(build->getWorkspaceSize(io_1024.data(), 5, &io_1024[5], 1), 0u)
         << "bounds_mask=" << bounds_mask;
   }
+}
+
+bool FindFloatField(const nvinfer1::PluginFieldCollection* fields,
+                    const char* name, float* out) {
+  for (int32_t i = 0; i < fields->nbFields; ++i) {
+    if (std::strcmp(fields->fields[i].name, name) == 0) {
+      EXPECT_EQ(fields->fields[i].type, nvinfer1::PluginFieldType::kFLOAT32);
+      EXPECT_EQ(fields->fields[i].length, 1);
+      if (out != nullptr && fields->fields[i].data != nullptr) {
+        *out = *static_cast<const float*>(fields->fields[i].data);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+TEST(DecodeAttentionPluginSerializationTest,
+     Int8RowTokensRoundTripDescriptorsAndWorkspace) {
+  // A launch of tokens (`row_tokens`) over INT8 caches stored as the model
+  // stores them (value columns): the verify step of a model with INT8 caches,
+  // five tokens of eight query heads over each of four KV heads. The plugin
+  // keeps the nine legacy fields, validates its descriptors without a GPU
+  // and takes the workspace of the launch over FP16 caches.
+  EnsureDecodeAttentionPluginRegistered();
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaDecodeAttention", "1", ""));
+  ASSERT_NE(creator, nullptr);
+
+  constexpr int32_t kHeads = 4;
+  constexpr int32_t kGroup = 8;
+  constexpr int32_t kTokens = 5;
+  constexpr int32_t kRows = kGroup * kTokens;
+  constexpr int32_t kDepth = 512;
+  constexpr float kFill = -1.0e4f;
+
+  // The fields of a plugin of `row_tokens` tokens over caches of `params`.
+  const auto expect_fields = [&](const nvinfer1::PluginFieldCollection* fields,
+                                 const LiteRtNvidiaInt8CacheParams& params,
+                                 int32_t row_tokens) {
+    ASSERT_NE(fields, nullptr);
+    EXPECT_EQ(fields->nbFields, 9);
+    float fill = 0.0f, k_scale = 0.0f, v_scale = 0.0f;
+    int32_t new_keys = -1, int8_cache = -1, k_zero = -1000, v_zero = -1000;
+    int32_t window = -1, tokens = -1;
+    EXPECT_TRUE(FindFloatField(fields, "fill", &fill));
+    EXPECT_TRUE(FindInt32Field(fields, "new_keys", &new_keys));
+    EXPECT_TRUE(FindInt32Field(fields, "int8_cache", &int8_cache));
+    EXPECT_TRUE(FindFloatField(fields, "k_scale", &k_scale));
+    EXPECT_TRUE(FindInt32Field(fields, "k_zero_point", &k_zero));
+    EXPECT_TRUE(FindFloatField(fields, "v_scale", &v_scale));
+    EXPECT_TRUE(FindInt32Field(fields, "v_zero_point", &v_zero));
+    EXPECT_TRUE(FindInt32Field(fields, "window", &window));
+    EXPECT_TRUE(FindInt32Field(fields, "row_tokens", &tokens));
+    EXPECT_EQ(fill, kFill);
+    EXPECT_EQ(new_keys, 0);
+    EXPECT_EQ(int8_cache, 2);
+    EXPECT_EQ(k_scale, params.k_scale);
+    EXPECT_EQ(k_zero, params.k_zero_point);
+    EXPECT_EQ(v_scale, params.v_scale);
+    EXPECT_EQ(v_zero, params.v_zero_point);
+    EXPECT_EQ(window, 0);
+    EXPECT_EQ(tokens, row_tokens);
+    EXPECT_FALSE(FindInt32Field(fields, "has_rel_bias", nullptr));
+    EXPECT_FALSE(FindInt32Field(fields, "has_sink", nullptr));
+    EXPECT_FALSE(FindInt32Field(fields, "has_pos", nullptr));
+    EXPECT_FALSE(FindInt32Field(fields, "bounds_mask", nullptr));
+  };
+
+  // q [1, H, rows, D], k [1, H, S, D] INT8, v [1, H, D, S] INT8 and a mask
+  // of `mask_rows` rows.
+  const auto descriptors = [&](nvinfer1::DataType q_type, int32_t seq,
+                               int32_t mask_rows) {
+    std::array<nvinfer1::PluginTensorDesc, 4> inputs{};
+    inputs[0].dims = nvinfer1::Dims4{1, kHeads, kRows, kDepth};
+    inputs[0].type = q_type;
+    inputs[1].dims = nvinfer1::Dims4{1, kHeads, seq, kDepth};
+    inputs[1].type = nvinfer1::DataType::kINT8;
+    inputs[2].dims = nvinfer1::Dims4{1, kHeads, kDepth, seq};
+    inputs[2].type = nvinfer1::DataType::kINT8;
+    inputs[3].dims = nvinfer1::Dims4{1, 1, mask_rows, seq};
+    inputs[3].type = nvinfer1::DataType::kBOOL;
+    for (auto& input : inputs) {
+      input.format = nvinfer1::TensorFormat::kLINEAR;
+    }
+    return inputs;
+  };
+
+  const LiteRtNvidiaInt8CacheParams quantizations[] = {
+      {1.0f / 127.0f, 0, 1.0f / 127.0f, 0, /*value_columns=*/true},
+      {0.0039f, -17, 0.0317f, 29, /*value_columns=*/true},
+      {0.002f, -128, 0.02f, 127, /*value_columns=*/true},
+  };
+  for (const LiteRtNvidiaInt8CacheParams& params : quantizations) {
+    SCOPED_TRACE(::testing::Message()
+                 << "k_zero_point=" << params.k_zero_point
+                 << " v_zero_point=" << params.v_zero_point);
+    std::unique_ptr<nvinfer1::IPluginV3> plugin(CreateDecodeAttentionPlugin(
+        kFill, /*new_keys=*/false, &params, /*window=*/0,
+        /*row_tokens=*/kTokens));
+    ASSERT_NE(plugin, nullptr);
+    expect_fields(RuntimeOf(plugin.get())->getFieldsToSerialize(), params,
+                  kTokens);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    // The fields survive clone() and createPlugin().
+    std::unique_ptr<nvinfer1::IPluginV3> cloned(plugin->clone());
+    ASSERT_NE(cloned, nullptr);
+    expect_fields(RuntimeOf(cloned.get())->getFieldsToSerialize(), params,
+                  kTokens);
+    if (::testing::Test::HasFatalFailure()) return;
+    std::unique_ptr<nvinfer1::IPluginV3> restored(creator->createPlugin(
+        "int8_row_tokens", RuntimeOf(cloned.get())->getFieldsToSerialize(),
+        nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(restored, nullptr);
+    expect_fields(RuntimeOf(restored.get())->getFieldsToSerialize(), params,
+                  kTokens);
+    if (::testing::Test::HasFatalFailure()) return;
+
+    auto* runtime = RuntimeOf(restored.get());
+    auto* build = BuildOf(restored.get());
+    ASSERT_NE(runtime, nullptr);
+    ASSERT_NE(build, nullptr);
+
+    for (const int32_t seq : {4096, 65536}) {
+      for (const int32_t mask_rows : {kTokens, 1}) {
+        for (const nvinfer1::DataType q_type :
+             {nvinfer1::DataType::kHALF, nvinfer1::DataType::kBF16}) {
+          SCOPED_TRACE(::testing::Message()
+                       << "seq=" << seq << " mask_rows=" << mask_rows
+                       << " bf16=" << (q_type == nvinfer1::DataType::kBF16));
+          auto inputs = descriptors(q_type, seq, mask_rows);
+          nvinfer1::PluginTensorDesc output = inputs[0];
+          EXPECT_EQ(runtime->onShapeChange(inputs.data(), 4, &output, 1), 0);
+
+          std::array<nvinfer1::DynamicPluginTensorDesc, 5> io{};
+          for (int i = 0; i < 4; ++i) {
+            io[i].desc = inputs[i];
+            io[i].min = io[i].opt = io[i].max = inputs[i].dims;
+          }
+          io[4].desc = output;
+          io[4].min = io[4].opt = io[4].max = output.dims;
+          for (int pos = 0; pos < 5; ++pos) {
+            EXPECT_TRUE(build->supportsFormatCombination(pos, io.data(), 4, 1))
+                << "pos=" << pos;
+          }
+          // The caches are INT8, the mask BOOL and the output the query's
+          // type.
+          io[1].desc.type = nvinfer1::DataType::kHALF;
+          EXPECT_FALSE(build->supportsFormatCombination(1, io.data(), 4, 1));
+          io[1].desc.type = nvinfer1::DataType::kINT8;
+          io[2].desc.type = nvinfer1::DataType::kHALF;
+          EXPECT_FALSE(build->supportsFormatCombination(2, io.data(), 4, 1));
+          io[2].desc.type = nvinfer1::DataType::kINT8;
+          io[3].desc.type = nvinfer1::DataType::kINT32;
+          EXPECT_FALSE(build->supportsFormatCombination(3, io.data(), 4, 1));
+          io[3].desc.type = nvinfer1::DataType::kBOOL;
+          io[4].desc.type = q_type == nvinfer1::DataType::kBF16
+                                ? nvinfer1::DataType::kHALF
+                                : nvinfer1::DataType::kBF16;
+          EXPECT_FALSE(build->supportsFormatCombination(4, io.data(), 4, 1));
+          io[4].desc.type = q_type;
+          // A window start or new keys are not inputs of the plugin.
+          EXPECT_FALSE(build->supportsFormatCombination(0, io.data(), 5, 1));
+
+          // The workspace of the launch over FP16 caches, byte for byte.
+          const size_t workspace =
+              build->getWorkspaceSize(io.data(), 4, &io[4], 1);
+          EXPECT_GT(workspace, 0u);
+          EXPECT_EQ(workspace,
+                    LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+                        kHeads, kRows, kTokens, mask_rows, seq, kDepth));
+          EXPECT_EQ(workspace,
+                    LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+                        kHeads, kRows, kTokens, mask_rows, seq, kDepth));
+          if (seq == 65536 && mask_rows == kTokens) {
+            // 31.62 MiB: the mask summary and 336 splits' parts of three
+            // row tiles.
+            EXPECT_EQ(workspace, size_t{33160192});
+          }
+        }
+      }
+    }
+
+    // Shapes the launch does not take.
+    const auto rejects =
+        [&](const char* what,
+            const std::function<void(std::array<nvinfer1::PluginTensorDesc, 4>*,
+                                     nvinfer1::PluginTensorDesc*)>& edit) {
+          auto inputs = descriptors(nvinfer1::DataType::kBF16, 4096, kTokens);
+          nvinfer1::PluginTensorDesc output = inputs[0];
+          ASSERT_EQ(runtime->onShapeChange(inputs.data(), 4, &output, 1), 0);
+          edit(&inputs, &output);
+          EXPECT_NE(runtime->onShapeChange(inputs.data(), 4, &output, 1), 0)
+              << what;
+          // Nor does it run them.
+          uint16_t sentinel = 0;
+          std::array<const void*, 4> in_ptrs;
+          in_ptrs.fill(&sentinel);
+          void* out_ptr = &sentinel;
+          EXPECT_NE(
+              runtime->enqueue(inputs.data(), &output, in_ptrs.data(), &out_ptr,
+                               /*workspace=*/&sentinel, nullptr),
+              0)
+              << what;
+          EXPECT_EQ(sentinel, 0) << what;
+        };
+    using Inputs = std::array<nvinfer1::PluginTensorDesc, 4>;
+    using Output = nvinfer1::PluginTensorDesc;
+    rejects("value rows", [&](Inputs* inputs, Output*) {
+      (*inputs)[2].dims = nvinfer1::Dims4{1, kHeads, 4096, kDepth};
+    });
+    rejects("mask rows 2",
+            [&](Inputs* inputs, Output*) { (*inputs)[3].dims.d[2] = 2; });
+    rejects("a mask row per query row",
+            [&](Inputs* inputs, Output*) { (*inputs)[3].dims.d[2] = kRows; });
+    rejects("41 rows", [&](Inputs* inputs, Output* output) {
+      (*inputs)[0].dims.d[2] = 41;
+      output->dims.d[2] = 41;
+    });
+    rejects("6 query heads", [&](Inputs* inputs, Output* output) {
+      (*inputs)[0].dims.d[2] = 30;
+      output->dims.d[2] = 30;
+    });
+    rejects("32 query heads", [&](Inputs* inputs, Output* output) {
+      (*inputs)[0].dims.d[2] = 160;
+      output->dims.d[2] = 160;
+    });
+    rejects("depth 256", [&](Inputs* inputs, Output* output) {
+      (*inputs)[0].dims.d[3] = 256;
+      (*inputs)[1].dims.d[3] = 256;
+      (*inputs)[2].dims.d[2] = 256;
+      output->dims.d[3] = 256;
+    });
+    rejects("a cache length that is no multiple of 16",
+            [&](Inputs* inputs, Output*) {
+              (*inputs)[1].dims.d[2] = 65537;
+              (*inputs)[2].dims.d[3] = 65537;
+              (*inputs)[3].dims.d[3] = 65537;
+            });
+    rejects("a mask of another length",
+            [&](Inputs* inputs, Output*) { (*inputs)[3].dims.d[3] = 4080; });
+    rejects("FP16 caches", [&](Inputs* inputs, Output*) {
+      (*inputs)[1].type = nvinfer1::DataType::kHALF;
+      (*inputs)[2].type = nvinfer1::DataType::kHALF;
+    });
+    rejects("a batch", [&](Inputs* inputs, Output* output) {
+      (*inputs)[0].dims.d[0] = 2;
+      output->dims.d[0] = 2;
+    });
+    if (::testing::Test::HasFatalFailure()) return;
+  }
+
+  // What the plugin is not created with: value rows, a window, new keys, the
+  // bias inputs, or a zero point an INT8 does not hold.
+  const LiteRtNvidiaInt8CacheParams columns = {0.01f, 0, 0.02f, 0,
+                                               /*value_columns=*/true};
+  LiteRtNvidiaInt8CacheParams rows = columns;
+  rows.value_columns = false;
+  EXPECT_EQ(CreateDecodeAttentionPlugin(kFill, /*new_keys=*/false, &rows,
+                                        /*window=*/0, /*row_tokens=*/kTokens),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(kFill, /*new_keys=*/false, &columns,
+                                        /*window=*/576, /*row_tokens=*/kTokens),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(kFill, /*new_keys=*/true, &columns,
+                                        /*window=*/0, /*row_tokens=*/kTokens),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(
+                kFill, /*new_keys=*/false, &columns, /*window=*/0,
+                /*row_tokens=*/kTokens, /*has_rel_bias=*/false,
+                /*has_sink=*/true, /*has_pos=*/false),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(
+                kFill, /*new_keys=*/false, &columns, /*window=*/0,
+                /*row_tokens=*/kTokens, /*has_rel_bias=*/false,
+                /*has_sink=*/false, /*has_pos=*/true),
+            nullptr);
+  EXPECT_EQ(CreateDecodeAttentionPlugin(kFill, /*new_keys=*/false, &columns,
+                                        /*window=*/0, /*row_tokens=*/-1),
+            nullptr);
+  for (const int32_t zero_point : {200, 128, -129}) {
+    LiteRtNvidiaInt8CacheParams bad = columns;
+    bad.k_zero_point = zero_point;
+    EXPECT_EQ(CreateDecodeAttentionPlugin(kFill, /*new_keys=*/false, &bad,
+                                          /*window=*/0, /*row_tokens=*/kTokens),
+              nullptr)
+        << "k_zero_point=" << zero_point;
+    bad = columns;
+    bad.v_zero_point = zero_point;
+    EXPECT_EQ(CreateDecodeAttentionPlugin(kFill, /*new_keys=*/false, &bad,
+                                          /*window=*/0, /*row_tokens=*/kTokens),
+              nullptr)
+        << "v_zero_point=" << zero_point;
+  }
+  // FP16 caches take no window with their tokens either.
+  EXPECT_EQ(CreateDecodeAttentionPlugin(kFill, /*new_keys=*/false, nullptr,
+                                        /*window=*/576, /*row_tokens=*/kTokens),
+            nullptr);
+
+  // Nine-field payloads, as an engine holds them.
+  struct Payload {
+    float fill = -1.0e4f;
+    int32_t new_keys = 0;
+    int32_t int8_cache = 0;
+    float k_scale = 0.01f;
+    int32_t k_zero_point = 0;
+    float v_scale = 0.02f;
+    int32_t v_zero_point = 0;
+    int32_t window = 0;
+    int32_t row_tokens = 0;
+  };
+  const auto create = [&](const Payload& payload) {
+    const std::array<nvinfer1::PluginField, 9> fields = {{
+        {"fill", &payload.fill, nvinfer1::PluginFieldType::kFLOAT32, 1},
+        {"new_keys", &payload.new_keys, nvinfer1::PluginFieldType::kINT32, 1},
+        {"int8_cache", &payload.int8_cache, nvinfer1::PluginFieldType::kINT32,
+         1},
+        {"k_scale", &payload.k_scale, nvinfer1::PluginFieldType::kFLOAT32, 1},
+        {"k_zero_point", &payload.k_zero_point,
+         nvinfer1::PluginFieldType::kINT32, 1},
+        {"v_scale", &payload.v_scale, nvinfer1::PluginFieldType::kFLOAT32, 1},
+        {"v_zero_point", &payload.v_zero_point,
+         nvinfer1::PluginFieldType::kINT32, 1},
+        {"window", &payload.window, nvinfer1::PluginFieldType::kINT32, 1},
+        {"row_tokens", &payload.row_tokens, nvinfer1::PluginFieldType::kINT32,
+         1},
+    }};
+    const nvinfer1::PluginFieldCollection collection = {
+        static_cast<int32_t>(fields.size()), fields.data()};
+    return std::unique_ptr<nvinfer1::IPluginV3>(creator->createPlugin(
+        "payload", &collection, nvinfer1::TensorRTPhase::kRUNTIME));
+  };
+  Payload payload;
+  // Tokens over value columns: the plugin above.
+  payload.int8_cache = 2;
+  payload.row_tokens = kTokens;
+  payload.k_zero_point = -17;
+  payload.v_zero_point = 29;
+  std::unique_ptr<nvinfer1::IPluginV3> from_payload = create(payload);
+  ASSERT_NE(from_payload, nullptr);
+  expect_fields(RuntimeOf(from_payload.get())->getFieldsToSerialize(),
+                {0.01f, -17, 0.02f, 29, /*value_columns=*/true}, kTokens);
+  // Tokens over value rows, with a window or with an invalid zero point: no
+  // plugin.
+  payload.int8_cache = 1;
+  EXPECT_EQ(create(payload), nullptr);
+  payload.int8_cache = 2;
+  payload.window = 576;
+  EXPECT_EQ(create(payload), nullptr);
+  payload.window = 0;
+  payload.k_zero_point = 200;
+  EXPECT_EQ(create(payload), nullptr);
+  payload.k_zero_point = 0;
+  payload.v_zero_point = 0;
+  // Without tokens the payloads create the plugins they did: INT8 caches
+  // with value rows or columns, with a window, and FP16 caches with tokens.
+  payload.row_tokens = 0;
+  for (const int32_t int8_cache : {1, 2}) {
+    for (const int32_t window : {0, 576}) {
+      payload.int8_cache = int8_cache;
+      payload.window = window;
+      std::unique_ptr<nvinfer1::IPluginV3> legacy = create(payload);
+      ASSERT_NE(legacy, nullptr)
+          << "int8_cache=" << int8_cache << " window=" << window;
+      const auto* fields = RuntimeOf(legacy.get())->getFieldsToSerialize();
+      ASSERT_NE(fields, nullptr);
+      EXPECT_EQ(fields->nbFields, 9);
+      int32_t tokens = -1, restored_cache = -1, restored_window = -1;
+      EXPECT_TRUE(FindInt32Field(fields, "row_tokens", &tokens));
+      EXPECT_TRUE(FindInt32Field(fields, "int8_cache", &restored_cache));
+      EXPECT_TRUE(FindInt32Field(fields, "window", &restored_window));
+      EXPECT_EQ(tokens, 0);
+      EXPECT_EQ(restored_cache, int8_cache);
+      EXPECT_EQ(restored_window, window);
+    }
+  }
+  payload.int8_cache = 0;
+  payload.window = 0;
+  payload.row_tokens = kTokens;
+  EXPECT_NE(create(payload), nullptr);
+  // A zero point out of an INT8's range does not keep INT8 caches without
+  // tokens from the plugin they had.
+  payload.int8_cache = 2;
+  payload.row_tokens = 0;
+  payload.k_zero_point = 200;
+  EXPECT_NE(create(payload), nullptr);
 }
 
 }  // namespace
