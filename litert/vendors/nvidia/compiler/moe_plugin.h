@@ -178,6 +178,15 @@ void SetMoeFailDeviceAllocForTest(bool fail) noexcept;
 // page-locked memory. For tests.
 void SetMoeFailHostAllocForTest(bool fail) noexcept;
 
+// Makes the page-locked host allocation of an arena fail once the arenas in
+// page-locked host memory and this one would hold more than `bytes` in all,
+// as LITERT_NVIDIA_MOE_FAIL_HOST_ALLOC_AFTER_MB does in megabytes: the arenas
+// up to the limit are hosted and the ones after it take the device fallback,
+// as when a driver stops page-locking partway through a load. 0 fails every
+// one; negative values restore the environment setting (unset: no limit).
+// For tests.
+void SetMoeFailHostAllocAfterBytesForTest(int64_t bytes) noexcept;
+
 // Overrides the page-locked host bytes the arenas may take in all
 // (LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB; by default half of the physical
 // memory less 1 GiB on Windows and unlimited elsewhere) for tests: 0 is
