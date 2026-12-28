@@ -580,6 +580,12 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::DetachInput(
                          "Invalid input index");
   }
 
+  // Nothing to detach if the slot is already empty.
+  if (inputs_buf_[graph_input_index] == nullptr) {
+    return litert::Error(kLiteRtStatusErrorInvalidArgument,
+                         "Input not attached");
+  }
+
   // If committed, uncommit first
   if (commit_state_ == CommitState::kCommitted) {
     LITERT_RETURN_IF_ERROR(TransitionToUncommitted());
@@ -597,6 +603,12 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::DetachOutput(
   if (graph_output_index < 0 || graph_output_index >= outputs_buf_.size()) {
     return litert::Error(kLiteRtStatusErrorInvalidArgument,
                          "Invalid output index");
+  }
+
+  // Nothing to detach if the slot is already empty.
+  if (outputs_buf_[graph_output_index] == nullptr) {
+    return litert::Error(kLiteRtStatusErrorInvalidArgument,
+                         "Output not attached");
   }
 
   // If committed, uncommit first
