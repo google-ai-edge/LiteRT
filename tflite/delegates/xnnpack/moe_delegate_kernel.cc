@@ -38,6 +38,7 @@ limitations under the License.
 #include "tflite/core/c/builtin_op_data.h"
 #include "tflite/core/c/common.h"
 #include "tflite/delegates/xnnpack/moe_block_scale.h"
+#include "tflite/delegates/xnnpack/runtime_delegate_kernel_util.h"
 #include "tflite/kernels/internal/tensor_ctypes.h"
 #include "tflite/kernels/kernel_util.h"
 
@@ -203,9 +204,7 @@ std::shared_ptr<MoeScratchPool> GetOrCreateScratchPool(const void* key) {
   return created;
 }
 
-}  // namespace
-
-class MoeExpertsDelegateKernel::Impl {
+class MoeExpertsKernel final : public RuntimeDelegateKernel {
  public:
   using XnnOperatorPtr =
       std::unique_ptr<xnn_operator, decltype(&xnn_delete_operator)>;
@@ -586,9 +585,9 @@ class MoeExpertsDelegateKernel::Impl {
     return kTfLiteOk;
   }
 
-  static std::unique_ptr<Impl> Create(TfLiteContext* context,
-                                      const TfLiteDelegateParams* params,
-                                      pthreadpool_t threadpool) {
+  static std::unique_ptr<RuntimeDelegateKernel> Create(
+      TfLiteContext* context, const TfLiteDelegateParams* params,
+      pthreadpool_t threadpool) {
     if (params->nodes_to_replace == nullptr ||
         params->nodes_to_replace->size != 1) {
       return nullptr;
@@ -672,27 +671,25 @@ class MoeExpertsDelegateKernel::Impl {
     std::shared_ptr<MoeScratchPool> scratch_pool =
         GetOrCreateScratchPool(pool_key);
 
-    return std::unique_ptr<Impl>(
-        new Impl(attr, node->inputs->data[0], node->inputs->data[1],
-                 node->inputs->data[2], gate_weight_id, gate_scale_id,
-                 ff1_weight_id, ff1_scale_id, linear_weight_id, linear_scale_id,
-                 per_expert_scale_id, hidden_rot_q2_id, hidden_rot_q1_id,
-                 node->outputs->data[0], std::move(gate_up_fc),
-                 std::move(linear_fc), threadpool, std::move(scratch_pool)));
+    return std::unique_ptr<RuntimeDelegateKernel>(new MoeExpertsKernel(
+        attr, node->inputs->data[0], node->inputs->data[1],
+        node->inputs->data[2], gate_weight_id, gate_scale_id, ff1_weight_id,
+        ff1_scale_id, linear_weight_id, linear_scale_id, per_expert_scale_id,
+        hidden_rot_q2_id, hidden_rot_q1_id, node->outputs->data[0],
+        std::move(gate_up_fc), std::move(linear_fc), threadpool,
+        std::move(scratch_pool)));
   }
 
-  TfLiteStatus Prepare(TfLiteContext* context) {
+  TfLiteStatus Prepare(TfLiteContext* context) override {
     const TfLiteTensor& src = context->tensors[src_id_];
     TfLiteTensor& output = context->tensors[output_id_];
-    if (src.dims != nullptr && output.dims != nullptr &&
-        !TfLiteIntArrayEqual(src.dims, output.dims)) {
-      TfLiteIntArray* new_shape = TfLiteIntArrayCopy(src.dims);
-      return context->ResizeTensor(context, &output, new_shape);
+    if (src.dims != nullptr && output.dims != nullptr) {
+      return ResizeOutputTensorIfNeeded(context, &output, src.dims);
     }
     return kTfLiteOk;
   }
 
-  TfLiteStatus Invoke(TfLiteContext* context) {
+  TfLiteStatus Invoke(TfLiteContext* context) override {
     const TfLiteTensor& src_tensor = context->tensors[src_id_];
     const TfLiteTensor& top_weights_tensor = context->tensors[top_weights_id_];
     const TfLiteTensor& top_indices_tensor = context->tensors[top_indices_id_];
@@ -797,13 +794,14 @@ class MoeExpertsDelegateKernel::Impl {
   }
 
  private:
-  Impl(MoeExpertsAttributes attr, int src_id, int top_weights_id,
-       int top_indices_id, int gate_weight_id, int gate_scale_id,
-       int ff1_weight_id, int ff1_scale_id, int linear_weight_id,
-       int linear_scale_id, int per_expert_scale_id, int hidden_rot_q2_id,
-       int hidden_rot_q1_id, int output_id, XnnOperatorPtr gate_up_fc,
-       XnnOperatorPtr linear_fc, pthreadpool_t threadpool,
-       std::shared_ptr<MoeScratchPool> scratch_pool)
+  MoeExpertsKernel(MoeExpertsAttributes attr, int src_id, int top_weights_id,
+                   int top_indices_id, int gate_weight_id, int gate_scale_id,
+                   int ff1_weight_id, int ff1_scale_id, int linear_weight_id,
+                   int linear_scale_id, int per_expert_scale_id,
+                   int hidden_rot_q2_id, int hidden_rot_q1_id, int output_id,
+                   XnnOperatorPtr gate_up_fc, XnnOperatorPtr linear_fc,
+                   pthreadpool_t threadpool,
+                   std::shared_ptr<MoeScratchPool> scratch_pool)
       : attr_(attr),
         src_id_(src_id),
         top_weights_id_(top_weights_id),
@@ -846,16 +844,15 @@ class MoeExpertsDelegateKernel::Impl {
       TfLiteContext* context, const TfLiteNode* node,
       const TfLiteRegistration* registration, int node_index) {
     if (registration->builtin_code == kTfLiteBuiltinCustom) {
-      if (node->custom_initial_data == nullptr ||
-          node->custom_initial_data_size == 0) {
-        TF_LITE_KERNEL_LOG(context, "%s node #%d is missing custom options",
+      std::optional<flexbuffers::Map> map = GetFlexbufferAttributeMap(
+          static_cast<const uint8_t*>(node->custom_initial_data),
+          node->custom_initial_data_size);
+      if (!map.has_value()) {
+        TF_LITE_KERNEL_LOG(context,
+                           "%s node #%d has missing or invalid custom options",
                            kMoeCustomOp, node_index);
-        return std::nullopt;
       }
-      return flexbuffers::GetRoot(
-                 static_cast<const uint8_t*>(node->custom_initial_data),
-                 node->custom_initial_data_size)
-          .AsMap();
+      return map;
     }
     return std::nullopt;
   }
@@ -901,14 +898,9 @@ class MoeExpertsDelegateKernel::Impl {
         attr->activation = MoeExpertsAttributes::Activation::kSilu;
       } else if (act == "swiglu_oai") {
         attr->activation = MoeExpertsAttributes::Activation::kSwigluOai;
-        if (!(*map)["swiglu_alpha"].IsNull()) {
-          attr->swiglu_alpha = (*map)["swiglu_alpha"].AsFloat();
-        }
-        if (!(*map)["swiglu_limit"].IsNull()) {
-          attr->swiglu_limit = (*map)["swiglu_limit"].AsFloat();
-        }
-        if (!std::isfinite(attr->swiglu_alpha) ||
-            !std::isfinite(attr->swiglu_limit) || attr->swiglu_limit <= 0.0f) {
+        if (!ParseFiniteFloatAttr(*map, "swiglu_alpha", &attr->swiglu_alpha) ||
+            !ParseFiniteFloatAttr(*map, "swiglu_limit", &attr->swiglu_limit) ||
+            attr->swiglu_limit <= 0.0f) {
           TF_LITE_KERNEL_LOG(context, "%s node #%d has invalid swiglu options",
                              kMoeCustomOp, node_index);
           return false;
@@ -937,12 +929,6 @@ class MoeExpertsDelegateKernel::Impl {
     attr->num_active_experts = (*map)["num_active_experts"].AsInt32();
     attr->model_dim = (*map)["model_dim"].AsInt32();
     attr->hidden_dim = (*map)["hidden_dim"].AsInt32();
-    if (!(*map)["gate_softcap"].IsNull()) {
-      attr->gate_softcap = (*map)["gate_softcap"].AsFloat();
-    }
-    if (!(*map)["up_softcap"].IsNull()) {
-      attr->up_softcap = (*map)["up_softcap"].AsFloat();
-    }
     if (!(*map)["hidden_rot_q2_input_index"].IsNull()) {
       attr->hidden_rot_q2_input_index =
           (*map)["hidden_rot_q2_input_index"].AsInt32();
@@ -959,8 +945,9 @@ class MoeExpertsDelegateKernel::Impl {
                          kMoeCustomOp, node_index);
       return false;
     }
-    if (!std::isfinite(attr->gate_softcap) || attr->gate_softcap < 0.0f ||
-        !std::isfinite(attr->up_softcap) || attr->up_softcap < 0.0f) {
+    if (!ParseFiniteFloatAttr(*map, "gate_softcap", &attr->gate_softcap) ||
+        !ParseFiniteFloatAttr(*map, "up_softcap", &attr->up_softcap) ||
+        attr->gate_softcap < 0.0f || attr->up_softcap < 0.0f) {
       TF_LITE_KERNEL_LOG(context, "%s node #%d has invalid softcap",
                          kMoeCustomOp, node_index);
       return false;
@@ -1640,39 +1627,23 @@ class MoeExpertsDelegateKernel::Impl {
   std::shared_ptr<MoeScratchPool> scratch_pool_;
 };
 
-MoeExpertsDelegateKernel::MoeExpertsDelegateKernel(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
-
-MoeExpertsDelegateKernel::~MoeExpertsDelegateKernel() = default;
+}  // namespace
 
 bool MoeExpertsDelegateKernel::IsMoeExpertsNode(
     const TfLiteRegistration* registration, const TfLiteNode* node) {
-  return Impl::IsMoeExpertsNode(registration, node);
+  return MoeExpertsKernel::IsMoeExpertsNode(registration, node);
 }
 
 TfLiteStatus MoeExpertsDelegateKernel::IsSupported(
     TfLiteContext* context, const TfLiteNode* node,
     const TfLiteRegistration* registration, int node_index) {
-  return Impl::IsSupported(context, node, registration, node_index);
+  return MoeExpertsKernel::IsSupported(context, node, registration, node_index);
 }
 
-std::unique_ptr<MoeExpertsDelegateKernel> MoeExpertsDelegateKernel::Create(
+std::unique_ptr<RuntimeDelegateKernel> MoeExpertsDelegateKernel::Create(
     TfLiteContext* context, const TfLiteDelegateParams* params,
     pthreadpool_t threadpool) {
-  std::unique_ptr<Impl> impl = Impl::Create(context, params, threadpool);
-  if (impl == nullptr) {
-    return nullptr;
-  }
-  return std::unique_ptr<MoeExpertsDelegateKernel>(
-      new MoeExpertsDelegateKernel(std::move(impl)));
-}
-
-TfLiteStatus MoeExpertsDelegateKernel::Prepare(TfLiteContext* context) {
-  return impl_->Prepare(context);
-}
-
-TfLiteStatus MoeExpertsDelegateKernel::Invoke(TfLiteContext* context) {
-  return impl_->Invoke(context);
+  return MoeExpertsKernel::Create(context, params, threadpool);
 }
 
 }  // namespace xnnpack
