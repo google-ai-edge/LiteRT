@@ -183,6 +183,22 @@ cc_library(
     hdrs = ["windows_compat.h"],
 )
 
+# The host buffers of the uploads to the device: page-locked, or pageable
+# where the driver gives out no page-locked memory. Free of CUDA.
+cc_library(
+    name = "upload_buffer",
+    hdrs = ["upload_buffer.h"],
+)
+
+cc_test(
+    name = "upload_buffer_test",
+    srcs = ["upload_buffer_test.cc"],
+    deps = [
+        ":upload_buffer",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "windows_compat_test",
     srcs = ["windows_compat_test.cc"],

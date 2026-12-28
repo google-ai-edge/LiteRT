@@ -333,6 +333,29 @@ Expected<ApplyPluginsResult> ApplyPlugins(
     LiteRtModel model, LiteRtHwAcceleratorSet selected_hw_accelerators,
     std::vector<CompilerPlugin>& compiler_plugins, bool* mutated = nullptr);
 
+// A model larger than this is not copied in memory to run it without compiler
+// plugins after they failed (CheckFallbackAfterPluginFailure). It is the size
+// limit of a FlatBuffer: a larger model keeps its weights past the FlatBuffer,
+// and a copy of it holds all of them a second time.
+inline constexpr uint64_t kMaxModelBytesCopiedAfterPluginFailure = 1ULL << 31;
+
+// Whether the caller of ApplyPlugins() may go on without compiler plugins
+// after `result`. ApplyPlugins() reports the failure of a plugin in `result`
+// instead of returning it, so that the caller can still run the model on the
+// other accelerators. The plugins failed as a whole when one failed after it
+// started modifying the model, or when none was applied and at least one
+// failed; a plugin that fails while another one is applied is not a failure.
+// After such a failure this returns an error that carries
+// `result.error_message` if
+// - `fail_on_plugin_error`: the caller wants the failure, not the fallback; or
+// - `fallback_copies_model` and `model_bytes` (the size of the model's
+//   FlatBuffer) is above kMaxModelBytesCopiedAfterPluginFailure: going on
+//   would serialize the model again, weights included.
+Expected<void> CheckFallbackAfterPluginFailure(const ApplyPluginsResult& result,
+                                               bool fail_on_plugin_error,
+                                               bool fallback_copies_model,
+                                               uint64_t model_bytes);
+
 }  // namespace litert::internal
 
 #endif  // ODML_LITERT_LITERT_COMPILER_PLUGIN_COMPILER_PLUGIN_H_

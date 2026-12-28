@@ -16,6 +16,7 @@
 #define ODML_LITERT_LITERT_RUNTIME_DISPATCH_DISPATCH_DELEGATE_KERNEL_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -70,6 +71,11 @@ class DispatchDelegateKernel : public DispatchKernelInterface {
   Expected<void> StartMetricsCollection(int detail_level) override;
 
   Expected<LiteRtMetricsT> StopMetricsCollection() override;
+
+  // The evaluations, of every kernel of the process, that allocated and
+  // attached their tensor buffers rather than run with the ones that the
+  // evaluation before left bound. For tests.
+  static uint64_t NumBindingPassesForTesting();
 
  private:
   DispatchDelegateKernel(LiteRtEnvironmentOptions environment_options,
@@ -233,6 +239,16 @@ class DispatchDelegateKernel : public DispatchKernelInterface {
 
   // Hold stale TensorInfo records for non-blocking out-fence unregistration.
   std::vector<std::pair<int, TensorInfo>> deferred_unregistrations_;
+
+  // Whether the last evaluation left every tensor's buffer allocated,
+  // registered and attached, and the registration epoch of buffer_context_ as
+  // it did: an evaluation that finds the epoch unchanged has the same buffers
+  // to run with (see EvalHelper).
+  bool bindings_bound_ = false;
+  uint64_t bound_registration_epoch_ = 0;
+  // Whether a tensor's buffer may have to be copied from or to CPU memory
+  // around an evaluation, as of the last one that bound the buffers.
+  bool any_cpu_sync_ = true;
 
   // A buffer explicitly registered by the user in buffer_context_ that this
   // kernel has registered with the Dispatch API. Binding it to a tensor reuses

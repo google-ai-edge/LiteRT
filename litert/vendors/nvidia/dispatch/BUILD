@@ -135,11 +135,13 @@ cc_library(
     }),
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cuda_vmm",
         "//litert/vendors/nvidia:tensorrt_features",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -178,6 +180,7 @@ cc_test(
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cuda_vmm",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia/compiler:compiler_plugin",
         "//litert/vendors/nvidia/compiler:weight_holder_calibration",
         "//tflite/schema:schema_fbs",
@@ -480,6 +483,7 @@ litert_dispatch_api(
         "//litert/vendors/nvidia:memory_profile",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:tensorrt_runtime",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:argmax_plugin",
         "//litert/vendors/nvidia/compiler:cache_update_plugin",
@@ -849,6 +853,7 @@ cc_test(
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:quant_attention_test_graph",
         "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",
@@ -896,6 +901,19 @@ cc_test(
     ],
 )
 
+# For the GPU tests: a driver that refuses page-locked memory when a test says
+# so (CudaPageLockCallForTest of upload_buffer.h).
+cc_library(
+    name = "page_lock_test_answers",
+    testonly = True,
+    hdrs = ["page_lock_test_answers.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia:upload_buffer",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
 cc_test(
     name = "zero_copy_upload_dispatch_test",
     srcs = ["zero_copy_upload_dispatch_test.cc"],
@@ -913,6 +931,7 @@ cc_test(
     deps = [
         ":dispatch_api",
         ":greedy_sampler_c_api",
+        ":page_lock_test_answers",
         ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
@@ -924,6 +943,7 @@ cc_test(
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
@@ -1150,6 +1170,7 @@ cc_test(
     deps = [
         ":dispatch_api",
         ":greedy_sampler_c_api",
+        ":page_lock_test_answers",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
@@ -1158,6 +1179,7 @@ cc_test(
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
@@ -1225,6 +1247,7 @@ cc_test(
     }),
     deps = [
         ":dispatch_api",
+        ":page_lock_test_answers",
         ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
@@ -1234,6 +1257,7 @@ cc_test(
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
