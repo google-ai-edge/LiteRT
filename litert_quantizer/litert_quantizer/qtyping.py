@@ -135,6 +135,7 @@ class TFLOperationName(str, enum.Enum):
   MIRROR_PAD = 'MIRROR_PAD'
   SPACE_TO_DEPTH = 'SPACE_TO_DEPTH'
   RELU = 'RELU'
+  EXP = 'EXP'
 
 
 class QuantizeMode(enum.Enum):

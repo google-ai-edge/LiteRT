@@ -427,12 +427,15 @@ TEST_F(InPlaceStateDispatchTest, AMarkedStateStaysInItsInputsBuffer) {
   }
 }
 
-// A state that the convolution shares with the windows of its rows has no
-// mark. Its caller still binds its output to its input's buffer: the engine
-// then writes it to a buffer of the dispatch's, read by every reader before
-// it is copied back, and the states after each row leave in buffers of their
-// own. What the caller writes into the state between two steps (a state after
-// one of the rows: the rows it kept) is what the next step reads.
+// A state that the convolution shares with the windows of its rows: the
+// builder folds the windows into the convolution's plugin, which is then the
+// state's only reader in the engine and gives the states after each row from
+// the launch that updates the state, so the state's output carries the mark.
+// Its caller binds that output to its input's buffer: the plugin reads the
+// state before it writes it and updates it there, with no buffer of the
+// dispatch's and no copy, and the states after each row leave in buffers of
+// their own. What the caller writes into the state between two steps (a state
+// after one of the rows: the rows it kept) is what the next step reads.
 TEST_F(InPlaceStateDispatchTest, AStateWithSeveralReadersIsCopiedBack) {
   RowStatesDelayGraph delay;
   const litert::compiler::Subgraph subgraph(LrtGetCompilerContext(),
@@ -445,8 +448,9 @@ TEST_F(InPlaceStateDispatchTest, AStateWithSeveralReadersIsCopiedBack) {
   ASSERT_EQ(built->input_names.size(), 2u);
   const size_t outputs = 2 + (kTokens - 1);
   ASSERT_EQ(built->output_names.size(), outputs);
-  for (const auto& name : built->output_names) {
-    EXPECT_EQ(InPlaceStateInput(name), -1) << name;
+  for (size_t i = 0; i < built->output_names.size(); ++i) {
+    EXPECT_EQ(InPlaceStateInput(built->output_names[i]), i == 1 ? 1 : -1)
+        << built->output_names[i];
   }
   auto bytecode = PackTensorRtBytecode(
       "row_states", built->input_names, built->output_names,
@@ -534,8 +538,8 @@ TEST_F(InPlaceStateDispatchTest, AStateWithSeveralReadersIsCopiedBack) {
 
   // Said once, for the one output that is bound to an input's memory.
   const std::string log = capture.Take();
-  EXPECT_EQ(Count(log, "is updated in place of input"), 0);
-  EXPECT_EQ(Count(log, "shares an input's memory"), 1);
+  EXPECT_EQ(Count(log, "is updated in place of input"), 1);
+  EXPECT_EQ(Count(log, "shares an input's memory"), 0);
 }
 
 // An INT8 sparse-attention value cache carries both the transposed-layout

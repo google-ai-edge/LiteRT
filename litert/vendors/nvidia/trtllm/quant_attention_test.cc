@@ -914,6 +914,16 @@ TEST(QuantDecodeAttentionTest, ARowThatSeesNoKeyGetsZero) {
   }
 }
 
+// What a launch leaves behind: the output and the whole workspace, each
+// overwritten with a known byte before the launch.
+struct LaunchResult {
+  std::vector<uint16_t> out;
+  std::vector<uint8_t> workspace;
+};
+
+constexpr int kOutPoison = 0xff;
+constexpr int kWorkspacePoison = 0xa5;
+
 // The steps a plugin runs around the tensor-core kernel: the query through
 // LiteRtNvidiaLaunchQuantizeQuery, the chunk's keys and values through
 // LiteRtNvidiaLaunchQuantizeRows.
@@ -928,7 +938,8 @@ struct TiledCase {
   bool v_token_major;
 };
 
-void RunTiled(const TiledCase& c, uint32_t seed) {
+void RunTiled(const TiledCase& c, uint32_t seed,
+              LaunchResult* result = nullptr) {
   SCOPED_TRACE(::testing::Message()
                << "bits=" << c.bits << " cache_len=" << c.cache_len
                << " tokens=" << c.tokens << " new_len=" << c.new_len
@@ -988,8 +999,12 @@ void RunTiled(const TiledCase& c, uint32_t seed) {
     EXPECT_EQ(Download<int8_t>(v_new, rows_new.v.size()), rows_new.v);
   }
   auto out = AllocateCuda(q_count * 2);
-  auto workspace =
-      AllocateCuda(LiteRtNvidiaTiledQuantAttentionWorkspaceBytes(&shape));
+  const size_t workspace_bytes =
+      LiteRtNvidiaTiledQuantAttentionWorkspaceBytes(&shape);
+  auto workspace = AllocateCuda(workspace_bytes);
+  ASSERT_EQ(cudaMemset(out.get(), kOutPoison, q_count * 2), cudaSuccess);
+  ASSERT_EQ(cudaMemset(workspace.get(), kWorkspacePoison, workspace_bytes),
+            cudaSuccess);
   const float fill = c.new_len > 0 ? kFusedFill : kSdpaFill;
   ASSERT_EQ(LiteRtNvidiaLaunchTiledQuantAttention(
                 &shape, &params, q_half.get(), k.get(), v.get(), k_new.get(),
@@ -1029,6 +1044,10 @@ void RunTiled(const TiledCase& c, uint32_t seed) {
   EXPECT_TRUE(RowsMatch(errors))
       << errors.rows_off << " of " << errors.rows
       << " rows are off, the largest error is " << errors.max_error;
+  if (result != nullptr) {
+    result->out = Download<uint16_t>(out, q_count);
+    result->workspace = Download<uint8_t>(workspace, workspace_bytes);
+  }
 }
 
 // Verifies native BF16 output in LiteRtNvidiaLaunchTiledQuantAttention across
@@ -1163,6 +1182,69 @@ TEST(QuantTiledAttentionTest, LocalLayerOfAPrefillChunk) {
         // The model's larger chunk, twice the ring.
         TiledCase{8, kRing, 1024, 1024, 2000, 1024, false, true}}) {
     RunTiled(c, seed++);
+  }
+}
+
+struct TiledLptOrderCase {
+  const char* name;
+  TiledCase tiled;
+  uint32_t seed;
+};
+
+// Prefill chunks of four query heads on each of two heads of keys: over an
+// INT4 cache that holds the chunk, with a mask period of one block and of
+// several and with padded tokens, and over an INT8 ring cache followed by
+// the chunk's own keys.
+std::vector<TiledLptOrderCase> TiledLptOrderCases() {
+  return {
+      {"int4_t128_padded_bf16", {4, 2048, 128, 0, 1900, 100, true, false}, 600},
+      {"int4_t256_fp16", {4, 1024, 256, 0, 300, 256, false, false}, 601},
+      {"int4_t1024_padded_fp16",
+       {4, 2048, 1024, 0, 900, 1000, false, false},
+       602},
+      {"int8_ring_t128_padded_fp16",
+       {8, kRing, 128, 128, 450, 70, false, false},
+       603},
+      {"int8_ring_t256_fp16",
+       {8, kRing, 256, 256, 3000, 256, false, true},
+       604},
+      {"int8_ring_t1024_fp16",
+       {8, kRing, 1024, 1024, 2000, 1024, false, true},
+       605},
+  };
+}
+
+struct ScopedLptOrder {
+  explicit ScopedLptOrder(int32_t enabled) {
+    LiteRtNvidiaSetTiledAttnLptOrder(enabled);
+  }
+  ~ScopedLptOrder() { LiteRtNvidiaSetTiledAttnLptOrder(-1); }
+  ScopedLptOrder(const ScopedLptOrder&) = delete;
+  ScopedLptOrder& operator=(const ScopedLptOrder&) = delete;
+};
+
+// A launch that starts the last block of every mask period first leaves the
+// bits of one that starts the blocks in ascending order, in the output and
+// in the whole workspace.
+TEST(QuantTiledAttentionTest, LptOrderMatchesAscendingBitForBit) {
+  if (!LiteRtNvidiaTiledAttentionAvailable()) {
+    GTEST_SKIP() << "the device does not run the tensor-core kernels";
+  }
+  for (const TiledLptOrderCase& order_case : TiledLptOrderCases()) {
+    SCOPED_TRACE(order_case.name);
+    LaunchResult lpt, ascending;
+    {
+      const ScopedLptOrder on(1);
+      RunTiled(order_case.tiled, order_case.seed, &lpt);
+    }
+    {
+      const ScopedLptOrder off(0);
+      RunTiled(order_case.tiled, order_case.seed, &ascending);
+    }
+    ASSERT_FALSE(lpt.out.empty());
+    EXPECT_EQ(lpt.out, ascending.out);
+    ASSERT_FALSE(lpt.workspace.empty());
+    EXPECT_EQ(lpt.workspace, ascending.workspace);
   }
 }
 

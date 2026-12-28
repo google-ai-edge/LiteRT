@@ -99,6 +99,16 @@ LiteRtStatus LrtSetRuntimeOptionsDisableDelegateClustering(
 LiteRtStatus LrtGetRuntimeOptionsDisableDelegateClustering(
     const LrtRuntimeOptions* options, bool* disable_delegate_clustering);
 
+// Sets whether creating a compiled model fails when the compiler plugins fail.
+// By default the model is then run without compiler plugins, on the other
+// accelerators.
+LiteRtStatus LrtSetRuntimeOptionsFailOnCompilerPluginError(
+    LrtRuntimeOptions* options, bool fail_on_compiler_plugin_error);
+
+// Gets whether creating a compiled model fails when the compiler plugins fail.
+LiteRtStatus LrtGetRuntimeOptionsFailOnCompilerPluginError(
+    const LrtRuntimeOptions* options, bool* fail_on_compiler_plugin_error);
+
 #ifdef __cplusplus
 // Sets the TFLite model signatures that compiled models created with these
 // options prepare for execution. The selected keys identify root subgraphs.
