@@ -260,6 +260,7 @@ if(ANDROID)
             "-Wl,--whole-archive"
             litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
@@ -277,6 +278,7 @@ elseif(APPLE)
             litert_tool_display
             litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
@@ -293,6 +295,7 @@ elseif(WIN32)
             litert_tool_display
             litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
@@ -307,6 +310,7 @@ elseif(WIN32)
         foreach(_litert_tool_flag_lib
                 litert_tool_flags_arm_vulkan_ml
                 litert_tool_flags_google_tensor
+                litert_tool_flags_input_shape
                 litert_tool_flags_intel_openvino
                 litert_tool_flags_mediatek
                 litert_tool_flags_qualcomm
@@ -322,6 +326,7 @@ else()
             "-Wl,--whole-archive"
             litert_tool_flags_arm_vulkan_ml
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
@@ -401,6 +406,7 @@ if(ANDROID)
             litert_tool_flags_apply_plugin
             litert_tool_flags_common
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
@@ -420,6 +426,7 @@ elseif(APPLE)
             litert_tool_flags_apply_plugin
             litert_tool_flags_common
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
@@ -438,6 +445,7 @@ elseif(WIN32)
             litert_tool_flags_apply_plugin
             litert_tool_flags_common
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm
@@ -452,6 +460,7 @@ elseif(WIN32)
                 litert_tool_flags_apply_plugin
                 litert_tool_flags_common
                 litert_tool_flags_google_tensor
+                litert_tool_flags_input_shape
                 litert_tool_flags_intel_openvino
                 litert_tool_flags_mediatek
                 litert_tool_flags_qualcomm
@@ -467,6 +476,7 @@ else()
             litert_tool_flags_apply_plugin
             litert_tool_flags_common
             litert_tool_flags_google_tensor
+            litert_tool_flags_input_shape
             litert_tool_flags_intel_openvino
             litert_tool_flags_mediatek
             litert_tool_flags_qualcomm

@@ -17,7 +17,6 @@
 
 #include <cstddef>
 #include <string>
-#include <vector>
 
 #include "absl/flags/declare.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -25,6 +24,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/options/litert_compiler_options.h"
 #include "litert/tools/flags/flag_types.h"
+#include "litert/tools/flags/input_shape_flags.h"  // IWYU pragma: export
 
 ABSL_DECLARE_FLAG(std::string, cmd);
 
@@ -41,21 +41,6 @@ std::string AbslUnparseFlag(
 ABSL_DECLARE_FLAG(size_t, compiler_options_max_partitions);
 
 ABSL_DECLARE_FLAG(bool, compiler_options_reject_partial_compilation);
-
-// Input shape overrides for compiler options.
-// The three shape-specification modes are mutually exclusive:
-//   --input_shape: Positional shapes in subgraph input index order (0, 1, ...),
-//     formatted as "<d0>:<d1>:...". Must be passed once per subgraph input.
-//   --input_shape_by_tensor: Shapes matched by internal subgraph tensor name,
-//     formatted as "<tensor_name>@<d0>:<d1>:...".
-//   --input_shape_by_sig: Shapes matched by SignatureDef input argument alias,
-//     formatted as "<sig_input_name>@<d0>:<d1>:...".
-//   --input_shape_sig_key: Target signature key selecting which signature the
-//     above shape overrides apply to (defaults to "", the first signature).
-ABSL_DECLARE_FLAG(std::vector<std::string>, input_shape);
-ABSL_DECLARE_FLAG(std::vector<std::string>, input_shape_by_tensor);
-ABSL_DECLARE_FLAG(std::vector<std::string>, input_shape_by_sig);
-ABSL_DECLARE_FLAG(std::string, input_shape_sig_key);
 
 namespace litert {
 

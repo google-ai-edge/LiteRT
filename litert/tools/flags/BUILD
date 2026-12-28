@@ -34,8 +34,25 @@ cc_library(
     hdrs = ["apply_plugin_flags.h"],
     deps = [
         ":flag_types",
+        ":input_shape_flags",
         "//litert/c:litert_common",
         "//litert/c/options:litert_compiler_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+        "//litert/cc/options:litert_compiler_options",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "input_shape_flags",
+    srcs = ["input_shape_flags.cc"],
+    hdrs = ["input_shape_flags.h"],
+    deps = [
+        "//litert/c:litert_common",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/cc/options:litert_compiler_options",
@@ -45,6 +62,21 @@ cc_library(
         "@com_google_absl//absl/types:span",
     ],
     alwayslink = 1,
+)
+
+cc_test(
+    name = "input_shape_flags_test",
+    srcs = ["input_shape_flags_test.cc"],
+    deps = [
+        ":input_shape_flags",
+        "//litert/c:litert_common",
+        "//litert/c/options:litert_compiler_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc/options:litert_compiler_options",
+        "//litert/test:matchers",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_googletest//:gtest_main",
+    ],
 )
 
 cc_test(

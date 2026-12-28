@@ -770,6 +770,18 @@ litert_bin(
     deps = RUN_MODEL_DEPS + litert_gpu_accelerator_deps(),
 )
 
+tool_test(
+    name = "run_model_input_shape_test",
+    data = ["//litert/test:testdata/simple_add_dynamic_shape.tflite"],
+    tool = ":run_model",
+    tool_args = [
+        "--graph={}".format(
+            runfile_path("//litert/test:testdata/simple_add_dynamic_shape.tflite"),
+        ),
+        "--input_shape=2:128:4,2:128:4",
+    ],
+)
+
 [
     litert_device_exec(
         name = "run_model_device_{}".format(backend),

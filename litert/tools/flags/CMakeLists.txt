@@ -60,6 +60,25 @@ target_link_libraries(litert_tool_flags_types
         absl::string_view
 )
 
+# Input shape flags
+add_library(litert_tool_flags_input_shape STATIC
+    input_shape_flags.cc
+)
+
+target_include_directories(litert_tool_flags_input_shape
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../..>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(litert_tool_flags_input_shape
+    PUBLIC
+        absl::flags
+        absl::strings
+)
+
 # Apply plugin flags
 add_library(litert_tool_flags_apply_plugin STATIC
     apply_plugin_flags.cc
@@ -75,6 +94,7 @@ target_include_directories(litert_tool_flags_apply_plugin
 
 target_link_libraries(litert_tool_flags_apply_plugin
     PUBLIC
+        litert_tool_flags_input_shape
         litert_tool_flags_types
         absl::flags
         absl::strings

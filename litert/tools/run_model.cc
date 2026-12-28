@@ -45,6 +45,7 @@
 #include "absl/random/random.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -63,6 +64,7 @@
 #include "litert/cc/litert_options.h"
 #include "litert/cc/litert_tensor_buffer.h"
 #include "litert/cc/options/litert_gpu_options.h"
+#include "litert/tools/flags/input_shape_flags.h"
 #include "litert/tools/flags/options_parser_registry.h"
 #include "litert/tools/tensor_utils.h"
 #include "tflite/profiling/time.h"
@@ -477,7 +479,88 @@ Expected<Options> GetOptions(
   LITERT_RETURN_IF_ERROR(
       tools::OptionsParserRegistry::GetInstance().RunAllParsers(options));
   LITERT_RETURN_IF_ERROR(ConfigureScopedWeightSource(options));
+
+  LITERT_ASSIGN_OR_RETURN(auto input_shapes, GetInputShapeOverridesFromFlags());
+  if (!input_shapes.empty()) {
+    const int num_modes = !input_shapes.positional.empty() +
+                          !input_shapes.by_tensor.empty() +
+                          !input_shapes.by_signature.empty();
+    if (num_modes > 1) {
+      return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                        "Only one of --input_shape, --input_shape_by_tensor "
+                        "and --input_shape_by_sig can be set.");
+    }
+    if (!input_shapes.by_tensor.empty() &&
+        !(accelerators & litert::HwAccelerators::kNpu)) {
+      return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                        "--input_shape_by_tensor requires --accelerator=npu.");
+    }
+    LITERT_ASSIGN_OR_RETURN(auto& compiler_opts, options.GetCompilerOptions());
+    LITERT_RETURN_IF_ERROR(AddInputShapeOverrides(input_shapes, compiler_opts));
+  }
   return options;
+}
+
+Expected<void> ResizeInputsFromFlags(CompiledModel& compiled_model,
+                                     size_t signature_index) {
+  LITERT_ASSIGN_OR_RETURN(auto input_shapes, GetInputShapeOverridesFromFlags());
+  if (input_shapes.empty()) {
+    return {};
+  }
+  if (!input_shapes.signature_key.empty()) {
+    LITERT_ASSIGN_OR_RETURN(
+        size_t target_signature_index,
+        compiled_model.GetSignatureIndex(input_shapes.signature_key));
+    if (target_signature_index != signature_index) {
+      return Unexpected(
+          kLiteRtStatusErrorInvalidArgument,
+          absl::StrFormat("--input_shape_sig_key=%s is signature %d, but "
+                          "--signature_index is %d.",
+                          input_shapes.signature_key, target_signature_index,
+                          signature_index));
+    }
+  } else if (signature_index != 0) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "--input_shape_sig_key must be set to resize the inputs "
+                      "of a signature other than the first one.");
+  }
+
+  LITERT_ASSIGN_OR_RETURN(
+      auto input_names, compiled_model.GetSignatureInputNames(signature_index));
+  if (!input_shapes.positional.empty() &&
+      input_shapes.positional.size() != input_names.size()) {
+    return Unexpected(
+        kLiteRtStatusErrorInvalidArgument,
+        absl::StrFormat("--input_shape has %d shapes, but the signature has "
+                        "%d inputs.",
+                        input_shapes.positional.size(), input_names.size()));
+  }
+
+  auto is_static = [](absl::Span<const int32_t> dims) {
+    return std::all_of(dims.begin(), dims.end(),
+                       [](int32_t dim) { return dim > 0; });
+  };
+  for (size_t i = 0; i < input_shapes.positional.size(); ++i) {
+    const auto& dims = input_shapes.positional[i];
+    if (is_static(dims)) {
+      LITERT_RETURN_IF_ERROR(compiled_model.ResizeInputTensorNonStrict(
+          signature_index, i, absl::MakeConstSpan(dims)));
+    }
+  }
+  for (const auto& [input_name, dims] : input_shapes.by_signature) {
+    if (is_static(dims)) {
+      LITERT_RETURN_IF_ERROR(compiled_model.ResizeInputTensorNonStrict(
+          signature_index, input_name, absl::MakeConstSpan(dims)));
+    }
+  }
+
+  for (size_t i = 0; i < input_names.size(); ++i) {
+    LITERT_ASSIGN_OR_RETURN(
+        auto layout, compiled_model.GetInputTensorLayout(signature_index, i));
+    ABSL_LOG(INFO) << "Input " << input_names[i] << " shape: ["
+                   << absl::StrJoin(layout.Dimensions(), ",") << "]";
+  }
+  return {};
 }
 
 // Helper function to get the total number of elements in a tensor.
@@ -774,6 +857,9 @@ Expected<void> RunModel() {
         compiled_model.GetSignatureIndex(*selected_signature_key));
   }
 
+  LITERT_RETURN_IF_ERROR(
+      ResizeInputsFromFlags(compiled_model, signature_index));
+
   ABSL_LOG(INFO) << "Prepare input buffers";
 
   LITERT_ASSIGN_OR_RETURN(auto input_buffers,
@@ -869,6 +955,8 @@ int main(int argc, char** argv) {
   absl::FlagsUsageConfig usage_config;
   usage_config.contains_help_flags = [](absl::string_view filename) {
     return absl::StrContains(filename, "litert/tools/run_model.cc") ||
+           absl::StrContains(filename,
+                             "litert/tools/flags/input_shape_flags.cc") ||
            absl::StrContains(filename, "litert/tools/flags/vendors/");
   };
   absl::SetFlagsUsageConfig(usage_config);
