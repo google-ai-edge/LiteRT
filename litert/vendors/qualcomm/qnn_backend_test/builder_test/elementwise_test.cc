@@ -22,6 +22,7 @@
 #include "litert/vendors/qualcomm/core/op_code.h"
 #include "litert/vendors/qualcomm/core/tensor_pool.h"
 #include "litert/vendors/qualcomm/core/utils/qnn_model.h"
+#include "litert/vendors/qualcomm/core/utils/qnn_validation_test_utils.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/tensor_wrapper.h"
@@ -59,7 +60,12 @@ void RunUnaryTest(
   EXPECT_EQ(ops[0].GetOpCode(), expected_op_code);
   qnn_model.MoveOpsToGraph(std::move(ops));
 
-  ASSERT_TRUE(qnn_model.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([&] { return qnn_model.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model.Finalize());
 
 #if !defined(__ANDROID__)
@@ -112,7 +118,12 @@ void RunBinaryTest(
   EXPECT_EQ(ops[0].GetOpCode(), expected_op_code);
   qnn_model.MoveOpsToGraph(std::move(ops));
 
-  ASSERT_TRUE(qnn_model.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([&] { return qnn_model.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model.Finalize());
 
 #if !defined(__ANDROID__)
@@ -742,7 +753,12 @@ TEST_P(QnnModelTest, ElementWiseAtan2) {
   ASSERT_EQ(ops.size(), 19);
 
   qnn_model_.MoveOpsToGraph(std::move(ops));
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 
 #if !defined(__ANDROID__)

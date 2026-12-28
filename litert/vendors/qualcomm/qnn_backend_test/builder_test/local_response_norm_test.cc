@@ -9,6 +9,7 @@
 
 #include "QnnTypes.h"  // from @qairt
 #include "litert/vendors/qualcomm/core/builders/local_response_norm_op_builder.h"
+#include "litert/vendors/qualcomm/core/utils/qnn_validation_test_utils.h"
 #include "litert/vendors/qualcomm/qnn_backend_test/test_utils.h"
 
 namespace litert::qnn {
@@ -28,7 +29,12 @@ TEST_P(QnnModelTest, LocalResponseNormFloat32SameAsL2Norm) {
 
   qnn_model_.MoveOpToGraph(::qnn::CreateLocalResponseNormOp(
       input_tensor, output_tensor, kRadius, kBias, kAlpha, kBeta));
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 
 #if !defined(__ANDROID__)

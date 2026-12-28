@@ -54,6 +54,13 @@ cc_library(
 )
 
 cc_library(
+    name = "qnn_validation_test_utils",
+    testonly = True,
+    hdrs = ["qnn_validation_test_utils.h"],
+    deps = ["@com_google_googletest//:gtest"],
+)
+
+cc_library(
     name = "test_main",
     testonly = True,
     srcs = ["test_main.cc"],
