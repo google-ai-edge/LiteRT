@@ -63,6 +63,49 @@ TEST(LiteRtRuntimeOptionsTest, CreateWorks) {
                 options, &disable_delegate_clustering),
             kLiteRtStatusErrorNotFound);
 
+  bool fail_on_compiler_plugin_error;
+  EXPECT_EQ(LrtGetRuntimeOptionsFailOnCompilerPluginError(
+                options, &fail_on_compiler_plugin_error),
+            kLiteRtStatusErrorNotFound);
+
+  LrtDestroyRuntimeOptions(options);
+}
+
+TEST(LiteRtRuntimeOptionsTest, FailOnCompilerPluginErrorRoundTrips) {
+  LrtRuntimeOptions* options = nullptr;
+  LITERT_ASSERT_OK(LrtCreateRuntimeOptions(&options));
+
+  EXPECT_EQ(LrtSetRuntimeOptionsFailOnCompilerPluginError(nullptr, true),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(LrtGetRuntimeOptionsFailOnCompilerPluginError(options, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LITERT_ASSERT_OK(
+      LrtSetRuntimeOptionsFailOnCompilerPluginError(options, true));
+  bool fail_on_compiler_plugin_error = false;
+  LITERT_ASSERT_OK(LrtGetRuntimeOptionsFailOnCompilerPluginError(
+      options, &fail_on_compiler_plugin_error));
+  EXPECT_TRUE(fail_on_compiler_plugin_error);
+
+  const char* identifier;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  LITERT_ASSERT_OK(LrtGetOpaqueRuntimeOptionsData(options, &identifier,
+                                                  &payload, &payload_deleter));
+  absl::string_view payload_str(static_cast<char*>(payload));
+
+  auto toml_tbl = toml::parse(payload_str);
+  ASSERT_TRUE(toml_tbl["fail_on_compiler_plugin_error"]);
+  EXPECT_TRUE(toml_tbl["fail_on_compiler_plugin_error"].value<bool>().value());
+
+  // The runtime reads it back from the payload.
+  LiteRtRuntimeOptionsT runtime_options;
+  EXPECT_EQ(litert::internal::ParseLiteRtRuntimeOptions(
+                payload_str.data(), payload_str.size(), &runtime_options),
+            kLiteRtStatusOk);
+  EXPECT_TRUE(runtime_options.fail_on_compiler_plugin_error);
+
+  payload_deleter(payload);
   LrtDestroyRuntimeOptions(options);
 }
 
@@ -169,6 +212,7 @@ TEST(LiteRtRuntimeOptionsTest, OpaqueOptionsSerializationOptionality) {
   EXPECT_FALSE(toml_tbl["compress_quantization_zero_points"]);
   EXPECT_FALSE(toml_tbl["disable_delegate_clustering"]);
   EXPECT_FALSE(toml_tbl["selected_signature_keys"]);
+  EXPECT_FALSE(toml_tbl["fail_on_compiler_plugin_error"]);
 
   LiteRtDestroyOpaqueOptions(opaque_options);
   LrtDestroyRuntimeOptions(options);

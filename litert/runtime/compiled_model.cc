@@ -125,7 +125,10 @@
 #include "litert/runtime/tensor_identifier.h"
 #include "litert/runtime/tfl_utils.h"
 #if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+#include "litert/c/internal/litert_weight_stream_sources.h"
+#include "litert/runtime/weight_stream_sources.h"
 #include "weight_loader/external_weight_loader_litert.h"
+#include "weight_loader/streaming/stream_packing.h"
 #endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 #include "tflite/converter/allocation.h"
 #include "tflite/builtin_ops.h"
@@ -877,6 +880,14 @@ Expected<void> LiteRtCompiledModelT::InitializeRuntime(
       const auto* ext_buffers = fb_model_->GetModel()->external_buffers();
       if (ext_buffers != nullptr) {
         for (const auto* ext_buf : *ext_buffers) {
+          // A streamed buffer is not mapped up front. If an op that reads it
+          // stays on the CPU, RestoreExternalWeightsForCpu() maps it then.
+          if (ext_buf != nullptr && weight_stream_sources_ != nullptr &&
+              ext_buf->packing() != nullptr &&
+              weight_loader::streaming::IsStreamedPacking(
+                  ext_buf->packing()->c_str())) {
+            continue;
+          }
           if (ext_buf != nullptr) {
             prepare_status = weight_loader_->PrepareAccessForBuffer(
                 ext_buf->id(), request, env);
@@ -969,17 +980,41 @@ Expected<void> LiteRtCompiledModelT::ResolveExternalWeightsForCompilation(
   weight_loader::WeightAccessRequest request;
   request.cpu = true;
   request.opencl = false;
-  if (LiteRtStatus status = weight_loader_->PrepareAccess(request, &env);
-      status != kLiteRtStatusOk) {
-    return litert::Unexpected(
-        status,
-        "External weight loader: failed to map the external weights for "
-        "compilation");
+  // A model with streamed buffers maps its other external buffers one by one:
+  // a streamed buffer is never mapped for compilation, and a compiler plugin
+  // sees its constant with no bytes (it learns where the buffer is from the
+  // weight stream source table instead).
+  const bool has_streamed_buffers = weight_stream_sources_ != nullptr;
+  if (!has_streamed_buffers) {
+    if (LiteRtStatus status = weight_loader_->PrepareAccess(request, &env);
+        status != kLiteRtStatusOk) {
+      return litert::Unexpected(
+          status,
+          "External weight loader: failed to map the external weights for "
+          "compilation");
+    }
   }
 
+  size_t num_mapped = 0;
   for (const auto id : external_ids) {
     auto context = buffers->GetContext(id);
     const auto& external = context->get().external;
+    if (has_streamed_buffers) {
+      if (weight_loader::streaming::IsStreamedPacking(
+              external->packing.c_str())) {
+        continue;
+      }
+      if (LiteRtStatus status = weight_loader_->PrepareAccessForBuffer(
+              external->id, request, &env);
+          status != kLiteRtStatusOk) {
+        return litert::Unexpected(
+            status,
+            absl::StrCat("External weight loader: failed to map external "
+                         "buffer id ",
+                         external->id, " for compilation"));
+      }
+    }
+    ++num_mapped;
     const weight_loader::WeightAccess* access =
         weight_loader_->GetExternalWeightByBuffer(external->id);
     LiteRtTensorBuffer host_buffer =
@@ -1003,9 +1038,141 @@ Expected<void> LiteRtCompiledModelT::ResolveExternalWeightsForCompilation(
   jit_compilation_options->weight_loader = weight_loader_;
   LITERT_LOG(LITERT_INFO,
              "External weight loader: %zu external constants mapped for "
-             "compilation",
-             external_ids.size());
+             "compilation, %zu streamed",
+             num_mapped, external_ids.size() - num_mapped);
   return {};
+}
+
+namespace {
+
+// The streamed external buffers of `model`: those that its constants refer
+// to, and those that only its flatbuffer still lists (a model that was
+// compiled ahead of time has no constant left for a bank that a compiled
+// partition reads).
+std::vector<litert::internal::StreamedBufferInfo> CollectStreamedBuffers(
+    LiteRtModelT& model) {
+  std::vector<litert::internal::StreamedBufferInfo> streamed;
+  const std::vector<std::string>& groups = model.ExternalBufferGroups();
+  auto* buffers = model.Buffers();
+  for (LiteRtModelT::BufferId id = 1; id < buffers->NumBuffers(); ++id) {
+    auto context = buffers->GetContext(id);
+    if (!context || !context->get().external.has_value()) {
+      continue;
+    }
+    const auto& external = *context->get().external;
+    if (!weight_loader::streaming::IsStreamedPacking(
+            external.packing.c_str())) {
+      continue;
+    }
+    litert::internal::StreamedBufferInfo info;
+    info.external_buffer_id = external.id;
+    info.model_buffer_id = static_cast<int32_t>(id);
+    info.packing = external.packing;
+    if (external.group < groups.size()) {
+      info.group_name = groups[external.group];
+    }
+    info.group_offset = external.offset;
+    info.length = external.length;
+    streamed.push_back(std::move(info));
+  }
+
+  const tflite::Model* packed_model =
+      litert::internal::GetTflFlatbuffer(model).PackedModel();
+  if (packed_model != nullptr && packed_model->external_buffers() != nullptr) {
+    const auto* packed_groups = packed_model->external_buffer_groups();
+    for (const tflite::ExternalBuffer* external :
+         *packed_model->external_buffers()) {
+      if (external == nullptr || external->packing() == nullptr ||
+          !weight_loader::streaming::IsStreamedPacking(
+              external->packing()->c_str())) {
+        continue;
+      }
+      litert::internal::StreamedBufferInfo info;
+      info.external_buffer_id = external->id();
+      info.model_buffer_id = -1;
+      info.packing = external->packing()->str();
+      if (packed_groups != nullptr &&
+          external->group() < packed_groups->size() &&
+          packed_groups->Get(external->group()) != nullptr &&
+          packed_groups->Get(external->group())->name() != nullptr) {
+        info.group_name = packed_groups->Get(external->group())->name()->str();
+      }
+      info.group_offset = external->offset();
+      info.length = external->length();
+      // After the constants: Build() keeps the first of an id, and adds the
+      // model buffer id of a later one.
+      streamed.push_back(std::move(info));
+    }
+  }
+  return streamed;
+}
+
+}  // namespace
+
+Expected<void> LiteRtCompiledModelT::PublishWeightStreamSources(
+    LiteRtModelT& model, LiteRtOptions options) {
+  // The values of the weight streaming options are runtime settings: they
+  // never change the compilation cache key.
+  litert::internal::SetConstantHashOnWeightStreamingOptions(options->options);
+
+  std::vector<litert::internal::StreamedBufferInfo> streamed =
+      CollectStreamedBuffers(model);
+  if (streamed.empty()) {
+    return {};
+  }
+  LITERT_ASSIGN_OR_RETURN(
+      const std::vector<litert::internal::WeightBankDescriptor> banks,
+      litert::internal::GetWeightBankDescriptors(options->options));
+
+  // The loader that tells where the other streamed buffers are. It is the
+  // loader that the compilation and the runtime go on to use.
+  if (options->weight_loader != nullptr) {
+    weight_loader_ = options->weight_loader;
+  } else if (const tflite::Model* packed_model =
+                 litert::internal::GetTflFlatbuffer(model).PackedModel();
+             packed_model != nullptr) {
+    weight_loader_owned_ = weight_loader::CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), packed_model, model_directory_,
+        std::move(options->scoped_weight_source),
+        static_cast<const weight_loader::WeightInMemoryMap*>(
+            options->weight_in_memory_map),
+        std::static_pointer_cast<weight_loader::WebWeightUploader>(
+            options->web_weight_uploader));
+    weight_loader_ = weight_loader_owned_.get();
+  }
+
+  LITERT_ASSIGN_OR_RETURN(weight_stream_sources_,
+                          litert::internal::WeightStreamSources::Build(
+                              std::move(streamed), banks, weight_loader_));
+  LITERT_ASSIGN_OR_RETURN(LiteRtOpaqueOptions node,
+                          weight_stream_sources_->CreateOptionsNode());
+  if (LiteRtStatus status = LiteRtAppendOpaqueOptions(&options->options, node);
+      status != kLiteRtStatusOk) {
+    LiteRtDestroyOpaqueOptions(node);
+    return litert::Unexpected(
+        status, "Failed to attach the weight stream source table");
+  }
+  // Share the loader with the compilation and runtime steps of Create();
+  // Create() restores options->weight_loader before returning so the caller's
+  // options never retain a pointer to weight_loader_owned_.
+  if (options->weight_loader == nullptr) {
+    options->weight_loader = weight_loader_;
+  }
+  LITERT_LOG(LITERT_INFO,
+             "Weight streaming: %zu streamed external buffers located",
+             weight_stream_sources_->size());
+  return {};
+}
+
+bool LiteRtCompiledModelT::IsUnmappedStreamedBuffer(
+    uint32_t external_buffer_id) const {
+  if (weight_stream_sources_ == nullptr || weight_loader_ == nullptr) {
+    return false;
+  }
+  const weight_loader::WeightInfo* info =
+      weight_loader_->FindWeightInfoByBuffer(external_buffer_id);
+  return info != nullptr &&
+         weight_loader::streaming::IsStreamedPacking(info->packing);
 }
 
 Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
@@ -1023,6 +1190,24 @@ Expected<void> LiteRtCompiledModelT::RestoreExternalWeightsForCpu() {
     for (const auto& [tensor_index, external_buffer_id] : external_buffer_ids) {
       const weight_loader::WeightAccess* weight_access =
           weight_loader_->GetExternalWeightByBuffer(external_buffer_id);
+      if ((weight_access == nullptr ||
+           weight_access->GetHostBuffer() == nullptr) &&
+          IsUnmappedStreamedBuffer(external_buffer_id)) {
+        // A streamed buffer whose op was left on the CPU: map it now, as a
+        // CPU-only model does, and let the operating system page it in.
+        weight_loader::WeightAccessRequest request;
+        request.cpu = true;
+        if (LiteRtStatus status = weight_loader_->PrepareAccessForBuffer(
+                external_buffer_id, request, env_);
+            status != kLiteRtStatusOk) {
+          return litert::Unexpected(
+              status, absl::StrCat("Failed to map streamed external buffer id ",
+                                   external_buffer_id, " for the CPU (tensor ",
+                                   tensor_index, ")"));
+        }
+        weight_access =
+            weight_loader_->GetExternalWeightByBuffer(external_buffer_id);
+      }
       if (!weight_access) {
         return litert::Unexpected(
             kLiteRtStatusErrorRuntimeFailure,
@@ -1242,6 +1427,15 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
       (hw_accelerators & (kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorGpu)) !=
       0;
 
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  // Before a compiler plugin is loaded (it reads the options when it is) and
+  // whether or not the model is compiled already: the dispatch library needs
+  // the table as well. A CPU-only model maps its streamed buffers instead.
+  if (maybe_using_compiler_plugin && options != nullptr) {
+    LITERT_RETURN_IF_ERROR(PublishWeightStreamSources(model, options));
+  }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+
   // If a compiler plugin may be used then apply the plugins to the model and
   // initialize the compiled model from the translated LiteRt model.
   if (maybe_using_compiler_plugin) {
@@ -1268,7 +1462,8 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
       }
       // Deliberate fall through, failing to apply plugins is a recoverable
       // error, we will try to initialize the compiled model from the incoming
-      // litert model.
+      // litert model. ApplyPluginsWithCaching() returned the plugins' error
+      // above instead when that fallback is refused.
     } else {
       if (env.GetOption(kLiteRtEnvOptionTagCompilerPluginLibraryDir)
               .has_value()) {
@@ -1406,10 +1601,15 @@ Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
     absl::string_view serialized_options(*data);
     if (ParseLiteRtRuntimeOptions(serialized_options.data(),
                                   serialized_options.size(),
-                                  &runtime_options) == kLiteRtStatusOk &&
-        !runtime_options.selected_signature_keys.empty()) {
-      jit_compilation_options->selected_signature_keys =
-          std::move(runtime_options.selected_signature_keys);
+                                  &runtime_options) == kLiteRtStatusOk) {
+      if (!runtime_options.selected_signature_keys.empty()) {
+        jit_compilation_options->selected_signature_keys =
+            std::move(runtime_options.selected_signature_keys);
+      }
+#if !defined(LITERT_DISABLE_NPU)
+      compiled_model->fail_on_compiler_plugin_error_ =
+          runtime_options.fail_on_compiler_plugin_error;
+#endif  // !defined(LITERT_DISABLE_NPU)
     }
   }
 
@@ -1476,8 +1676,37 @@ Expected<LiteRtCompiledModelT::Ptr> LiteRtCompiledModelT::Create(
     }
   }
 
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  // InitializeModel() attaches the weight stream source table to the options
+  // of a model with streamed buffers, and may temporarily publish the
+  // compiled model's own weight loader on `jit_compilation_options` while
+  // compilation and delegates run. Both are undone on every way out of this
+  // function: the table payload and `weight_loader_owned_` belong to the
+  // compiled model, and the table's file handles to this call. Declared
+  // before the modifier below, so that it runs after it and finds the node at
+  // the end of the list again.
+  weight_loader::WeightLoader* const caller_weight_loader =
+      jit_compilation_options->weight_loader;
+  auto restore_weight_streaming_options = absl::MakeCleanup([&]() {
+    jit_compilation_options->weight_loader = caller_weight_loader;
+    if (!litert::internal::PopWeightStreamSourcesNode(
+            &jit_compilation_options->options)) {
+      LITERT_LOG(LITERT_ERROR,
+                 "The weight stream sources node is not at the end of the "
+                 "options and cannot be removed.");
+    }
+  });
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+
   LITERT_RETURN_IF_ERROR(compiled_model->InitializeModel(
       *model, hardware_accelerators, jit_compilation_options, *env));
+#if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
+  if (compiled_model->weight_stream_sources_ != nullptr) {
+    // The model that the buffer ids belong to is compiled, or was not for a
+    // plugin to see: from here on a buffer is known by its external id.
+    compiled_model->weight_stream_sources_->ClearModelBufferIds();
+  }
+#endif  // !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
 
   LITERT_RETURN_IF_ERROR(compiled_model->InitializeRuntime(
       env, hardware_accelerators, jit_compilation_options));
@@ -2299,6 +2528,12 @@ Expected<void> PrepareExternalWeightsForJit(
       continue;
     }
     const uint32_t ext_buf_id = ctx->get().external->id;
+    if (weight_loader::streaming::IsStreamedPacking(
+            ctx->get().external->packing.c_str())) {
+      // Never mapped for compilation: the plugin sees a constant without
+      // bytes and the weight stream source table.
+      continue;
+    }
     if (loader->FindWeightInfoByBuffer(ext_buf_id) == nullptr) {
       continue;
     }
@@ -2444,6 +2679,15 @@ Expected<bool> LiteRtCompiledModelT::ApplyPluginsWithCaching(
         LITERT_LOG(LITERT_ERROR, "Plugin errs: %s",
                    jit_result->error_message.c_str());
       }
+      // Without compiler plugins the model is the original FlatBuffer, or,
+      // when it was pruned to the selected signatures or its input shapes
+      // were changed, a copy serialized below, weights included.
+      const bool fallback_copies_model = jit_result->model_invalidated
+                                             ? pruned_to_signatures
+                                             : need_reserialization;
+      LITERT_RETURN_IF_ERROR(litert::internal::CheckFallbackAfterPluginFailure(
+          *jit_result, fail_on_compiler_plugin_error_, fallback_copies_model,
+          litert::internal::GetTflFlatbuffer(model).Buf().Size()));
       jit_model_invalidated_ = jit_result->model_invalidated;
       if (!jit_model_invalidated_) {
         apply_plugins_result_ = std::move(*jit_result);
@@ -2794,7 +3038,8 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
     const char* tensor_name, LiteRtTensorBufferT* buffer, bool is_input,
     absl::flat_hash_map<LiteRtTensorBuffer, void*>& locked_buffers,
     std::vector<ConstantOutputInfo>& constant_outputs,
-    std::vector<PendingCopy>& pending_string_output_copies) {
+    std::vector<PendingCopy>& pending_string_output_copies,
+    BufferBinding& binding) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Buffer Registration");
   LITERT_DEBUG_CODE({
     absl::string_view io = is_input ? "input" : "output";
@@ -2811,6 +3056,7 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
                             tensor->data.raw != nullptr;
 
   // Automatic shape detection for input tensors.
+  bool resized_input = false;
   if (is_input) {
     auto [_, layout] = buffer->tensor_type();
     absl::Span<const int> buffer_shape =
@@ -2819,6 +3065,7 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
     LITERT_ASSIGN_OR_RETURN(bool needs_auto_resize,
                             InputTensorNeedsResize(tensor, buffer_shape));
     if (needs_auto_resize) {
+      resized_input = true;
       // When an input tensor is resized, output and intermediate tensors may
       // also be resized. This can invalidate previously cached buffer
       // requirements, so we clear the cache.
@@ -2854,6 +3101,8 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
 
   LITERT_ASSIGN_OR_RETURN(const auto tensor_id,
                           GetTensorIdentifier(*interp_, tensor));
+  binding.tensor_id = tensor_id;
+  binding.registered_with_backend = false;
 
   auto can_register_with_backend =
       [&](LiteRtTensorBufferRequirementsConst reqs) -> Expected<bool> {
@@ -2902,6 +3151,7 @@ Expected<void> LiteRtCompiledModelT::RegisterBuffer(
       // Mark the tensor as non-CPU to avoid TFLite from allocating it.
       tensor->allocation_type = kTfLiteNonCpu;
       tensor->data.data = nullptr;
+      binding.registered_with_backend = !resized_input;
       return {};
     }
     // Unmatched host buffers (e.g. unaligned/undersized) and CPU-shared host
@@ -3190,11 +3440,32 @@ Expected<void> LiteRtCompiledModelT::Run(
     }
   }
 
+  // A run of the tensor buffers that the signature's last run bound needs no
+  // registration, as long as no tensor's buffer or requirements have changed
+  // since (see BoundRun): the loops below would register the same buffers for
+  // the same tensors again.
+  bool bound = false;
+  if (!use_interpreter_directly) {
+    if (const auto bound_run = bound_runs_.find(runner);
+        bound_run != bound_runs_.end()) {
+      bound = bound_run->second.registration_epoch ==
+                  buffer_context_->registration_epoch() &&
+              bound_run->second.inputs == input_buffers &&
+              bound_run->second.outputs == output_buffers;
+    }
+  }
+  // A bound run that fails is forgotten: the next one registers its buffers.
+  bool invoked = false;
+  absl::Cleanup forget_failed_run = [this, runner, &invoked] {
+    if (!invoked) {
+      bound_runs_.erase(runner);
+    }
+  };
+
   // The collection of locked buffers mapped to their host memory addresses.
   // It is used to unlock the buffers after the inference is done and to reuse
   // host addresses when a buffer is shared (e.g. as both input and output).
   absl::flat_hash_map<LiteRtTensorBuffer, void*> locked_buffers;
-  locked_buffers.reserve(num_inputs + num_outputs);
   // Vector to track only constant output tensors.
   std::vector<ConstantOutputInfo> constant_outputs;
   // Tracks output string tensors that need to be copied back from TFLite
@@ -3210,65 +3481,108 @@ Expected<void> LiteRtCompiledModelT::Run(
     }
   });
 
-  for (int i = 0; i < num_inputs; ++i) {
-    int tensor_index = -1;
-    const char* tensor_name = nullptr;
-    TfLiteTensor* input_tensor = nullptr;
+  // Whether the next run of these buffers may skip the registration (see
+  // BoundRun), and the registration epoch that its record is to hold.
+  bool bindable = false;
+  uint64_t bound_epoch = 0;
+  if (!bound) {
+    InvalidateBoundRuns();
+    ++buffer_registration_passes_;
+    locked_buffers.reserve(num_inputs + num_outputs);
+    bindable = !use_interpreter_directly;
+    // The buffer that each tensor is bound to, while the run is bindable: a
+    // tensor bound through two ports to different buffers keeps the last one
+    // only, and nothing keeps the other alive.
+    absl::flat_hash_map<TfLiteTensorIdentifier, LiteRtTensorBuffer>
+        bound_tensors;
+    const auto note_binding = [&bindable, &bound_tensors](
+                                  const BufferBinding& binding,
+                                  LiteRtTensorBuffer buffer) {
+      if (!bindable) {
+        return;
+      }
+      if (!binding.registered_with_backend) {
+        bindable = false;
+        return;
+      }
+      const auto [it, inserted] =
+          bound_tensors.try_emplace(binding.tensor_id, buffer);
+      if (!inserted && it->second != buffer) {
+        bindable = false;
+      }
+    };
 
-    if (use_interpreter_directly) {
-      tensor_index = interp_->inputs()[i];
-      input_tensor = interp_->tensor(tensor_index);
-    } else {
-      const auto& input_name_str = runner->subgraph_input_names()[i];
-      tensor_name = input_name_str;
-      input_tensor = runner->input_tensor(tensor_name);
+    for (int i = 0; i < num_inputs; ++i) {
+      int tensor_index = -1;
+      const char* tensor_name = nullptr;
+      TfLiteTensor* input_tensor = nullptr;
+
+      if (use_interpreter_directly) {
+        tensor_index = interp_->inputs()[i];
+        input_tensor = interp_->tensor(tensor_index);
+      } else {
+        const auto& input_name_str = runner->subgraph_input_names()[i];
+        tensor_name = input_name_str;
+        input_tensor = runner->input_tensor(tensor_name);
+      }
+
+      LiteRtTensorBuffer input_buffer = input_buffers[i];
+      if (input_buffer == nullptr) {
+        bindable = false;
+        // The caller may leave some inputs unbound (e.g. external tensor
+        // bindings). Tensors without backing memory get a runtime-owned buffer.
+        LITERT_ASSIGN_OR_RETURN(input_buffer,
+                                GetBufferForUnboundInput(input_tensor));
+        if (input_buffer == nullptr) continue;
+      }
+
+      BufferBinding binding;
+      auto res = RegisterBuffer(runner, input_tensor, tensor_index, tensor_name,
+                                input_buffer, /*is_input=*/true, locked_buffers,
+                                constant_outputs, pending_string_output_copies,
+                                binding);
+
+      if (!res) {
+        return Unexpected(
+            kLiteRtStatusErrorRuntimeFailure,
+            absl::StrCat("Failed to register input tensor buffer: ",
+                         res.Error().Message()));
+      }
+      note_binding(binding, input_buffer);
     }
 
-    LiteRtTensorBuffer input_buffer = input_buffers[i];
-    if (input_buffer == nullptr) {
-      // The caller may leave some inputs unbound (e.g. external tensor
-      // bindings). Tensors without backing memory get a runtime-owned buffer.
-      LITERT_ASSIGN_OR_RETURN(input_buffer,
-                              GetBufferForUnboundInput(input_tensor));
-      if (input_buffer == nullptr) continue;
+    for (int i = 0; i < expected_outputs; ++i) {
+      int tensor_index = -1;
+      const char* tensor_name = nullptr;
+      const TfLiteTensor* output_tensor = nullptr;
+
+      if (use_interpreter_directly) {
+        tensor_index = interp_->outputs()[i];
+        output_tensor = interp_->tensor(tensor_index);
+      } else {
+        const auto& output_name_str = runner->subgraph_output_names()[i];
+        tensor_name = output_name_str;
+        output_tensor = runner->output_tensor(tensor_name);
+      }
+
+      BufferBinding binding;
+      auto res =
+          RegisterBuffer(runner, const_cast<TfLiteTensor*>(output_tensor),
+                         tensor_index, tensor_name, output_buffers[i],
+                         /*is_input=*/false, locked_buffers, constant_outputs,
+                         pending_string_output_copies, binding);
+
+      if (!res) {
+        return Unexpected(
+            kLiteRtStatusErrorRuntimeFailure,
+            absl::StrCat("Failed to register output tensor buffer: ",
+                         res.Error().Message()));
+      }
+      note_binding(binding, output_buffers[i]);
     }
-
-    auto res = RegisterBuffer(runner, input_tensor, tensor_index, tensor_name,
-                              input_buffer, /*is_input=*/true, locked_buffers,
-                              constant_outputs, pending_string_output_copies);
-
-    if (!res) {
-      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
-                        absl::StrCat("Failed to register input tensor buffer: ",
-                                     res.Error().Message()));
-    }
-  }
-
-  for (int i = 0; i < expected_outputs; ++i) {
-    int tensor_index = -1;
-    const char* tensor_name = nullptr;
-    const TfLiteTensor* output_tensor = nullptr;
-
-    if (use_interpreter_directly) {
-      tensor_index = interp_->outputs()[i];
-      output_tensor = interp_->tensor(tensor_index);
-    } else {
-      const auto& output_name_str = runner->subgraph_output_names()[i];
-      tensor_name = output_name_str;
-      output_tensor = runner->output_tensor(tensor_name);
-    }
-
-    auto res = RegisterBuffer(runner, const_cast<TfLiteTensor*>(output_tensor),
-                              tensor_index, tensor_name, output_buffers[i],
-                              /*is_input=*/false, locked_buffers,
-                              constant_outputs, pending_string_output_copies);
-
-    if (!res) {
-      return Unexpected(
-          kLiteRtStatusErrorRuntimeFailure,
-          absl::StrCat("Failed to register output tensor buffer: ",
-                       res.Error().Message()));
-    }
+    bindable = bindable && locked_buffers.empty() && constant_outputs.empty() &&
+               pending_string_output_copies.empty();
+    bound_epoch = buffer_context_->registration_epoch();
   }
   if (profiler_ && profiler_->IsProfiling() &&
       event_handle != std::numeric_limits<uint64_t>::max()) {
@@ -3347,6 +3661,13 @@ Expected<void> LiteRtCompiledModelT::Run(
       return Unexpected(kLiteRtStatusCancelled, "Execution was cancelled");
     }
     return Unexpected(kLiteRtStatusErrorRuntimeFailure, "Failed to invoke");
+  }
+  invoked = true;
+  // A delegate that registered or unregistered a buffer while it ran leaves
+  // the next run to register again.
+  if (bindable && buffer_context_->registration_epoch() == bound_epoch) {
+    bound_runs_.insert_or_assign(
+        runner, BoundRun{input_buffers, output_buffers, bound_epoch});
   }
 
   if (profiler_ && profiler_->IsProfiling()) {
@@ -3707,6 +4028,9 @@ Expected<void> LiteRtCompiledModelT::ResizeInputTensorImpl(
     }
   }
 
+  // The tensors change from here on: no run stays bound.
+  InvalidateBoundRuns();
+
   // Clears all custom memory allocations for the tensors in the signature.
   const auto clear_status = runner->ClearCustomAllocations();
   if (clear_status != kTfLiteOk) {
@@ -3729,6 +4053,7 @@ Expected<void> LiteRtCompiledModelT::ResizeInputTensorImpl(
 Expected<void> LiteRtCompiledModelT::MarkSignatureNeedsAllocation(
     const tflite::SignatureRunner* runner) {
   signature_needs_allocation_[runner] = true;
+  InvalidateBoundRuns();
   return {};
 }
 

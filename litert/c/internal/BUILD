@@ -44,7 +44,7 @@ package(
         # "//litert/rust:__subpackages__",
         # "//ml_drift_delegate/delegate:__subpackages__",
         # "//third_party/odml/infra/ml_drift_delegate:__subpackages__",
-        # "//third_party/odml/litert/weight_loader:__subpackages__",
+        # "//weight_loader:__subpackages__",
         # "//third_party/odml/litert_lm/runtime/executor:__pkg__",
         # copybara:uncomment_end_and_comment_begin
         "//visibility:public",
@@ -77,6 +77,12 @@ cc_test(
         ":litert_abi_header",
         "@com_google_googletest//:gtest_main",
     ],
+)
+
+cc_library(
+    name = "litert_weight_stream_sources",
+    hdrs = ["litert_weight_stream_sources.h"],
+    deps = [":litert_abi_header"],
 )
 
 cc_library(
@@ -246,7 +252,7 @@ cc_library(
         # copybara:uncomment(oss litert_lm) "//third_party/odml/infra/ml_drift_delegate:__subpackages__",
         "//litert/runtime:__pkg__",
         "//litert/vendors:__subpackages__",
-        "//third_party/odml/litert/weight_loader:__subpackages__",
+        "//weight_loader:__subpackages__",
     ],
     deps = [
         ":litert_abi_header",
@@ -359,7 +365,7 @@ cc_library(
         # "//litert/cc:__subpackages__",
         # "//litert/runtime:__subpackages__",
         # "//litert/kotlin:__subpackages__",
-        # "//third_party/odml/litert/weight_loader:__subpackages__",
+        # "//weight_loader:__subpackages__",
         # "//third_party/odml/litert_lm/runtime/executor:__pkg__",
         # copybara:uncomment_end_and_comment_begin
         "//visibility:public",
@@ -518,7 +524,7 @@ cc_library(
         # "@mediapipe//mediapipe/tasks/web/genai:__subpackages__",
         # "//litert:__subpackages__",
         # "//ml_drift_delegate:__subpackages__",
-        # "//third_party/odml/litert/weight_loader:__pkg__",
+        # "//weight_loader:__pkg__",
         # "//third_party/odml/litert_lm/c:__pkg__",
         # "//third_party/odml/infra/ml_drift_delegate:__pkg__",
         # "//third_party/odml/infra/fabric:__subpackages__",
