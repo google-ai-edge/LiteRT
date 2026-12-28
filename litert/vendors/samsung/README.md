@@ -161,6 +161,7 @@ it lists).
 | --- | --- | --- | --- |
 | `--samsung_soc_model` | `samsung_soc_model` | `E9965` | Target SoC. If no SoC model is given in the options, the plugin falls back to the `soc_model` passed by the caller, then to the first entry in `soc_model.cc`. |
 | `--samsung_large_model_support` | `enable_large_model_support` | `false` | Enables large model support. |
+| `--samsung_performance_mode` | `performance_mode` | `performance` | NPU performance level, applied on the device when the model is opened. See [README_runtime_performance_control.md](README_runtime_performance_control.md). |
 
 These are compile options, and the flags are accepted by `apply_plugin_main`
 (and the benchmark tools). To set the same options from C++, use
