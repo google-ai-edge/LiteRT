@@ -390,9 +390,14 @@ LiteRtDispatchInvocationContextT::Create(
 }
 
 LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
-  // If committed, uncommit and unset buffers
+  // Closing a model while buffers are bound to it can hang the unload in the
+  // Exynos NPU driver, so uncommit and unset them first.
   if (commit_state_ == CommitState::kCommitted) {
     enn_manager_->Api().EnnBufferUncommit(model_id_);
+  }
+  // Not limited to kCommitted: a failed commit also leaves buffers attached.
+  if (attached_input_count_.load(std::memory_order_relaxed) +
+          attached_output_count_.load(std::memory_order_relaxed) > 0) {
     enn_manager_->Api().EnnUnsetBuffers(model_id_);
   }
 
@@ -431,7 +436,22 @@ LiteRtDispatchInvocationContextT::TransitionToUncommitted() {
 }
 
 litert::Expected<void>
+LiteRtDispatchInvocationContextT::TransitionToPartialAttach() {
+  auto ret = enn_manager_->Api().EnnBufferUncommit(model_id_);
+  if (ret != ENN_RET_SUCCESS) {
+    return litert::Error(kLiteRtStatusErrorRuntimeFailure,
+                         "Fail to uncommit buffer (EnnReturn: " +
+                             std::to_string(static_cast<int>(ret)) + ")");
+  }
+  commit_state_ = CommitState::kPartialAttach;
+  return {};
+}
+
+litert::Expected<void>
 LiteRtDispatchInvocationContextT::UpdateStateAfterAttach() {
+  // At least one buffer is bound now. Mark it before attempting the commit so
+  // a failed commit still gets its buffers unset on teardown.
+  commit_state_ = CommitState::kPartialAttach;
   if (AreAllBuffersAttached()) {
     // Perform actual commit
     auto ret = enn_manager_->Api().EnnBufferCommit(model_id_);
@@ -448,7 +468,19 @@ LiteRtDispatchInvocationContextT::UpdateStateAfterAttach() {
 }
 
 void LiteRtDispatchInvocationContextT::UpdateStateAfterDetach() {
-  commit_state_ = CommitState::kPartialAttach;
+  if (attached_input_count_.load(std::memory_order_relaxed) +
+          attached_output_count_.load(std::memory_order_relaxed) > 0) {
+    commit_state_ = CommitState::kPartialAttach;
+    return;
+  }
+  // The caller may release the buffers once they are detached, so unbind them
+  // from the model now instead of waiting for the destructor.
+  if (auto ret = enn_manager_->Api().EnnUnsetBuffers(model_id_);
+      ret != ENN_RET_SUCCESS) {
+    LITERT_LOG(LITERT_WARNING, "Fail to unset buffers (EnnReturn: %d)",
+               static_cast<int>(ret));
+  }
+  commit_state_ = CommitState::kUncommitted;
 }
 
 litert::Expected<LiteRtTensorBufferRequirements>
@@ -476,9 +508,10 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
                          "Input already attached");
   }
 
-  // If committed, uncommit first before modifying buffers
+  // If committed, uncommit first before modifying buffers. Buffers stay bound,
+  // so the state becomes kPartialAttach (not kUncommitted).
   if (commit_state_ == CommitState::kCommitted) {
-    LITERT_RETURN_IF_ERROR(TransitionToUncommitted());
+    LITERT_RETURN_IF_ERROR(TransitionToPartialAttach());
   }
 
   auto enn_buffer = device_context_->GetEnnBuffer(tensor_buffer_handle);
@@ -514,9 +547,10 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
                          "Output already attached");
   }
 
-  // If committed, uncommit first before modifying buffers
+  // If committed, uncommit first before modifying buffers. Buffers stay bound,
+  // so the state becomes kPartialAttach (not kUncommitted).
   if (commit_state_ == CommitState::kCommitted) {
-    LITERT_RETURN_IF_ERROR(TransitionToUncommitted());
+    LITERT_RETURN_IF_ERROR(TransitionToPartialAttach());
   }
 
   auto enn_buffer = device_context_->GetEnnBuffer(tensor_buffer_handle);

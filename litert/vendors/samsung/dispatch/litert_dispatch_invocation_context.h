@@ -88,6 +88,7 @@ class LiteRtDispatchInvocationContextT {
   // Helper methods for state transitions
   litert::Expected<void> TransitionToCommitted();
   litert::Expected<void> TransitionToUncommitted();
+  litert::Expected<void> TransitionToPartialAttach();
   litert::Expected<void> UpdateStateAfterAttach();
   void UpdateStateAfterDetach();
 
