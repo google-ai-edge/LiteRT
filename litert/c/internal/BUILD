@@ -239,6 +239,31 @@ cc_library(
 )
 
 cc_library(
+    name = "litert_tflite_context_info",
+    srcs = ["litert_tflite_context_info.cc"],
+    hdrs = ["litert_tflite_context_info.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//tflite/core:framework",
+        "//tflite/c:common",
+    ],
+)
+
+cc_test(
+    name = "litert_tflite_context_info_test",
+    srcs = ["litert_tflite_context_info_test.cc"],
+    deps = [
+        ":litert_abi_header",
+        ":litert_runtime_context_testonly",
+        ":litert_tflite_context_info",
+        "//litert/c:litert_common",
+        "//tflite/core:framework",
+        "//tflite/c:common",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "litert_runtime_context",
     srcs = ["litert_runtime_context.cc"],
     hdrs = ["litert_runtime_context.h"],
@@ -252,6 +277,7 @@ cc_library(
         ":litert_abi_header",
         ":litert_delegate_wrapper",
         ":litert_external_litert_buffer_context",
+        ":litert_tflite_context_info",
         "//litert/c:litert_any",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",

@@ -85,6 +85,7 @@
 #include "ml_drift_delegate/delegate/shared_memory_manager/graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/ir_graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager.h"
+#include "ml_drift_delegate/delegate/subgraph_constant_info.h"
 #include "ml_drift_delegate/delegate/tflite_profile.h"
 #include "ml_drift_delegate/delegate/unowned_tensor_desc.h"
 #include "ml_drift_delegate/tflite/ir_model_builder.h"
@@ -95,7 +96,6 @@
 #include "weight_loader/external_weight_loader_litert.h"
 #include "tflite/c/c_api_types.h"
 #include "tflite/core/c/common.h"
-#include "tflite/core/subgraph.h"
 #include "tflite/delegates/serialization.h"
 #include "tflite/kernels/kernel_util.h"
 #include "tflite/profiling/memory_latency_logger.h"  // IWYU pragma: keep
@@ -103,20 +103,33 @@
 namespace litert::ml_drift {
 namespace {
 
+// Whether the options ask for the program cache and say where it is kept.
+bool UsesProgramCache(const MlDriftDelegateData& delegate_data) {
+  const bool has_valid_fd_with_model_token =
+      delegate_data.options->program_cache_fd > 0 &&
+      !delegate_data.model_token.empty();
+  const bool has_valid_path_with_model_token =
+      !delegate_data.serialization_dir.empty() &&
+      !delegate_data.model_token.empty();
+  return (has_valid_fd_with_model_token || has_valid_path_with_model_token) &&
+         delegate_data.options->serialize_program_cache &&
+         // Compiled programs are cached by backend directly.
+         !delegate_data.options->cache_compiled_programs_only;
+}
+
 // Builds a host-byte reader for constant TFLite tensors whose backing data
 // lives in `delegate_data->weight_loader` (`external_buffer != 0`) rather than
 // inline in the TFLite flatbuffer.
 std::function<absl::Span<const uint8_t>(int)> MakeReadExternalWeightBytes(
-    const TfLiteContext* context, const MlDriftDelegateData* delegate_data) {
-  if (context == nullptr || context->impl_ == nullptr ||
-      delegate_data == nullptr || delegate_data->weight_loader == nullptr ||
+    const std::optional<SubgraphConstantInfo>& subgraph_constants,
+    const MlDriftDelegateData* delegate_data) {
+  if (!subgraph_constants.has_value() || delegate_data == nullptr ||
+      delegate_data->weight_loader == nullptr ||
       delegate_data->options == nullptr ||
       delegate_data->options->runtime_context == nullptr) {
     return nullptr;
   }
-  const auto& external_buffer_id_map =
-      reinterpret_cast<const tflite::Subgraph*>(context->impl_)
-          ->GetExternalTensorBufferIdentifiers();
+  const auto& external_buffer_id_map = subgraph_constants->external_buffer_ids;
   if (external_buffer_id_map.empty()) {
     return nullptr;
   }
@@ -203,13 +216,12 @@ bool IsDequantizedTensor(
 // external buffer ID first, then inline FlatBuffer buffer ID) without reading
 // any weight bytes.
 std::optional<::ml_drift::ConstantBufferId> ResolveSubgraphConstantBufferId(
-    const tflite::Subgraph* subgraph,
+    const SubgraphConstantInfo* subgraph,
     const weight_loader::WeightLoader* weight_loader, size_t tensor_idx) {
   if (subgraph == nullptr) {
     return std::nullopt;
   }
-  const auto& external_buffer_ids =
-      subgraph->GetExternalTensorBufferIdentifiers();
+  const auto& external_buffer_ids = subgraph->external_buffer_ids;
   if (const auto it = external_buffer_ids.find(tensor_idx);
       it != external_buffer_ids.end() && it->second != 0 &&
       it->second != kTfLiteNoBufferIdentifier) {
@@ -223,7 +235,7 @@ std::optional<::ml_drift::ConstantBufferId> ResolveSubgraphConstantBufferId(
         .id = canonical_id,
     };
   }
-  const auto& inline_buffer_ids = subgraph->GetTensorBufferIdentifiers();
+  const auto& inline_buffer_ids = subgraph->buffer_ids;
   if (const auto it = inline_buffer_ids.find(tensor_idx);
       it != inline_buffer_ids.end() &&
       it->second != kTfLiteNoBufferIdentifier) {
@@ -392,6 +404,7 @@ absl::Status DelegateKernel::Initialize(
     backend_ = delegate_data_->backend.get();
   }
   is_opencl_backend_ = backend_->GetBackendName() == "OpenCL";
+  ABSL_RETURN_IF_ERROR(ReadSubgraphConstants(context));
 
   // Select the initialization pipeline at runtime: the IrModel pipeline when
   // options->use_ir_model is set, otherwise the legacy GraphFloat32 pipeline.
@@ -400,6 +413,67 @@ absl::Status DelegateKernel::Initialize(
     return InitializeIrModel(context, delegate_params);
   }
   return InitializeGraphFloat32(context, delegate_params);
+}
+
+absl::Status DelegateKernel::ReadSubgraphConstants(TfLiteContext* context) {
+  MlDriftDelegateOptions& options = *delegate_data_->options;
+  absl::StatusOr<SubgraphConstantInfo> info =
+      ReadSubgraphConstantInfo(options.runtime_context, context);
+  if (info.ok()) {
+    subgraph_constants_ = *std::move(info);
+    return absl::OkStatus();
+  }
+  // Only a runtime context can give kNone, so it is not null below.
+  const bool no_source =
+      GetSubgraphConstantInfoSource(options.runtime_context) ==
+      SubgraphConstantInfoSource::kNone;
+  std::string reason;
+  if (no_source) {
+    reason = absl::StrCat(
+        "the LiteRT runtime's LiteRtRuntimeContext (version ",
+        options.runtime_context->abi_header.major_version, ".",
+        options.runtime_context->abi_header.minor_version,
+        ") does not provide get_tensor_constant_buffer_ids and "
+        "get_subgraph_index_and_name, which version 1.4 added");
+  } else {
+    reason = absl::StrCat("reading the delegated subgraph failed: ",
+                          info.status().message());
+  }
+  if (delegate_data_->weight_loader != nullptr) {
+    if (no_source) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "The GPU delegate cannot load external weights: ", reason, "."));
+    }
+    return absl::InternalError(absl::StrCat(
+        "The GPU delegate cannot load external weights: ", reason, "."));
+  }
+  if (!no_source && options.enable_constant_tensors_sharing) {
+    return absl::InternalError(absl::StrCat(
+        "The GPU delegate cannot share constant tensors: ", reason, "."));
+  }
+  // What is left works without the subgraph's constant buffer ids, index and
+  // name once the features that need them are off. The program cache key of a
+  // subgraph other than the first one carries its index and name, so the
+  // program cache never runs without them. The warning names what was in use.
+  std::string turned_off;
+  if (options.enable_constant_tensors_sharing) {
+    turned_off = "constant tensor sharing";
+    if (options.serialize_external_tensors) {
+      absl::StrAppend(&turned_off,
+                      ", the weight cache (it needs constant tensor sharing)");
+    }
+  }
+  if (UsesProgramCache(*delegate_data_)) {
+    absl::StrAppend(&turned_off, turned_off.empty() ? "" : ", ",
+                    "the program cache");
+  }
+  if (!turned_off.empty()) {
+    ABSL_LOG(WARNING) << "GPU delegate: turning off " << turned_off
+                      << ", because " << reason << ".";
+  }
+  options.enable_constant_tensors_sharing = false;
+  options.serialize_program_cache = false;
+  return absl::OkStatus();
 }
 
 absl::Status DelegateKernel::InitializeGraphFloat32(
@@ -412,12 +486,10 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
   TensorIndexToExternalBufferIdMap canonical_external_buffer_id_map;
   if (delegate_data_->options->enable_constant_tensors_sharing) {
     shared_tensors_ptr = &shared_tensors;
-    tensor_to_buffer_id_map =
-        &(reinterpret_cast<const tflite::Subgraph*>(context->impl_)
-              ->GetTensorBufferIdentifiers());
+    // ReadSubgraphConstants() keeps sharing on only when it read the subgraph.
+    tensor_to_buffer_id_map = &subgraph_constants_->buffer_ids;
     const auto& external_buffer_id_map =
-        reinterpret_cast<const tflite::Subgraph*>(context->impl_)
-            ->GetExternalTensorBufferIdentifiers();
+        subgraph_constants_->external_buffer_ids;
     tensor_to_external_buffer_id_map = &external_buffer_id_map;
     if (delegate_data_->weight_loader != nullptr &&
         !external_buffer_id_map.empty()) {
@@ -459,7 +531,7 @@ absl::Status DelegateKernel::InitializeGraphFloat32(
           .tflite_context = context,
           .shared_tensors = shared_tensors_ptr,
           .read_external_weight_bytes =
-              MakeReadExternalWeightBytes(context, delegate_data_),
+              MakeReadExternalWeightBytes(subgraph_constants_, delegate_data_),
       }));
 
   const TfLiteIntArray* input_tensors = delegate_params->input_tensors;
@@ -607,9 +679,10 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
 
   ABSL_ASSIGN_OR_RETURN(
       auto shared_mem_manager,
-      backend_->CreateSharedMemoryManager(create_info, std::move(graph_adapter),
-                                          context, *delegate_data_,
-                                          shared_memory_serialization_cache));
+      backend_->CreateSharedMemoryManager(
+          create_info, std::move(graph_adapter), context,
+          &subgraph_constants_->external_buffer_ids, *delegate_data_,
+          shared_memory_serialization_cache));
 
 #ifdef __EMSCRIPTEN__
   if (delegate_data_->weight_loader == nullptr) {
@@ -1054,17 +1127,7 @@ absl::Status DelegateKernel::InitializeExternalSharedConstantTensors(
 // Returns false if serialization prerequisites are not initialized. Otherwise
 // initializes the serialization params and returns true.
 bool DelegateKernel::ReadFromSerializedData() {
-  bool has_valid_fd_with_model_token =
-      delegate_data_->options->program_cache_fd > 0 &&
-      !delegate_data_->model_token.empty();
-  bool has_valid_path_with_model_token =
-      !delegate_data_->serialization_dir.empty() &&
-      !delegate_data_->model_token.empty();
-
-  if ((!has_valid_fd_with_model_token && !has_valid_path_with_model_token) ||
-      !delegate_data_->options->serialize_program_cache ||
-      // Compiled programs are cached by backend directly.
-      delegate_data_->options->cache_compiled_programs_only) {
+  if (!UsesProgramCache(*delegate_data_)) {
     return false;
   }
   if (!serialization_) {
@@ -1156,17 +1219,21 @@ std::string DelegateKernel::ComputeOptionsFingerprint() const {
   return options_fingerprint;
 }
 
-uint64_t DelegateKernel::ComputeProgramCacheFingerprint(
+absl::StatusOr<uint64_t> DelegateKernel::ComputeProgramCacheFingerprint(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params) const {
   std::string options_fingerprint = ComputeOptionsFingerprint();
-  if (context != nullptr && context->impl_ != nullptr) {
-    const auto* subgraph =
-        reinterpret_cast<const tflite::Subgraph*>(context->impl_);
-    if (subgraph->GetSubgraphIndex() > 0) {
-      absl::StrAppend(&options_fingerprint,
-                      "|sg:", subgraph->GetSubgraphIndex(), ":",
-                      subgraph->GetName());
+  const absl::StatusOr<SubgraphConstantInfo> subgraph =
+      ReadSubgraphConstantInfo(delegate_data_->options->runtime_context,
+                               context);
+  if (subgraph.ok()) {
+    if (subgraph->subgraph_index > 0) {
+      absl::StrAppend(&options_fingerprint, "|sg:", subgraph->subgraph_index,
+                      ":", subgraph->subgraph_name);
     }
+  } else if (!absl::IsNotFound(subgraph.status())) {
+    // The context has a subgraph whose index is unknown. A key without it
+    // could be the key of another subgraph.
+    return subgraph.status();
   }
   return tflite::delegates::Serialization::GetFingerprint(
       delegate_data_->model_token, options_fingerprint, context,
@@ -1190,8 +1257,9 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     ::ml_drift::GraphFloat32* graph, LiteRtOpSelector& op_selector) {
   std::unique_ptr<tflite::delegates::SerializationEntry> data_key;
   std::unique_ptr<::ml_drift::SerializationProgramCache> program_cache;
-  const uint64_t fingerprint_key =
-      ComputeProgramCacheFingerprint(context, delegate_params);
+  ABSL_ASSIGN_OR_RETURN(
+      const uint64_t fingerprint_key,
+      ComputeProgramCacheFingerprint(context, delegate_params));
   ::ml_drift::MMapHandle program_data_handle;
   if (delegate_data_->options->program_cache_fd > 0) {
     // Duplicate the fd since the program cache will take ownership of the fd.
@@ -1366,7 +1434,7 @@ absl::Status DelegateKernel::InitInferenceContext(
   return absl::OkStatus();
 }
 
-uint64_t DelegateKernel::ComputeExternalWeightCacheIdentifier(
+absl::StatusOr<uint64_t> DelegateKernel::ComputeExternalWeightCacheIdentifier(
     TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
     bool prepare_weights_in_batches) const {
   ::ml_drift::ModelIdentifierOptions identifier_options;
@@ -1381,12 +1449,16 @@ uint64_t DelegateKernel::ComputeExternalWeightCacheIdentifier(
   identifier_options.ordered_by_size = true;
   identifier_options.use_ir_model = delegate_data_->options->use_ir_model;
 
-  const auto* subgraph =
-      (context != nullptr && context->impl_ != nullptr)
-          ? reinterpret_cast<const tflite::Subgraph*>(context->impl_)
-          : nullptr;
+  const absl::StatusOr<SubgraphConstantInfo> subgraph =
+      ReadSubgraphConstantInfo(delegate_data_->options->runtime_context,
+                               context);
+  if (!subgraph.ok() && !absl::IsNotFound(subgraph.status())) {
+    // The context has a subgraph whose buffer ids are unknown. An identifier
+    // without them could be the identifier of other weights.
+    return subgraph.status();
+  }
   auto get_constant_buffer_id =
-      [subgraph,
+      [subgraph = subgraph.ok() ? &*subgraph : nullptr,
        weight_loader = delegate_data_->weight_loader](size_t tensor_idx) {
         return ResolveSubgraphConstantBufferId(subgraph, weight_loader,
                                                tensor_idx);
@@ -1420,8 +1492,10 @@ DelegateKernel::TryInitializingExternalTensorsSerialization(
   }
 
   // Create a unique identifier for this subgraph.
-  const uint64_t unique_model_identifier = ComputeExternalWeightCacheIdentifier(
-      context, delegate_params, prepare_weights_in_batches);
+  ABSL_ASSIGN_OR_RETURN(
+      const uint64_t unique_model_identifier,
+      ComputeExternalWeightCacheIdentifier(context, delegate_params,
+                                           prepare_weights_in_batches));
 
   // Try loading from the cache.
   absl::Status load_status;
@@ -1524,12 +1598,10 @@ absl::Status DelegateKernel::InitializeIrModel(
   TensorIndexToExternalBufferIdMap canonical_external_buffer_id_map;
   if (delegate_data_->options->enable_constant_tensors_sharing) {
     shared_tensors_ptr = &shared_tensors;
-    tensor_to_buffer_id_map =
-        &(reinterpret_cast<const tflite::Subgraph*>(context->impl_)
-              ->GetTensorBufferIdentifiers());
+    // ReadSubgraphConstants() keeps sharing on only when it read the subgraph.
+    tensor_to_buffer_id_map = &subgraph_constants_->buffer_ids;
     const auto& external_buffer_id_map =
-        reinterpret_cast<const tflite::Subgraph*>(context->impl_)
-            ->GetExternalTensorBufferIdentifiers();
+        subgraph_constants_->external_buffer_ids;
     tensor_to_external_buffer_id_map = &external_buffer_id_map;
     if (delegate_data_->weight_loader != nullptr &&
         !external_buffer_id_map.empty()) {
@@ -1562,7 +1634,7 @@ absl::Status DelegateKernel::InitializeIrModel(
           .tflite_context = context,
           .shared_tensors = shared_tensors_ptr,
           .read_external_weight_bytes =
-              MakeReadExternalWeightBytes(context, delegate_data_),
+              MakeReadExternalWeightBytes(subgraph_constants_, delegate_data_),
       }));
 
   input_indices_.reserve(input_tensors->size);
@@ -1766,8 +1838,9 @@ absl::Status DelegateKernel::InitInferenceContextFromSerializedData(
     ::litert::ml_drift::ir::LiteRtOpSelector* op_selector) {
   std::unique_ptr<tflite::delegates::SerializationEntry> data_key;
   std::unique_ptr<::ml_drift::SerializationProgramCache> program_cache;
-  const uint64_t fingerprint_key =
-      ComputeProgramCacheFingerprint(context, delegate_params);
+  ABSL_ASSIGN_OR_RETURN(
+      const uint64_t fingerprint_key,
+      ComputeProgramCacheFingerprint(context, delegate_params));
   ::ml_drift::MMapHandle program_data_handle;
   if (delegate_data_->options->program_cache_fd > 0) {
     // Duplicate the fd since the program cache will take ownership of the fd.

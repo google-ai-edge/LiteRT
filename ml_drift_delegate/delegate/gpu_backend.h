@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
@@ -180,13 +181,17 @@ class GpuBackend {
   RestoreInferenceContext(const ::ml_drift::CreateGpuModelInfo& create_info,
                           absl::Span<const uint8_t> serialized_model) = 0;
 
-  // Creates a `SharedMemoryManager`.
+  // Creates a `SharedMemoryManager`. `external_buffer_ids` maps tensor indices
+  // of `context` to the external buffer ids the interpreter recorded; it
+  // outlives the returned manager.
   // [REQUIRED]
   virtual absl::StatusOr<std::unique_ptr<::ml_drift::SharedMemoryManager>>
   CreateSharedMemoryManager(
       const ::ml_drift::CreateGpuModelInfo& create_info,
       std::unique_ptr<::ml_drift::GraphAdapter> graph_adapter,
-      TfLiteContext* context, MlDriftDelegateData& delegate_data,
+      TfLiteContext* context,
+      const std::unordered_map<size_t, size_t>* external_buffer_ids,
+      MlDriftDelegateData& delegate_data,
       ::ml_drift::SerializationWeightCache* serialization_cache) = 0;
 
   // Creates a `WeightsManager` to manage the weights for GPU backend.
