@@ -39,14 +39,17 @@ class BaseSubOpModel : public SingleOpModel {
  public:
   BaseSubOpModel(const TensorData& input1, const TensorData& input2,
                  const TensorData& output,
-                 ActivationFunctionType activation_type) {
+                 ActivationFunctionType activation_type, bool allocate = true) {
     input1_ = AddInput(input1);
     input2_ = AddInput(input2);
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_SUB, BuiltinOptions_SubOptions,
                  CreateSubOptions(builder_, activation_type).Union());
     SetBypassDefaultDelegates();
-    BuildInterpreter({GetShape(input1_), GetShape(input2_)});
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/true,
+                     /*allocate_and_delegate=*/allocate);
   }
 
   int input1() { return input1_; }
@@ -680,6 +683,27 @@ TEST(QuantizedSubOpModel, QuantizedTestsReluActivationBroadcastInt16) {
                 ElementsAreArray(ArrayFloatNear(
                     {-1.0, -0.9, -0.5, -0.2, 0.1, 0.3}, kQuantizedTolerance)))
         << "With shape number " << i;
+  }
+}
+
+TEST(QuantizedSubOpModel, InvalidScaleRejectedInPrepare) {
+  const float invalid_scales[] = {0.0f, -0.5f,
+                                  std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN()};
+  for (TensorType type :
+       {TensorType_UINT8, TensorType_INT8, TensorType_INT16}) {
+    for (float bad_scale : invalid_scales) {
+      for (int bad_tensor = 0; bad_tensor < 3; ++bad_tensor) {
+        std::vector<TensorData> tensors(
+            3, TensorData(type, {1, 4}, 0.0f, 0.0f, 0.5f, 0));
+        tensors[bad_tensor].scale = bad_scale;
+        IntegerSubOpModel m(tensors[0], tensors[1], tensors[2],
+                            ActivationFunctionType_NONE, /*allocate=*/false);
+        EXPECT_EQ(m.AllocateTensors(), kTfLiteError)
+            << EnumNameTensorType(type) << " with scale " << bad_scale
+            << " on tensor " << bad_tensor;
+      }
+    }
   }
 }
 

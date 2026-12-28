@@ -18,6 +18,7 @@ limitations under the License.
 #include <stdint.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #include "tflite/core/c/builtin_op_data.h"
@@ -245,6 +246,18 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 
   TF_LITE_ENSURE_TYPES_EQ(context, input1->type, input2->type);
   output->type = input2->type;
+
+  if (output->type == kTfLiteUInt8 || output->type == kTfLiteInt8 ||
+      output->type == kTfLiteInt16) {
+    // The quantized paths below derive their rescaling multipliers from these
+    // scales, which must therefore be positive and finite.
+    TF_LITE_ENSURE(context, input1->params.scale > 0.0f &&
+                                std::isfinite(input1->params.scale));
+    TF_LITE_ENSURE(context, input2->params.scale > 0.0f &&
+                                std::isfinite(input2->params.scale));
+    TF_LITE_ENSURE(context, output->params.scale > 0.0f &&
+                                std::isfinite(output->params.scale));
+  }
 
   data->requires_broadcast = !HaveSameShapes(input1, input2);
 
