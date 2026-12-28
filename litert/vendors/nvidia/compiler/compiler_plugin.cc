@@ -42,8 +42,10 @@
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "cuda_runtime_api.h"
 #include "driver_types.h"
+#include "litert/c/internal/litert_abi_header.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_logging_helper_with_compiler_context.h"
+#include "litert/c/internal/litert_weight_stream_sources.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
@@ -63,6 +65,7 @@
 #include "litert/vendors/nvidia/compiler/decomposition_source.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
 #include "litert/vendors/nvidia/compiler/hat_weights.h"
+#include "litert/vendors/nvidia/compiler/lut_moe_plugin_op.h"
 #include "litert/vendors/nvidia/compiler/partition_filter.h"
 #include "litert/vendors/nvidia/compiler/patch_embedding.h"
 #include "litert/vendors/nvidia/compiler/product_groups.h"
@@ -75,6 +78,8 @@
 #include "litert/vendors/nvidia/compiler/vision_pooling_ops.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
+#include "litert/vendors/nvidia/compiler/windowed_moe_op.h"
+#include "litert/vendors/nvidia/compiler/windowed_router_anchor.h"
 #include "litert/vendors/nvidia/cuda_vmm.h"
 #include "litert/vendors/nvidia/decode_slots.h"
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.h"
@@ -104,7 +109,9 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 98;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 102;
+static_assert(kNvidiaCompilerCacheSchemaVersion >=
+              litert::nvidia::lut_ops::kCacheSchema);
 
 enum class PartitionPolicy {
   kDefault,
@@ -344,6 +351,9 @@ const char* PartitionPolicyName(PartitionPolicy policy) {
 
 bool IsComputeHeavyOp(const litert::compiler::Op& op) {
   switch (op.Code()) {
+    case kLiteRtOpCodeTflCustom:
+    case kLiteRtOpCodeShloComposite:
+      return litert::nvidia::lut_ops::Name(op) != nullptr;
     case kLiteRtOpCodeTflBatchMatmul:
     case kLiteRtOpCodeTflConv2d:
     case kLiteRtOpCodeTflFullyConnected:
@@ -515,6 +525,7 @@ bool IsValidatedLlmTensorRtOp(const litert::compiler::Op& op) {
     case kLiteRtOpCodeTflGreater:
     case kLiteRtOpCodeTflLog:
     case kLiteRtOpCodeTflLogistic:
+    case kLiteRtOpCodeTflRound:
       return true;
     case kLiteRtOpCodeTflSign:
     case kLiteRtOpCodeTflSqrt:
@@ -748,7 +759,14 @@ std::string BuildCompilerSdkVersion() {
       "LITERT_NVIDIA_TENSORRT_WEIGHT_STORE",
       "LITERT_NVIDIA_TENSORRT_WEIGHT_STORE_SEGMENT_MB",
       "LITERT_NVIDIA_TENSORRT_WEIGHT_STORE_SHARE_CONTENT",
+      litert::nvidia::lut_ops::kSwitch,
+      "LITERT_NVIDIA_TENSORRT_WINDOWED_MOE",
       "LITERT_NVIDIA_TENSORRT_WORKSPACE_MB",
+      // =0: no anchor of a windowed router ahead of the trunk before its MoE
+      // layer (windowed_router_anchor.h). On by default, so it is here,
+      // always in the key, and not among the switches below: an engine built
+      // before the anchor must not be found under the default.
+      litert::nvidia::kWindowedRouterAsapAnchorVariable,
   };
 
   std::string configuration =
@@ -1051,6 +1069,39 @@ Expected<std::vector<std::string>> SharedCacheInputs(
     const LiteRtCompilerContext* context, LiteRtOptions options) {
   return CacheInputNameList<LiteRtNvidiaSharedCacheInputs>(
       context, options, LITERT_NVIDIA_SHARED_CACHE_INPUTS_ID, "shared cache");
+}
+
+Expected<litert::nvidia::WindowedMoeStreamSourceMap>
+WeightStreamSourcesFromOptions(const LiteRtCompilerContext* context,
+                               LiteRtOptions options) {
+  litert::nvidia::WindowedMoeStreamSourceMap map;
+  if (options == nullptr) {
+    return map;
+  }
+  LiteRtOpaqueOptions opaque = nullptr;
+  LITERT_RETURN_IF_ERROR(context->get_opaque_options(options, &opaque));
+  if (opaque == nullptr) {
+    return map;
+  }
+  void* data = nullptr;
+  const LiteRtStatus find_status = context->find_opaque_options_data(
+      opaque, LITERT_WEIGHT_STREAM_SOURCES_OPTIONS_ID, &data);
+  if (find_status == kLiteRtStatusErrorNotFound) {
+    return map;
+  }
+  LITERT_RETURN_IF_ERROR(find_status);
+  const auto* table = static_cast<const LiteRtWeightStreamSources*>(data);
+  if (table == nullptr ||
+      !LITERT_ABI_IS_COMPATIBLE(table, LITERT_WEIGHT_STREAM_SOURCES_ABI_MAJOR,
+                                0) ||
+      table->abi_header.struct_size < sizeof(LiteRtWeightStreamSources) ||
+      (table->num_sources != 0 &&
+       (table->sources == nullptr ||
+        table->source_struct_size < sizeof(LiteRtWeightStreamSource)))) {
+    return Error(kLiteRtStatusErrorInvalidArgument,
+                 "Invalid LiteRtWeightStreamSources table");
+  }
+  return litert::nvidia::BuildWindowedMoeStreamSourceMap(table);
 }
 
 std::string TensorRtAotCacheDir() {
@@ -1770,6 +1821,34 @@ size_t PartitionOutputBytes(const LiteRtCompilerContext* ctx,
   return bytes;
 }
 
+bool ContainsMoeCustomOp(const LiteRtCompilerContext* ctx,
+                         const std::vector<LiteRtOp>& partition) {
+  for (auto* raw_op : partition) {
+    const litert::compiler::Op op(ctx, raw_op);
+    switch (op.Code()) {
+      case kLiteRtOpCodeTflCustom: {
+        if (litert::nvidia::IsWindowedMoeFamilyOp(op) ||
+            litert::nvidia::lut_ops::Name(op)) {
+          return true;
+        }
+        auto code = op.CustomCode();
+        if (code.HasValue() && code.Value() == "moe") {
+          return true;
+        }
+        break;
+      }
+      case kLiteRtOpCodeShloComposite:
+        if (litert::nvidia::IsWindowedMoeFamilyOp(op) ||
+            litert::nvidia::lut_ops::Name(op)) {
+          return true;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return false;
+}
 bool ContainsReductionOp(const LiteRtCompilerContext* ctx,
                          const std::vector<LiteRtOp>& partition) {
   for (auto* raw_op : partition) {
@@ -1820,7 +1899,8 @@ bool ShouldKeepPartition(const LiteRtCompilerContext* ctx,
   const litert::nvidia::IslandDenseCost dense_cost =
       litert::nvidia::ComputeIslandDenseCost(ctx, partition);
   if (dense_cost.ExemptsIsland(MinDenseMultiplyAdds()) ||
-      ContainsCacheUpdate(ctx, partition)) {
+      ContainsCacheUpdate(ctx, partition) ||
+      ContainsMoeCustomOp(ctx, partition)) {
     return true;
   }
   if (ContainsReductionOp(ctx, partition) &&
@@ -2211,13 +2291,16 @@ struct LiteRtCompiledResultT {
 };
 
 struct LiteRtCompilerPluginT {
-  LiteRtCompilerPluginT(const LiteRtCompilerContext* ctx,
-                        std::vector<std::string> read_only_value_cache_inputs,
-                        std::vector<std::string> shared_cache_inputs)
+  LiteRtCompilerPluginT(
+      const LiteRtCompilerContext* ctx,
+      std::vector<std::string> read_only_value_cache_inputs,
+      std::vector<std::string> shared_cache_inputs,
+      litert::nvidia::WindowedMoeStreamSourceMap weight_stream_sources)
       : ctx(ctx),
         sdk_version(BuildCompilerSdkVersion()),
         read_only_value_cache_inputs(std::move(read_only_value_cache_inputs)),
-        shared_cache_inputs(std::move(shared_cache_inputs)) {
+        shared_cache_inputs(std::move(shared_cache_inputs)),
+        weight_stream_sources(std::move(weight_stream_sources)) {
     // Both LiteRT's outer cache and the NVIDIA direct AOT lookup include
     // this per-instance SDK string. Environment settings alone cannot
     // distinguish differently laid-out drafter inputs.
@@ -2247,6 +2330,7 @@ struct LiteRtCompilerPluginT {
   std::string sdk_version;
   std::vector<std::string> read_only_value_cache_inputs;
   std::vector<std::string> shared_cache_inputs;
+  litert::nvidia::WindowedMoeStreamSourceMap weight_stream_sources;
   // How many times the partition function scanned each signature, by name,
   // for the tracked-ops lines of the compile log: LiteRT calls it again on a
   // signature after it inlines the composites the plugin declined.
@@ -2396,8 +2480,23 @@ LiteRtStatus LiteRtCreateCompilerPlugin(
                           ReadOnlyValueCacheInputs(compiler_context, options));
   LITERT_ASSIGN_OR_RETURN(auto shared_inputs,
                           SharedCacheInputs(compiler_context, options));
+  LITERT_ASSIGN_OR_RETURN(
+      auto stream_sources,
+      WeightStreamSourcesFromOptions(compiler_context, options));
+  if (!stream_sources.empty() &&
+      std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+    // Streaming MoE kernels spin on stream_ while downstream TensorRT-RTX
+    // kernels continue launching; eager module loading prevents CUDA 12 lazy
+    // loads from blocking h2d_stream_ submissions until watchdog timeout.
+#if defined(_WIN32)
+    _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+    setenv("CUDA_MODULE_LOADING", "EAGER", /*overwrite=*/0);
+#endif
+  }
   *compiler_plugin = new LiteRtCompilerPluginT(
-      compiler_context, std::move(read_only_inputs), std::move(shared_inputs));
+      compiler_context, std::move(read_only_inputs), std::move(shared_inputs),
+      std::move(stream_sources));
   return kLiteRtStatusOk;
 }
 
@@ -2412,6 +2511,8 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   if (!compiler_plugin || !subgraph || !selected_ops) {
     return kLiteRtStatusErrorInvalidArgument;
   }
+  const litert::nvidia::ScopedTensorRtWeightStreamSources stream_scope(
+      &compiler_plugin->weight_stream_sources);
   litert::compiler::Subgraph graph(compiler_plugin->ctx, subgraph);
   // Leave named subgraphs on CPU (comma list). Each delegated signature's
   // engines embed their own weight copies, so skipping rarely-used signatures
@@ -2841,6 +2942,8 @@ LiteRtStatus CompileEntries(LiteRtCompilerPlugin compiler_plugin,
                             const char* soc_model, LiteRtModel partitions,
                             size_t num_entries,
                             LiteRtCompiledResult* compiled_result) {
+  const litert::nvidia::ScopedTensorRtWeightStreamSources stream_scope(
+      &compiler_plugin->weight_stream_sources);
   const litert::nvidia::MemoryProfiler memory_profiler("compiler");
   litert::compiler::Model model(compiler_plugin->ctx, partitions);
   LITERT_LOG(LITERT_INFO,

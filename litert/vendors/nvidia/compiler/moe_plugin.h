@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,55 @@ struct MoeExpertSource {
   // (q1 [hidden_dim / d, hidden_dim / d]) as the second trailing input.
   int32_t hidden_rot_d = 0;
   int32_t hidden_rot_q1 = 0;
+  // Dynamic storage-tier streaming (§7, "odml.moe_expert_records.v1"):
+  // when stream_record_stride > 0, the six expert pieces live in the external
+  // buffer named by stream_external_buffer_id and are served via MoePoolBinder.
+  // Zero for resident models (nothing extra is serialized for resident models).
+  uint32_t stream_external_buffer_id = 0;
+  uint32_t stream_record_stride = 0;
+
+  bool IsStreamed() const noexcept { return stream_record_stride > 0; }
+};
+
+// Runtime specification passed by a streamed MoePlugin to MoePoolBinder during
+// attachToContext() (§7).
+struct MoePoolBindSpec {
+  uint32_t external_buffer_id = 0;
+  uint64_t bank_length = 0;
+  int32_t experts = 0;
+  int32_t top_k = 0;
+  int32_t model_dim = 0;
+  int32_t hidden_dim = 0;
+  int32_t scale_type = 0;       // 0 FP32, 1 FP16
+  int32_t weight_encoding = 0;  // 0 INT4, 1 INT2, 2 centered INT2
+  uint32_t scale_repeat[3] = {1, 1, 1};
+  uint32_t record_stride = 0;
+};
+
+// Device-visible pointers returned by MoePoolBinder::BindPool() for a streamed
+// MoePlugin. Keeping `owner` alive guarantees all pointers stay valid.
+struct MoePoolBinding {
+  void* device_mailbox = nullptr;
+  const int32_t* device_pool_slot = nullptr;
+  const uint8_t* device_pool_records = nullptr;
+  int32_t pool_slots = 0;
+  uint64_t pool_slot_stride = 0;
+  uint64_t piece_offsets[9] = {};
+  int32_t compact_scales = 1;
+  int32_t weight_bits = 4;
+  int32_t centered = 0;
+  // Recommended T0 device stage slot count (0 = plugin picks default).
+  int32_t stage_slots = 0;
+  std::shared_ptr<void> owner;
+};
+
+// Model-scoped binder implemented by dispatch (wrapping MoeStreamSession) and
+// injected into runtime-local MoePluginCreator instances without globals.
+class MoePoolBinder {
+ public:
+  virtual ~MoePoolBinder() = default;
+  virtual bool BindPool(const MoePoolBindSpec& spec,
+                        MoePoolBinding* out) noexcept = 0;
 };
 
 // `routed`: the plugin computes the routing itself from the residual stream
@@ -132,8 +182,14 @@ nvinfer1::IPluginV3* MoeSlotRowsPlugin(nvinfer1::IPluginV3& plugin) noexcept;
 // retained when linking the shared library used for engine deserialization.
 void EnsureMoePluginRegistered() noexcept;
 
-// Lets attached execution contexts load their expert arenas (the dispatch
-// library sets it; the compiler never does).
+// Creates a runtime-local MoePlugin creator whose created runtime plugins
+// carry `loading_enabled` and optional `pool_binder` (for streamed §7 models)
+// directly without touching process environment variables.
+std::unique_ptr<nvinfer1::IPluginCreatorV3One> NewMoePluginCreator(
+    bool loading_enabled, MoePoolBinder* pool_binder = nullptr);
+
+// Process-local flag for global-registry tests to let attached execution
+// contexts load their expert arenas. Dispatch uses NewMoePluginCreator instead.
 void SetMoeArenaLoadingEnabled(bool enabled) noexcept;
 bool MoeArenaLoadingEnabled() noexcept;
 
