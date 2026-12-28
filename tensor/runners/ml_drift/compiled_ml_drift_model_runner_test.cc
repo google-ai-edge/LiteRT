@@ -45,12 +45,14 @@ limitations under the License.
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "tensor/arithmetic.h"
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
+#include "tensor/examples/utils/minijson.h"
 #include "tensor/internal/compile.h"
 #include "tensor/internal/graph.h"
 #include "tensor/internal/type_id.h"
@@ -178,6 +180,57 @@ TEST(CompiledMlDriftModelRunnerTest, ReportsFcActivationDecisionsOncePerBuild) {
             MlDriftFcActivationDecision::Reason::kMultipleScaleBlocks);
   EXPECT_EQ(decisions[0].operation_id, y.GetRaw().group->producer->id());
   EXPECT_EQ(decisions[0].min_tokens, 0);
+}
+
+TEST(CompiledMlDriftModelRunnerTest, ReportsOnlyAvailablePerformanceData) {
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 8}});
+  TensorMLD w({.name = "private_weight_name",
+               .type = Type::kI8,
+               .shape = {4, 8},
+               .buffer = std::vector<int8_t>(32, 1),
+               .quantization = std::make_shared<PerChannelAffineQuantization>(
+                   std::vector<float>(4, 0.25f), ZeroPoints{},
+                   /*quantized_dimension=*/0)});
+  TensorMLD y = FullyConnected(x, w);
+  y.SetName("y");
+  std::vector<MlDriftFcActivationDecision> decisions;
+  Runner runner({x}, {y});
+  runner.SetFcActivationObserver(
+      [&](const MlDriftFcActivationDecision& d) { decisions.push_back(d); });
+  ASSERT_THAT(runner.Prepare(), IsOk());
+  EXPECT_EQ(runner.PerformanceReportJson().status().code(),
+            absl::StatusCode::kFailedPrecondition);
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+  runner.ReleaseCompileTemporaries();
+
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::string compile_only,
+                                  runner.PerformanceReportJson());
+  EXPECT_THAT(compile_only, testing::HasSubstr(R"("fc_activations":null)"));
+  EXPECT_THAT(compile_only, testing::HasSubstr(R"("execution":null)"));
+  EXPECT_THAT(compile_only,
+              testing::HasSubstr(R"("build_includes_prepare":false)"));
+
+  ml_drift::ProfilingInfo profile;
+  profile.dispatches.resize(2);
+  profile.dispatches[0].duration = absl::Microseconds(12);
+  profile.dispatches[1].duration = absl::Microseconds(30);
+  profile.dispatches[1].label = "private_label";
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      const std::string report,
+      runner.PerformanceReportJson(absl::MakeConstSpan(decisions), &profile));
+  minijson::value parsed;
+  const char* it = report.c_str();
+  ASSERT_EQ(minijson::parse_object(it, parsed), minijson::no_error);
+  EXPECT_EQ(*it, '\0');
+  EXPECT_THAT(report, testing::HasSubstr(R"("schema_version":1)"));
+  EXPECT_THAT(report, testing::HasSubstr(R"("int8":{"count":1)"));
+  EXPECT_THAT(report, testing::HasSubstr(R"("fc_activations":{"count":1)"));
+  EXPECT_THAT(report, testing::HasSubstr(R"("weight_bits":8)"));
+  EXPECT_THAT(report, testing::HasSubstr(R"("weight_ohwi":[4,1,1,8])"));
+  EXPECT_THAT(report, testing::HasSubstr(R"("sum_us":42)"));
+  EXPECT_THAT(report,
+              testing::HasSubstr(R"("slowest":{"index":1,"duration_us":30})"));
+  EXPECT_THAT(report, testing::Not(testing::HasSubstr("private_")));
 }
 
 TEST(CompiledMlDriftModelRunnerTest, ConstantInt8FullyConnectedWeights) {
@@ -877,6 +930,10 @@ TEST(CompiledMlDriftModelRunnerTest, RecordsCompileTimingAndWeightPackStats) {
                   &shared_env, &shared_weights);
     ASSERT_THAT(second.BuildModel(), IsOk());
     EXPECT_TRUE(second.weight_pack_stats().empty());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(const std::string report,
+                                    second.PerformanceReportJson());
+    EXPECT_THAT(report, testing::HasSubstr(R"("weight_packing":{})"));
+    EXPECT_THAT(report, testing::HasSubstr(R"("build_includes_prepare":true)"));
     EXPECT_EQ(second.compile_timing().upload_shared_weights_bytes, 0u);
     EXPECT_GT(second.compile_timing().num_nodes, 0u);
   }

@@ -1090,6 +1090,7 @@ class CompiledMlDriftModelRunner {
       return absl::FailedPreconditionError(
           "BuildModel() has already been called");
     }
+    build_includes_prepare_ = !prepared_;
     const absl::Time compilation_start = absl::Now();
 
     LRT_TENSOR_RETURN_IF_ERROR(Prepare());
@@ -1424,6 +1425,48 @@ class CompiledMlDriftModelRunner {
   const absl::flat_hash_map<std::string, MlDriftBuildContext::WeightPackStat>&
   weight_pack_stats() const {
     return conversion_ctx_.weight_pack_stats;
+  }
+
+  // Returns one JSON record after a successful BuildModel(). Supply decisions
+  // captured by SetFcActivationObserver and an existing profile from this run
+  // if available. Missing observations are null, distinct from empty samples.
+  // Does not call Profile(): replaying inference can mutate decoder state.
+  // Phase times include work in an explicit Prepare(), but build_model_us
+  // measures just BuildModel(). Packing times overlap the compile phases.
+  absl::StatusOr<std::string> PerformanceReportJson(
+      std::optional<absl::Span<const MlDriftFcActivationDecision>> decisions =
+          std::nullopt,
+      const ml_drift::ProfilingInfo* profile = nullptr) const {
+    if (!build_state_released_) {
+      return absl::FailedPreconditionError(
+          "Performance report requires a successful BuildModel()");
+    }
+    const CompileTiming& t = compile_timing_;
+    return absl::StrCat(
+        R"({"schema_version":1,"backend":"ml_drift","compile":{)",
+        R"("build_model_us":)", absl::ToInt64Microseconds(compilation_time_),
+        R"(,"build_includes_prepare":)",
+        build_includes_prepare_ ? "true" : "false",
+        R"(,"rearrange_weights_us":)",
+        absl::ToInt64Microseconds(t.rearrange_weights), R"(,"lower_ops_us":)",
+        absl::ToInt64Microseconds(t.lower_ops), R"(,"build_gpu_model_us":)",
+        absl::ToInt64Microseconds(t.build_gpu_model),
+        R"(,"upload_shared_weights_us":)",
+        absl::ToInt64Microseconds(t.upload_shared_weights),
+        R"(,"upload_shared_weights_bytes":)", t.upload_shared_weights_bytes,
+        R"(,"zero_copy_tensors":)", t.num_zero_copy_tensors,
+        R"(,"init_context_us":)",
+        absl::ToInt64Microseconds(t.init_inference_context), R"(,"nodes":)",
+        t.num_nodes, R"(,"runtime_weight_conversions":)",
+        t.num_nodes_to_convert_weights, R"(},"weight_packing":)",
+        ml_drift_runner_internal::WeightPackingJson(weight_pack_stats()),
+        R"(,"fc_activations":)",
+        decisions ? ml_drift_runner_internal::FcActivationJson(*decisions)
+                  : "null",
+        R"(,"execution":)",
+        profile ? ml_drift_runner_internal::DispatchSummaryJson(*profile)
+                : "null",
+        "}");
   }
 
   // One-line summary of `compile_timing()` and `weight_pack_stats()`.
@@ -3425,6 +3468,7 @@ class CompiledMlDriftModelRunner {
   bool force_gpu_weight_conversion_ = false;
 
   absl::Duration compilation_time_;
+  bool build_includes_prepare_ = false;
   CompileTiming compile_timing_;
   bool env_initialized_ = false;
   bool prepared_ = false;

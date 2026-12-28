@@ -17,15 +17,19 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstddef>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/time/time.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "tensor/arithmetic.h"
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
+#include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
 #include "tensor/internal/graph_traversal.h"
@@ -38,6 +42,38 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::UnorderedElementsAre;
 using TensorMLD = Tensor<MlDriftMixinTag>;
+
+TEST(PerformanceReportTest, DoesNotExportCustomPackingKeys) {
+  MlDriftBuildContext ctx;
+  ctx.AddWeightPackStat("private\"name", absl::Microseconds(2), 24);
+  ctx.AddWeightPackStat("fp", absl::Microseconds(1), 16);
+  ctx.AddWeightPackStat("another", absl::Microseconds(4), 32);
+  EXPECT_EQ(WeightPackingJson(ctx.weight_pack_stats),
+            R"({"fp":{"count":1,"bytes":16,"time_us":1},)"
+            R"("other":{"count":2,"bytes":56,"time_us":6}})");
+}
+
+TEST(PerformanceReportTest, EmptySamplesAreNotMissing) {
+  EXPECT_EQ(DispatchSummaryJson(ml_drift::ProfilingInfo{}),
+            R"({"count":0,"sum_us":0,"slowest":null})");
+  EXPECT_EQ(FcActivationJson({}),
+            R"({"count":0,"selected":0,"truncated":false,"examples":[]})");
+}
+
+TEST(PerformanceReportTest, BoundsExamplesButCountsAllDecisions) {
+  using Reason = MlDriftFcActivationDecision::Reason;
+  std::vector<MlDriftFcActivationDecision> decisions(
+      65, MlDriftFcActivationDecision{Reason::kBelowMinTokens, Type::kI4,
+                                      ml_drift::BHWC(1, 1, 127, 32),
+                                      ml_drift::OHWI(8, 1, 1, 32), 128});
+  decisions.back().reason = Reason::kSelected;
+  const std::string json = FcActivationJson(decisions);
+  EXPECT_THAT(
+      json, testing::HasSubstr(R"("count":65,"selected":1,"truncated":true)"));
+  EXPECT_THAT(json, testing::HasSubstr(R"("reason":"below_min_tokens")"));
+  EXPECT_THAT(json, testing::HasSubstr(R"("min_tokens":128)"));
+  EXPECT_THAT(json, testing::Not(testing::HasSubstr(R"("reason":"selected")")));
+}
 
 TEST(CollectFcAndEmbeddingWeightsTest, OrdersByFirstUseAndFlagsFcWeights) {
   constexpr int kVocab = 8;

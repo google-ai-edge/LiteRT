@@ -18,18 +18,23 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
+#include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_conversion.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
@@ -39,6 +44,112 @@ limitations under the License.
 #include "tensor/utils/macros.h"
 
 namespace litert::tensor::ml_drift_runner_internal {
+namespace {
+
+const char* ActivationReasonName(MlDriftFcActivationDecision::Reason reason) {
+  using Reason = MlDriftFcActivationDecision::Reason;
+  switch (reason) {
+    case Reason::kSelected:
+      return "selected";
+    case Reason::kDisabled:
+      return "disabled";
+    case Reason::kMissingWeightSums:
+      return "missing_weight_sums";
+    case Reason::kMultipleScaleBlocks:
+      return "multiple_scale_blocks";
+    case Reason::kMissingAdditiveZeroPoint:
+      return "missing_additive_zero_point";
+    case Reason::kBelowMinTokens:
+      return "below_min_tokens";
+    case Reason::kPreferDirectFc:
+      return "prefer_direct_fc";
+    case Reason::kUnsupportedInt8Convolution:
+      return "unsupported_int8_convolution";
+  }
+  return "unknown";
+}
+
+}  // namespace
+
+std::string WeightPackingJson(
+    const absl::flat_hash_map<std::string, MlDriftBuildContext::WeightPackStat>&
+        stats) {
+  // Custom ops may provide arbitrary kind strings. Group unknown kinds rather
+  // than emitting them as keys, and keep the order independent of the hash map.
+  std::string out = "{";
+  auto append = [&](const char* kind,
+                    const MlDriftBuildContext::WeightPackStat& s) {
+    if (out.size() > 1) out += ',';
+    absl::StrAppend(&out, "\"", kind, "\":{\"count\":", s.count,
+                    ",\"bytes\":", s.bytes, ",\"time_us\":",
+                    absl::ToInt64Microseconds(s.time), "}");
+  };
+  constexpr const char* kKinds[] = {
+      "fp", "int2", "int4", "int8", "scales", "gpu_register", "gpu_convert"};
+  for (const char* kind : kKinds) {
+    if (auto it = stats.find(kind); it != stats.end()) append(kind, it->second);
+  }
+  MlDriftBuildContext::WeightPackStat other;
+  bool has_other = false;
+  for (const auto& [kind, stat] : stats) {
+    bool known = false;
+    for (const char* key : kKinds) {
+      if (kind == key) known = true;
+    }
+    if (known) continue;
+    has_other = true;
+    other.time += stat.time;
+    other.bytes += stat.bytes;
+    other.count += stat.count;
+  }
+  if (has_other) append("other", other);
+  out += '}';
+  return out;
+}
+
+std::string FcActivationJson(
+    absl::Span<const MlDriftFcActivationDecision> decisions) {
+  // Preserve lowering order for examples, but bound output for deep graphs.
+  constexpr size_t kMaxExamples = 64;
+  std::string examples = "[";
+  size_t selected = 0;
+  for (size_t i = 0; i < decisions.size(); ++i) {
+    const auto& d = decisions[i];
+    if (d.reason == MlDriftFcActivationDecision::Reason::kSelected) ++selected;
+    if (i >= kMaxExamples) continue;
+    if (i != 0) examples += ',';
+    const auto& x = d.input_shape;
+    const auto& w = d.weight_shape;
+    absl::StrAppend(
+        &examples, R"({"reason":")", ActivationReasonName(d.reason),
+        R"(","weight_bits":)", BitSize(d.weight_type), R"(,"input_bhwc":[)",
+        x.b, ",", x.h, ",", x.w, ",", x.c, R"(],"weight_ohwi":[)", w.o, ",",
+        w.h, ",", w.w, ",", w.i, R"(],"min_tokens":)",
+        d.min_tokens > 0 ? absl::StrCat(d.min_tokens) : "null", "}");
+  }
+  return absl::StrCat(R"({"count":)", decisions.size(), R"(,"selected":)",
+                      selected, R"(,"truncated":)",
+                      decisions.size() > kMaxExamples ? "true" : "false",
+                      R"(,"examples":)", examples, "]}");
+}
+
+std::string DispatchSummaryJson(const ml_drift::ProfilingInfo& profile) {
+  // The sum of dispatch durations is not elapsed wall time. Report the index
+  // so a developer can look up the slowest dispatch locally without its label.
+  const auto& dispatches = profile.dispatches;
+  if (dispatches.empty()) {
+    return R"({"count":0,"sum_us":0,"slowest":null})";
+  }
+  size_t slowest = 0;
+  for (size_t i = 1; i < dispatches.size(); ++i) {
+    if (dispatches[i].duration > dispatches[slowest].duration) slowest = i;
+  }
+  return absl::StrCat(R"({"count":)", dispatches.size(), R"(,"sum_us":)",
+                      absl::ToInt64Microseconds(profile.GetTotalTime()),
+                      R"(,"slowest":{"index":)", slowest, R"(,"duration_us":)",
+                      absl::ToInt64Microseconds(dispatches[slowest].duration),
+                      "}}");
+}
 
 FcAndEmbeddingWeights CollectFcAndEmbeddingWeights(
     absl::Span<const graph::Operation* const> execution_plan) {
