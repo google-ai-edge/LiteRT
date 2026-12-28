@@ -19,12 +19,12 @@
 #include <cstring>
 #include <memory>
 #include <string>
-#include <unordered_map>
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
 
+#include "litert/c/options/litert_samsung_options.h"
 #include "litert/cc/internal/litert_shared_library.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/samsung/dispatch/enn_type.h"
@@ -107,8 +107,27 @@ static constexpr uint32_t PERF_CONFIG_ID_DEFAULT = 0;
 
 struct PerfConfig {
   PerfModePreference mode;
-  uint32_t configId;
+  uint32_t config_id;
 };
+
+struct SocPerfConfig {
+  int soc_id;
+  PerfConfig low_power;
+  PerfConfig balanced;
+  PerfConfig performance;
+};
+
+constexpr PerfConfig LowPower() {
+  return {ENN_PREF_MODE_LOW_POWER, PERF_CONFIG_ID_DEFAULT};
+}
+constexpr PerfConfig Balanced() {
+  return {ENN_PREF_MODE_BALANCED, PERF_CONFIG_ID_DEFAULT};
+}
+constexpr PerfConfig Performance(uint32_t config_id = PERF_CONFIG_ID_DEFAULT) {
+  return config_id == PERF_CONFIG_ID_DEFAULT
+             ? PerfConfig{ENN_PREF_MODE_PERFORMANCE, PERF_CONFIG_ID_DEFAULT}
+             : PerfConfig{ENN_PREF_MODE_CUSTOM, config_id};
+}
 
 // Get hardware name from system property (primary)
 inline std::string GetHwName() {
@@ -151,59 +170,21 @@ inline bool GetTrimNumber(std::string& value) {
   return true;
 }
 
-// SOC-to-performance-config map
-inline const std::unordered_map<std::string, PerfConfig>&
-GetSocPerfConfigMap() {
-  static const std::unordered_map<std::string, PerfConfig> kSocPerfConfig = {
-      {"9955", {ENN_PREF_MODE_PERFORMANCE, PERF_CONFIG_ID_DEFAULT}},
-      {"9965", {ENN_PREF_MODE_PERFORMANCE, PERF_CONFIG_ID_DEFAULT}},
-  };
-  return kSocPerfConfig;
-}
+// SoC perf table. The first row is the default for SoCs not listed.
+inline constexpr SocPerfConfig kSocPerfConfigs[] = {
+    // soc   low_power   balanced    performance
+    {0, LowPower(), Balanced(), Performance()},  // default
+    {9945, LowPower(), Balanced(), Performance()},
+    {9955, LowPower(), Balanced(), Performance()},
+    {9965, LowPower(), Balanced(), Performance(100111)},
+    {9975, LowPower(), Balanced(), Performance(117)},  // Experimental
+};
 
-inline PerfConfig GetPerfConfigFromSoc(absl::string_view soc_name) {
-  std::string key = "";
+const SocPerfConfig& GetSocPerfConfig();
 
-  // Try ro.hardware first (primary)
-  key = GetHwName();
-  if (!key.empty()) {
-    GetTrimNumber(key);
-  }
-
-  // Fallback to ro.soc.model
-  if (key.empty()) {
-    key = GetSocName();
-    if (!key.empty()) {
-      GetTrimNumber(key);
-    }
-  }
-
-  // Lookup in map
-  const auto& map = GetSocPerfConfigMap();
-  auto it = map.find(key);
-  if (it != map.end()) {
-    return it->second;
-  }
-
-  return {ENN_PREF_MODE_PERFORMANCE, PERF_CONFIG_ID_DEFAULT};
-}
-
-inline LiteRtStatus SetGenAiPerfConfig(
-    const EnnManager::PublicApi& api, PerfModePreference mode,
-    uint32_t configId = PERF_CONFIG_ID_DEFAULT) {
-  EnnReturn ret_mode =
-      api.EnnSetPreferencePerfMode(static_cast<uint32_t>(mode));
-  if (ret_mode != ENN_RET_SUCCESS) {
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
-  EnnReturn ret_config = api.EnnSetPreferencePerfConfigId(configId);
-  if (ret_config != ENN_RET_SUCCESS) {
-    return kLiteRtStatusErrorRuntimeFailure;
-  }
-  return kLiteRtStatusOk;
-}
-
-LiteRtStatus SetGenAiPerfConfigFromSoc(const EnnManager::PublicApi& api);
+LiteRtStatus SetPerfConfigFromSoc(
+    const EnnManager::PublicApi& api,
+    LrtSamsungOptionsPerformanceMode performance_mode);
 
 }  // namespace litert::samsung
 

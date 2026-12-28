@@ -259,6 +259,15 @@ LiteRtDispatchInvocationContextT::Create(
       auto load_info,
       litert::samsung::AnalyzeModelLoadStrategy(exec_bytecode_buffer));
 
+  // ENN applies the perf preference when the model is opened, so set it here.
+  if (litert::samsung::SetPerfConfigFromSoc(
+          enn_manager->Api(), device_context->performance_mode()) !=
+      kLiteRtStatusOk) {
+    LITERT_LOG(LITERT_WARNING,
+               "Failed to set perf config; opening the model with ENN "
+               "defaults");
+  }
+
   EnnModelId model_id;
   std::vector<std::string> signatures;
 

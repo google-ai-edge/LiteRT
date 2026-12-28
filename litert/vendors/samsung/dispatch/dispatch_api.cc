@@ -31,6 +31,9 @@
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_opaque_options.h"
 #include "litert/c/litert_options.h"
+#include "litert/c/options/litert_samsung_options.h"
+#include "litert/cc/internal/litert_context_wrapper.h"
+#include "litert/cc/internal/litert_options_wrapper.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/vendors/c/litert_dispatch.h"
@@ -44,6 +47,29 @@ namespace {
 static std::unique_ptr<::litert::samsung::EnnManager> static_enn_manager;
 
 char BuildId[256];
+
+LrtSamsungOptionsPerformanceMode ReadPerformanceMode(
+    const LiteRtRuntimeContext* runtime_context, LiteRtOptions options) {
+  LrtSamsungOptionsPerformanceMode mode =
+      kLiteRtSamsungPerformanceModePerformance;
+  if (options == nullptr || runtime_context == nullptr) return mode;
+
+  litert::internal::OptionsWrapper wrapper(
+      litert::internal::ContextWrapper(runtime_context), options);
+  auto payload =
+      wrapper.FindOpaqueOptionsData(LrtSamsungOptionsGetIdentifier());
+  if (!payload || *payload == nullptr) return mode;
+
+  LrtSamsungOptions samsung = nullptr;
+  if (LrtCreateSamsungOptionsFromToml(static_cast<const char*>(*payload),
+                                      &samsung) != kLiteRtStatusOk) {
+    LITERT_LOG(LITERT_WARNING, "Invalid samsung options; using performance");
+    return mode;
+  }
+  LrtSamsungOptionsGetPerformanceMode(samsung, &mode);
+  LrtDestroySamsungOptions(samsung);
+  return mode;
+}
 
 }  // namespace
 
@@ -78,7 +104,6 @@ LiteRtStatus LiteRtSamsungInitialize(
 
   if (auto enn_manager = ::litert::samsung::EnnManager::Create(); enn_manager) {
     static_enn_manager.reset(enn_manager->release());
-    SetGenAiPerfConfigFromSoc(static_enn_manager->Api());
   } else {
     LITERT_LOG(LITERT_INFO, "Failed to initialize: %s",
                enn_manager.Error().Message().c_str());
@@ -121,8 +146,9 @@ LiteRtStatus LiteRtSamsungGetCapabilities(int* capabilities) {
 LiteRtStatus LiteRtSamsungDeviceContextCreate(
     const LiteRtRuntimeContext* runtime_context, LiteRtOptions options,
     LiteRtDispatchDeviceContext* device_context) {
-  if (auto context =
-          LiteRtDispatchDeviceContextT::Create(runtime_context, static_enn_manager.get());
+  if (auto context = LiteRtDispatchDeviceContextT::Create(
+          runtime_context, static_enn_manager.get(),
+          ReadPerformanceMode(runtime_context, options));
       context) {
     *device_context = context->release();
     return kLiteRtStatusOk;

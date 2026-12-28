@@ -14,12 +14,15 @@
 // limitations under the License.
 
 #include "litert/vendors/samsung/dispatch/enn_manager.h"
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/options/litert_samsung_options.h"
 #include "litert/cc/internal/litert_shared_library.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/samsung/dispatch/enn_type.h"
@@ -111,40 +114,52 @@ LiteRtStatus EnnManager::LoadEnnRuntimeLibrary(absl::string_view path) {
   return kLiteRtStatusOk;
 }
 
-LiteRtStatus SetGenAiPerfConfigFromSoc(const EnnManager::PublicApi& api) {
-  std::string soc_name = GetSocName();
-  if (soc_name.empty()) {
-    return kLiteRtStatusOk;
-  }
+const SocPerfConfig& GetSocPerfConfig() {
+  static const SocPerfConfig& row = []() -> const SocPerfConfig& {
+    std::string value = GetHwName();
+    if (value.empty() || !GetTrimNumber(value)) {
+      value = GetSocName();
+      GetTrimNumber(value);
+    }
+    const int soc_id = std::atoi(value.c_str());
+    for (const auto& r : kSocPerfConfigs) {
+      if (soc_id != 0 && r.soc_id == soc_id) return r;
+    }
+    LITERT_LOG(LITERT_WARNING, "SoC '%s' not in perf table; using default",
+               value.c_str());
+    return kSocPerfConfigs[0];
+  }();
+  return row;
+}
 
-  PerfConfig perfConfig = GetPerfConfigFromSoc(soc_name);
-  LITERT_LOG(LITERT_INFO,
-             "SetGenAiPerfConfigFromSoc: SOC=%s, mode=%u, configId=%u",
-             soc_name.c_str(), static_cast<unsigned>(perfConfig.mode),
-             perfConfig.configId);
+LiteRtStatus SetPerfConfigFromSoc(
+    const EnnManager::PublicApi& api,
+    LrtSamsungOptionsPerformanceMode performance_mode) {
+  const SocPerfConfig& soc = GetSocPerfConfig();
+  const PerfConfig& cfg =
+      performance_mode == kLiteRtSamsungPerformanceModeLowPower ? soc.low_power
+      : performance_mode == kLiteRtSamsungPerformanceModeBalanced
+          ? soc.balanced
+          : soc.performance;
+  LITERT_LOG(LITERT_INFO, "SetPerfConfigFromSoc: soc=%d performance_mode=%d",
+             soc.soc_id, static_cast<int>(performance_mode));
 
-  EnnReturn ret_mode =
-      api.EnnSetPreferencePerfMode(static_cast<uint32_t>(perfConfig.mode));
-  if (ret_mode != ENN_RET_SUCCESS) {
-    LITERT_LOG(
-        LITERT_ERROR,
-        "SetGenAiPerfConfigFromSoc: EnnSetPreferencePerfMode failed ret=%d",
-        ret_mode);
+  if (api.EnnSetPreferencePerfMode(cfg.mode) != ENN_RET_SUCCESS) {
+    LITERT_LOG(LITERT_ERROR,
+               "SetPerfConfigFromSoc: EnnSetPreferencePerfMode failed");
     return kLiteRtStatusErrorRuntimeFailure;
   }
-  if (perfConfig.configId != PERF_CONFIG_ID_DEFAULT) {
-    EnnReturn ret_config =
-        api.EnnSetPreferencePerfConfigId(perfConfig.configId);
-    if (ret_config != ENN_RET_SUCCESS) {
-      LITERT_LOG(LITERT_ERROR,
-                 "SetGenAiPerfConfigFromSoc: EnnSetPreferencePerfConfigId "
-                 "failed ret=%d",
-                 ret_config);
-      return kLiteRtStatusErrorRuntimeFailure;
-    }
+  if (cfg.mode != ENN_PREF_MODE_CUSTOM ||
+      api.EnnSetPreferencePerfConfigId(cfg.config_id) == ENN_RET_SUCCESS) {
+    return kLiteRtStatusOk;
   }
-
-  return kLiteRtStatusOk;
+  LITERT_LOG(LITERT_WARNING,
+             "SetPerfConfigFromSoc: EnnSetPreferencePerfConfigId failed; "
+             "fallback to PERFORMANCE");
+  return api.EnnSetPreferencePerfMode(ENN_PREF_MODE_PERFORMANCE) ==
+                 ENN_RET_SUCCESS
+             ? kLiteRtStatusOk
+             : kLiteRtStatusErrorRuntimeFailure;
 }
 
 }  // namespace litert::samsung
