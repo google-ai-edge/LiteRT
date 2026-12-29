@@ -233,6 +233,7 @@ cc_test(
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",
         "//litert/c/internal:litert_abi_header",
+        "//litert/cc:litert_common",
         "//litert/cc:litert_expected",
         "//litert/cc/internal:litert_op_options",
         "//litert/core/model",

@@ -272,6 +272,59 @@ their concurrent decode and MTP verify steps as batched launches, each answer th
 `EVAL_ORDER_FROM` / `--order-from` takes the problems longest first by an earlier run's lengths,
 so that several engines do not end on one long answer.
 
+**One process, one loaded model, several sequences** (Linux; plain decoding). `EVAL_SLOTS=N`
+(`run.sh`, with `EVAL_ONE_PROCESS=1`) or `--slots N` (`gpqa/run.tool --one-process`), N from 1
+to 8, decodes N problems side by side as the sequences of one loaded model: LiteRT-LM's
+continuous batching on the NVIDIA executor. It sets `LITERT_NVIDIA_EXECUTOR_SLOTS=N` and, for 2
+slots and more, `LITERT_NVIDIA_DISPATCH_SLOTS=N` (the batched decode engines of 2 to N slots are
+compiled beside the decode engine, as for `EVAL_BATCH=1`; 1 slot has none and runs without that
+variable), and puts `"slots": N` in the job
+list, which `engine_runner.tool` writes into its summary. The runner still makes N engines, each
+on a thread of its own, taking the next problem when it is done with one; with the executor's
+variable set they are handles of one model load, each holding one slot (its caches, its
+position, its sampler), and the decode steps of the slots that are ready run as one launch.
+`EVAL_ENGINES=M` / `--engines M` (1 to N) makes fewer handles than slots. Not with `EVAL_BATCH`
+(several engines whose steps meet in the dispatch) and not with `mtp`. With `EVAL_SLOTS` /
+`--slots`, `LITERT_NVIDIA_EXECUTOR_SLOTS` never goes in `EVAL_ENV` / `--env`; for N of 2 and
+more, `LITERT_NVIDIA_DISPATCH_SLOTS=v` is accepted in `EVAL_ENV` / `--env` (and in
+`engine_runner.tool`'s environment) when N <= v <= 8 — so a run with fewer slots can reuse a pool
+compiled for more, since the variable's value is in the AOT key — and refused otherwise; for N = 1
+it is refused (one handle on the slots build is `EVAL_SLOTS=v EVAL_ENGINES=1`). The scripts check
+this before writing anything, and `run.json` records the effective value. A problem's files are
+those of `EVAL_ENGINES`. Without `EVAL_SLOTS` / `--slots` the scripts do what they did before it:
+for N of 2 and more,
+`EVAL_ONE_PROCESS=1 EVAL_ENGINES=N EVAL_BATCH=1 EVAL_ENV="LITERT_NVIDIA_EXECUTOR_SLOTS=N"`
+(`gpqa/run.tool --one-process --engines N --env LITERT_NVIDIA_DISPATCH_SLOTS=N --env
+LITERT_NVIDIA_EXECUTOR_SLOTS=N`) is the same run through the scripts as they were.
+
+A sequence's decode steps run in the decode engine when it steps alone and in the batched engine
+of n slots when n sequences step together, n changing as sequences start and end. Each slot
+computes what the decode engine computes for that slot's buffers, bit for bit, as long as
+TensorRT-RTX picks the same kernels for a layer in every one of those engines
+(`compiler/slot_network.h`); nothing guarantees that it does. On an RTX 4090 (18 LiveCodeBench
+problems, context 10,240): `EVAL_SLOTS=1` is byte-equal (18/18) to the default 1-engine run, and
+`EVAL_SLOTS=N EVAL_ENGINES=1` is byte-equal (18/18) to the 1-engine slots-build run
+(`LITERT_NVIDIA_DISPATCH_SLOTS=N`), on all three public Gemma 4 profiles (`e2b`, `e4b`, `26b`).
+With multiple active slots, `26b` (N=4) is byte-equal (18/18) to the 1-engine slots-build run and
+across repeats. On `e2b` and `e4b` (N=8), native TensorRT/Myelin subgraphs cloned per slot pick
+different kernels across slot counts, so the batched engines round differently and answers diverge
+from the 1-engine run after the first tokens (as with `EVAL_BATCH=1`; on the 18-problem LCB sample
+pass counts were 6–7/18 vs 8/18 on `e2b` and 11/18 vs 7–9/18 on `e4b`). Compare a run's `.out`
+files with those of one engine before relying on exact-answer parity on a device and model.
+
+The first run of a pool with N slots (or with `EVAL_BATCH=1` and N engines) compiles the batched
+decode engines of 2 to N slots, on the CPU, before the first problem starts: on an RTX 4090 host
+the cold compile took ~1,915 s for `e2b` (N=8; next load 5.6 s), ~2,116 s for `e4b` (N=8), and
+~55 s for `26b` (N=4). With `LITERT_NVIDIA_DISPATCH_SLOTS` set the compiler also lowers the decode
+step itself differently (declining fusions that have no batched twin), so the decode engine of such
+a pool is not the one of a pool compiled without it. On the RTX 4090, `e4b` (N=8) and `26b` (N=4)
+run with CUDA graphs (0 capture failures) and beat both `EVAL_ENGINES` and `EVAL_BATCH=1` at lower
+peak GPU memory. On `e2b` (N=8) at context 10,240, the compiler skips the CUDA INT8 attention
+plugin for single-KV-head caches (`kSingleHeadNativeCacheLimit`), cloning native cuDNN attention
+subgraphs whose whole-graph capture fails and recovers without CUDA graphs; `e2b` at N=8 uses less
+memory than `EVAL_ENGINES=8` and is faster than 1 engine, but slower than `EVAL_ENGINES=8` and
+`EVAL_BATCH=1`.
+
 LiteRT-LM of 2026-11-20 or later (d7ed592) sets LiteRT's compiler plugin directory only when it
 is asked to (`--litert_compiler_lib_dir`); without it the model is not compiled for the backend
 and runs on the CPU, with no error (E2B decodes at 15-20 tokens/s, the 26B near 1). The CLI

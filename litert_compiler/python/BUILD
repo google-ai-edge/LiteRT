@@ -288,6 +288,7 @@ cc_test(
 #     visibility = [
 #         "//litert_compiler:__subpackages__",
 #         "//third_party/py/ai_edge_jax:__subpackages__",
+#         "//third_party/py/keras/google:__pkg__",
 #     ],
 #     deps = [
 #         ":flatbuffer_to_mlir",

@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -1470,6 +1471,458 @@ TEST(PrefillBoundedAttentionTest, TimingSweep) {
 
   EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
   EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+// A prefill chunk of `tokens` tokens for each of `group` query heads on each
+// of `heads` heads of keys: token t is at position start + t and sees keys
+// [0, start + t], within `window` keys of itself when there is a window;
+// tokens from `valid` on are padding and see nothing.
+struct LptCase {
+  const char* name;
+  int32_t heads;
+  int32_t group;
+  int32_t tokens;
+  int32_t seq;
+  int32_t start;
+  int32_t valid;
+  int32_t window;
+  bool q_bf16;
+  bool null_mask;   // no mask at all: every key (of the window) is visible
+  bool use_bounds;  // the bounds table rather than the bool mask
+  bool use_rel_bias;
+  bool use_sink;
+  bool wide;     // blocks of 128 rows where the launch has them
+  bool split_k;  // a workspace, for the launch to split the keys
+};
+
+// What a launch leaves behind: the output and the whole workspace, each
+// overwritten with a known byte before the launch.
+struct LptLaunch {
+  std::vector<uint16_t> out;
+  std::vector<uint8_t> workspace;
+};
+
+constexpr int kLptOutPoison = 0xff;
+constexpr int kLptWorkspacePoison = 0xa5;
+
+// Launches `tc` from an overwritten output and workspace, returns both as
+// the launch left them and holds sampled rows to the CPU reference.
+void LaunchLptCase(const LptCase& tc, LptLaunch* result) {
+  SCOPED_TRACE(tc.name);
+  ScopedPrefillSettings scoped;
+  const int32_t rows = tc.group * tc.tokens;
+  ASSERT_TRUE(LiteRtNvidiaPrefillBiasAttentionSupports(
+      tc.heads, rows, tc.tokens, kDepth, tc.seq));
+  // Random tensors of its own for every shape.
+  const uint32_t seed =
+      0x9e3779b9u *
+      static_cast<uint32_t>(tc.heads * 131 + tc.group * 31 + tc.tokens * 7 +
+                            tc.seq + tc.start + tc.valid + tc.window);
+  const auto qkv = MakeRandomQkv(tc.heads, rows, tc.seq, tc.q_bf16, seed);
+  const size_t out_count = static_cast<size_t>(tc.heads) * rows * kDepth;
+  const size_t out_bytes = out_count * sizeof(uint16_t);
+
+  std::vector<uint8_t> bool_mask(static_cast<size_t>(tc.tokens) * tc.seq,
+                                 tc.null_mask ? 1u : 0u);
+  std::vector<int32_t> bounds((static_cast<size_t>(tc.tokens) + 1) * 2, 0);
+  std::vector<int32_t> pos(tc.tokens, -1);
+  for (int32_t t = 0; t < tc.tokens; ++t) {
+    if (tc.null_mask) {
+      pos[t] = tc.start + t;
+      continue;
+    }
+    if (t >= tc.valid) continue;
+    pos[t] = tc.start + t;
+    const int32_t hi = std::min(tc.seq, tc.start + t + 1);
+    bounds[static_cast<size_t>(t) * 2 + 1] = hi;
+    std::fill_n(bool_mask.begin() + static_cast<size_t>(t) * tc.seq, hi, 1u);
+  }
+  litert::nvidia::PackMaskBoundsFallbackPtr(
+      0, bounds.data() + static_cast<size_t>(tc.tokens) * 2);
+
+  constexpr int32_t kRelLen = 1024;
+  const auto random_bits = [&](size_t count, uint32_t state, float scale) {
+    std::vector<uint16_t> bits(count);
+    for (uint16_t& x : bits) {
+      state = state * 1664525u + 1013904223u;
+      const float value =
+          (static_cast<float>((state >> 8) & 0xffffu) / 32768.0f - 1.0f) *
+          scale;
+      x = tc.q_bf16 ? FloatToBf16Bits(value) : FloatToHalfBits(value);
+    }
+    return bits;
+  };
+  std::vector<uint16_t> rel_host;
+  if (tc.use_rel_bias) {
+    rel_host = random_bits(
+        static_cast<size_t>(tc.tokens) * (tc.heads * tc.group) * kRelLen,
+        seed ^ 0x5555u, 0.5f);
+  }
+  std::vector<uint16_t> sink_host;
+  if (tc.use_sink) {
+    sink_host =
+        random_bits(static_cast<size_t>(tc.heads) * rows, seed ^ 0xaaaau, 2.0f);
+  }
+  const bool uses_pos = tc.use_rel_bias || tc.window > 0;
+
+  auto d_q = Upload(qkv.q);
+  auto d_k = Upload(qkv.k);
+  auto d_v = Upload(qkv.v);
+  auto d_mask = Upload(bool_mask);
+  auto d_bounds = Upload(bounds);
+  auto d_pos = Upload(pos);
+  auto d_rel = Upload(rel_host);
+  auto d_sink = Upload(sink_host);
+  auto d_out = AllocateCuda(out_bytes);
+  size_t ws_bytes = 0;
+  if (tc.split_k) {
+    ASSERT_GT(LiteRtNvidiaPrefillBiasAttentionSplits(tc.heads, rows, tc.tokens,
+                                                     tc.seq, kDepth),
+              1);
+    ws_bytes = LiteRtNvidiaPrefillBiasAttentionWorkspaceBytes(
+        tc.heads, rows, tc.tokens, tc.seq, kDepth);
+    ASSERT_GT(ws_bytes, 0u);
+  }
+  auto d_ws = AllocateCuda(ws_bytes);
+  ASSERT_TRUE(d_q && d_k && d_v && d_mask && d_bounds && d_pos && d_rel &&
+              d_sink && d_out && d_ws);
+
+  LiteRtNvidiaPrefillBiasParams bias = {};
+  if (tc.use_rel_bias) {
+    bias.rel_bias = d_rel.get();
+    bias.rel_len = kRelLen;
+  }
+  if (tc.use_sink) {
+    bias.sink = d_sink.get();
+  }
+  if (uses_pos) {
+    bias.pos = static_cast<const int32_t*>(d_pos.get());
+  }
+  bias.window = tc.window;
+
+  LiteRtNvidiaSetPrefillBiasAttentionSplitK(tc.split_k ? 1 : 0);
+  LiteRtNvidiaSetPrefillBiasAttention128Row(tc.wide ? 1 : 0);
+  ASSERT_EQ(cudaMemset(d_out.get(), kLptOutPoison, out_bytes), cudaSuccess);
+  if (ws_bytes > 0) {
+    ASSERT_EQ(cudaMemset(d_ws.get(), kLptWorkspacePoison, ws_bytes),
+              cudaSuccess);
+  }
+  void* const workspace = tc.split_k ? d_ws.get() : nullptr;
+  if (tc.use_bounds) {
+    ASSERT_EQ(LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+                  d_q.get(), tc.q_bf16, d_k.get(), d_v.get(),
+                  static_cast<const int32_t*>(d_bounds.get()), tc.tokens,
+                  tc.heads, rows, tc.seq, kDepth, kFill, &bias, d_out.get(),
+                  /*stream=*/nullptr, workspace),
+              cudaSuccess);
+  } else {
+    ASSERT_EQ(
+        LiteRtNvidiaLaunchPrefillBiasAttention(
+            d_q.get(), tc.q_bf16, d_k.get(), d_v.get(),
+            tc.null_mask ? nullptr : static_cast<const bool*>(d_mask.get()),
+            tc.tokens, tc.heads, rows, tc.seq, kDepth, kFill, &bias,
+            d_out.get(), /*stream=*/nullptr, workspace),
+        cudaSuccess);
+  }
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  result->out.resize(out_count);
+  ASSERT_EQ(cudaMemcpy(result->out.data(), d_out.get(), out_bytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  result->workspace.resize(ws_bytes);
+  if (ws_bytes > 0) {
+    ASSERT_EQ(cudaMemcpy(result->workspace.data(), d_ws.get(), ws_bytes,
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+
+  const float tolerance = tc.q_bf16 ? 1.5e-2f : 2.5e-3f;
+  const std::vector<int32_t> sample_rows = {0,
+                                            std::min(rows - 1, 63),
+                                            std::min(rows - 1, 64),
+                                            std::min(rows - 1, 127),
+                                            std::min(rows - 1, 128),
+                                            std::max(0, tc.valid - 1),
+                                            std::min(rows - 1, tc.valid),
+                                            rows / 2,
+                                            rows - tc.tokens,
+                                            rows - 1};
+  for (const int32_t h : {0, tc.heads - 1}) {
+    for (const int32_t row : sample_rows) {
+      const auto ref = CpuReferenceRow(
+          qkv, tc.q_bf16, tc.heads, rows, tc.tokens, tc.seq, h, row, &bool_mask,
+          uses_pos ? &pos : nullptr, tc.window,
+          tc.use_rel_bias ? &rel_host : nullptr, tc.use_rel_bias ? kRelLen : 0,
+          tc.use_sink ? &sink_host : nullptr);
+      const size_t base = (static_cast<size_t>(h) * rows + row) * kDepth;
+      float worst = 0.0f;
+      for (int32_t d = 0; d < kDepth; ++d) {
+        const float got = DecodeQ(result->out[base + d], tc.q_bf16);
+        ASSERT_TRUE(std::isfinite(got))
+            << "head=" << h << " row=" << row << " dim=" << d;
+        worst = std::max(worst, std::fabs(got - ref[d]));
+      }
+      EXPECT_LE(worst, tolerance) << "head=" << h << " row=" << row;
+    }
+  }
+}
+
+// Chunks of 128, 256 and 1024 tokens of sixteen query heads on two heads of
+// keys with blocks of 64 and of 128 rows, the bool mask and the bounds table,
+// chunks of a length that is not whole blocks, padded tails, a sliding window
+// with a relative-position bias and a sink, no mask, and a launch that splits
+// the keys.
+std::vector<LptCase> LptOrderCases() {
+  return {
+      {"h2_g16_t128_s2048_bool_fp16", 2, 16, 128, 2048, 1000, 128, 0, false,
+       false, false, false, false, false, false},
+      {"h2_g16_t256_s4096_bounds_bf16_rows128", 2, 16, 256, 4096, 3000, 256, 0,
+       true, false, true, false, false, true, false},
+      {"h2_g16_t256_s4096_bounds_bf16_rows64", 2, 16, 256, 4096, 3000, 256, 0,
+       true, false, true, false, false, false, false},
+      {"h2_g16_t1024_s4096_bool_fp16_rows128", 2, 16, 1024, 4096, 2048, 1024, 0,
+       false, false, false, false, false, true, false},
+      {"h2_g16_t1024_s4096_bounds_bf16_padded_rows128", 2, 16, 1024, 4096, 3072,
+       777, 0, true, false, true, false, false, true, false},
+      {"h2_g16_t1024_s4096_bounds_fp16_padded_rows64", 2, 16, 1024, 4096, 3072,
+       777, 0, false, false, true, false, false, false, false},
+      {"h2_g8_t100_s2048_bool_fp16_partial_block", 2, 8, 100, 2048, 500, 100, 0,
+       false, false, false, false, false, false, false},
+      {"h3_g3_t192_s2048_bool_bf16_padded", 3, 3, 192, 2048, 1700, 150, 0, true,
+       false, false, false, false, false, false},
+      {"h2_g16_t128_s16384_window_rel_sink_bool_fp16", 2, 16, 128, 16384, 9000,
+       100, 1024, false, false, false, true, true, false, false},
+      {"h2_g16_t128_s16384_window_rel_sink_bounds_bf16", 2, 16, 128, 16384,
+       9000, 100, 1024, true, false, true, true, true, false, false},
+      {"h1_g2_t128_s1024_no_mask_fp16", 1, 2, 128, 1024, 0, 128, 0, false, true,
+       false, false, false, false, false},
+      {"h2_g16_t128_s16384_bounds_bf16_split_k", 2, 16, 128, 16384, 4096, 97, 0,
+       true, false, true, false, false, false, true},
+  };
+}
+
+// The median time in microseconds of `launch`, which launches on `stream`:
+// one launch captured in a CUDA graph, nine samples of five replays.
+template <typename Launch>
+void MedianGraphMicros(cudaStream_t stream, const Launch& launch,
+                       double* micros) {
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(launch(), cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  const cudaError_t captured = launch();
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_EQ(captured, cudaSuccess);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  constexpr int kSamples = 9;
+  constexpr int kReplays = 5;
+  std::vector<double> samples;
+  for (int i = 0; i < kSamples; ++i) {
+    ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+    for (int replay = 0; replay < kReplays; ++replay) {
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    }
+    ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+    samples.push_back(static_cast<double>(ms) * 1000.0 / kReplays);
+  }
+  EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  std::sort(samples.begin(), samples.end());
+  *micros = samples[samples.size() / 2];
+}
+
+struct ScopedPrefillLptOrder {
+  explicit ScopedPrefillLptOrder(int32_t enabled) {
+    LiteRtNvidiaSetPrefillBiasAttentionLptOrder(enabled);
+  }
+  ~ScopedPrefillLptOrder() { LiteRtNvidiaSetPrefillBiasAttentionLptOrder(-1); }
+  ScopedPrefillLptOrder(const ScopedPrefillLptOrder&) = delete;
+  ScopedPrefillLptOrder& operator=(const ScopedPrefillLptOrder&) = delete;
+};
+
+// A launch that starts the last block of every mask period first leaves the
+// bits of one that starts the blocks in ascending order, in the output and,
+// where the launch splits the keys, in the whole workspace.
+TEST(PrefillBoundedAttentionTest, LptOrderMatchesAscendingBitForBit) {
+  if (!HasCapableGpu()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  // The cases of LptOrderCases, and more heads and more query heads on a head
+  // of keys: one head and one group, eight heads, three and eight groups,
+  // blocks of 128 rows with a window, a mask period of one block and one
+  // shorter than a block, and chunks without a mask in whole blocks.
+  std::vector<LptCase> cases = LptOrderCases();
+  const LptCase more[] = {
+      {"h1_g1_t1024_s2048_bool_fp16", 1, 1, 1024, 2048, 512, 1024, 0, false,
+       false, false, false, false, false, false},
+      {"h8_g2_t256_s1024_bounds_bf16_padded", 8, 2, 256, 1024, 700, 201, 0,
+       true, false, true, false, false, false, false},
+      {"h3_g8_t128_s2048_bool_bf16", 3, 8, 128, 2048, 1500, 128, 0, true, false,
+       false, false, false, false, false},
+      {"h1_g8_t512_s4096_window_bounds_fp16_rows128", 1, 8, 512, 4096, 3000,
+       500, 700, false, false, true, false, false, true, false},
+      {"h2_g3_t64_s1024_bool_fp16", 2, 3, 64, 1024, 900, 64, 0, false, false,
+       false, false, false, false, false},
+      {"h2_g16_t32_s1024_bounds_bf16", 2, 16, 32, 1024, 400, 32, 0, true, false,
+       true, false, false, false, false},
+      {"h2_g16_t256_s2048_no_mask_bf16_rows128", 2, 16, 256, 2048, 0, 256, 0,
+       true, true, false, false, false, true, false},
+      {"h3_g2_t192_s1024_no_mask_window_sink_fp16", 3, 2, 192, 1024, 600, 192,
+       300, false, true, false, false, true, false, false},
+  };
+  cases.insert(cases.end(), std::begin(more), std::end(more));
+  for (const LptCase& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    LptLaunch lpt, ascending;
+    {
+      const ScopedPrefillLptOrder on(1);
+      ASSERT_NO_FATAL_FAILURE(LaunchLptCase(tc, &lpt));
+    }
+    {
+      const ScopedPrefillLptOrder off(0);
+      ASSERT_NO_FATAL_FAILURE(LaunchLptCase(tc, &ascending));
+    }
+    ASSERT_EQ(lpt.out.size(), ascending.out.size());
+    EXPECT_EQ(std::memcmp(lpt.out.data(), ascending.out.data(),
+                          lpt.out.size() * sizeof(uint16_t)),
+              0);
+    ASSERT_EQ(lpt.workspace.size(), ascending.workspace.size());
+    if (!lpt.workspace.empty()) {
+      EXPECT_EQ(std::memcmp(lpt.workspace.data(), ascending.workspace.data(),
+                            lpt.workspace.size()),
+                0);
+    }
+  }
+}
+
+// Times the launches of the chunks of a prompt under a causal mask, with the
+// blocks in ascending order and with the last block of every mask period
+// first: 1024 tokens for each of sixteen query heads on each of two heads of
+// keys, at position p0 of a cache of `seq` keys, where token t sees keys
+// [0, p0 + t]. With blocks of 128 and of 64 rows, and with the bool mask (and
+// positions that bound the keys of a token) and the bounds table.
+TEST(PrefillBoundedAttentionTest, DISABLED_BenchmarkLptOrder) {
+  if (!HasCapableGpu()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer.";
+  }
+  ScopedPrefillSettings scoped;
+  LiteRtNvidiaSetPrefillBiasAttentionSplitK(0);
+  constexpr int32_t kHeads = 2;
+  constexpr int32_t kGroup = 16;
+  constexpr int32_t kTokens = 1024;
+  constexpr int32_t kRows = kGroup * kTokens;
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  for (const int32_t seq : {2048, 65536}) {
+    const size_t q_bytes =
+        static_cast<size_t>(kHeads) * kRows * kDepth * sizeof(uint16_t);
+    const size_t kv_bytes =
+        static_cast<size_t>(kHeads) * seq * kDepth * sizeof(uint16_t);
+    std::vector<uint8_t> mask(static_cast<size_t>(kTokens) * seq);
+    std::vector<int32_t> bounds((static_cast<size_t>(kTokens) + 1) * 2, 0);
+    std::vector<int32_t> pos(kTokens, 0);
+    auto d_q = AllocateCuda(q_bytes);
+    auto d_k = AllocateCuda(kv_bytes);
+    auto d_v = AllocateCuda(kv_bytes);
+    auto d_out = AllocateCuda(q_bytes);
+    auto d_mask = AllocateCuda(mask.size());
+    auto d_bounds = AllocateCuda(bounds.size() * sizeof(int32_t));
+    auto d_pos = AllocateCuda(pos.size() * sizeof(int32_t));
+    ASSERT_TRUE(d_q && d_k && d_v && d_out && d_mask && d_bounds && d_pos);
+    ASSERT_EQ(cudaMemset(d_q.get(), 0x30, q_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_k.get(), 0x30, kv_bytes), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_v.get(), 0x30, kv_bytes), cudaSuccess);
+    // Positions that bound the keys of token t to [0, p0 + t].
+    LiteRtNvidiaPrefillBiasParams bounded = {};
+    bounded.pos = static_cast<const int32_t*>(d_pos.get());
+    bounded.window = seq;
+
+    for (const int32_t p0 : {0, 1024, 2048, 4096, 8192, 16384, 32768, 63488}) {
+      // A prompt leaves the last chunk of the cache free.
+      if (p0 >= seq - kTokens) continue;
+      std::fill(mask.begin(), mask.end(), 0);
+      for (int32_t t = 0; t < kTokens; ++t) {
+        const int32_t hi = p0 + t + 1;
+        std::fill_n(mask.begin() + static_cast<size_t>(t) * seq, hi, 1);
+        bounds[static_cast<size_t>(t) * 2] = 0;
+        bounds[static_cast<size_t>(t) * 2 + 1] = hi;
+        pos[t] = p0 + t;
+      }
+      litert::nvidia::PackMaskBoundsFallbackPtr(
+          0, bounds.data() + static_cast<size_t>(kTokens) * 2);
+      ASSERT_EQ(cudaMemcpy(d_mask.get(), mask.data(), mask.size(),
+                           cudaMemcpyHostToDevice),
+                cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_bounds.get(), bounds.data(),
+                     bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
+          cudaSuccess);
+      ASSERT_EQ(
+          cudaMemcpy(d_pos.get(), pos.data(), pos.size() * sizeof(int32_t),
+                     cudaMemcpyHostToDevice),
+          cudaSuccess);
+      for (const bool wide : {true, false}) {
+        for (const bool use_bounds : {true, false}) {
+          LiteRtNvidiaSetPrefillBiasAttention128Row(wide ? 1 : 0);
+          const auto launch = [&]() {
+            if (use_bounds) {
+              return LiteRtNvidiaLaunchPrefillBiasAttentionBounds(
+                  d_q.get(), /*q_bf16=*/true, d_k.get(), d_v.get(),
+                  static_cast<const int32_t*>(d_bounds.get()), kTokens, kHeads,
+                  kRows, seq, kDepth, kFill, /*bias=*/nullptr, d_out.get(),
+                  stream, /*workspace=*/nullptr);
+            }
+            return LiteRtNvidiaLaunchPrefillBiasAttention(
+                d_q.get(), /*q_bf16=*/true, d_k.get(), d_v.get(),
+                static_cast<const bool*>(d_mask.get()), kTokens, kHeads, kRows,
+                seq, kDepth, kFill, &bounded, d_out.get(), stream,
+                /*workspace=*/nullptr);
+          };
+          // The graph of a launch holds its grid, so each order is captured
+          // anew.
+          double ascending_us = 0.0;
+          double lpt_us = 0.0;
+          {
+            const ScopedPrefillLptOrder off(0);
+            ASSERT_NO_FATAL_FAILURE(
+                MedianGraphMicros(stream, launch, &ascending_us));
+          }
+          {
+            const ScopedPrefillLptOrder on(1);
+            ASSERT_NO_FATAL_FAILURE(MedianGraphMicros(stream, launch, &lpt_us));
+          }
+          std::printf(
+              "[prefill_lpt_order] heads=%d group=%d tokens=%d seq=%6d p0=%5d "
+              "rows=%3d mask=%-6s  ascending %10.2f us  lpt %10.2f us  "
+              "lpt/ascending %.3f\n",
+              kHeads, kGroup, kTokens, seq, p0, wide ? 128 : 64,
+              use_bounds ? "bounds" : "bool", ascending_us, lpt_us,
+              lpt_us / ascending_us);
+          std::fflush(stdout);
+        }
+      }
+    }
+  }
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 

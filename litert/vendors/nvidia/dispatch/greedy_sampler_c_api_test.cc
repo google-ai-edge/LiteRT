@@ -38,6 +38,8 @@
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/dispatch/page_lock_test_answers.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
@@ -516,6 +518,35 @@ TEST_F(GreedySamplerCApiTest, WaitsForProducerEventAndPropagatesWaitFailure) {
   EXPECT_EQ(id, 2);
 }
 
+// "0" makes the host result pageable memory, as it is where the driver gives
+// out no page-locked memory for it, memory the device maps included; null
+// leaves it page-locked.
+class ScopedPinnedUploadBuffers {
+ public:
+  explicit ScopedPinnedUploadBuffers(const char* mode) {
+    if (const char* previous = std::getenv(kName)) previous_ = previous;
+    if (mode != nullptr) {
+      setenv(kName, mode, 1);
+    } else {
+      unsetenv(kName);
+    }
+  }
+  ~ScopedPinnedUploadBuffers() {
+    if (previous_) {
+      setenv(kName, previous_->c_str(), 1);
+    } else {
+      unsetenv(kName);
+    }
+  }
+  ScopedPinnedUploadBuffers(const ScopedPinnedUploadBuffers&) = delete;
+  ScopedPinnedUploadBuffers& operator=(const ScopedPinnedUploadBuffers&) =
+      delete;
+
+ private:
+  static constexpr char kName[] = "LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS";
+  std::optional<std::string> previous_;
+};
+
 class ScopedZeroCopyUpload {
  public:
   explicit ScopedZeroCopyUpload(const char* mode) {
@@ -576,6 +607,8 @@ void DestroyAndCheckCounts(Sampler& sampler, unsigned long long calls,
 }
 
 TEST_F(GreedySamplerCApiTest, ZeroCopyMatchesCopiesAcrossResultBufferGrowth) {
+  // The mapped results below are page-locked memory.
+  ScopedPinnedUploadBuffers page_locked(nullptr);
   constexpr struct {
     int rows;
     int vocab;
@@ -617,6 +650,8 @@ TEST_F(GreedySamplerCApiTest, ZeroCopyMatchesCopiesAcrossResultBufferGrowth) {
 }
 
 TEST_F(GreedySamplerCApiTest, ZeroCopySwitchRespectsExistingResultBuffers) {
+  // The mapped results below are page-locked memory.
+  ScopedPinnedUploadBuffers page_locked(nullptr);
   SetLogits({-4, 7, 2, 7}, 1, /*fp16=*/false);
   ASSERT_FALSE(HasFatalFailure());
   const auto check = [&](const Sampler& sampler, const char* mode) {
@@ -652,6 +687,198 @@ TEST_F(GreedySamplerCApiTest, RepeatedlyCreatesAndDestroysZeroCopySamplers) {
   }
   EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
+// Samples with the zero-copy upload as `mode` says and a host result that is
+// allocated, when the call allocates one, as `pinned` says.
+LiteRtStatus SampleWith(const Sampler& sampler, const char* mode,
+                        const char* pinned, LiteRtTensorBuffer logits, int rows,
+                        int vocab, int32_t* ids) {
+  ScopedPinnedUploadBuffers buffers(pinned);
+  return SampleWithMode(sampler, mode, logits, rows, vocab, ids);
+}
+
+// DestroyAndCheckCounts, and whether the sampler said that its host result
+// was pageable memory with no device address.
+void DestroyAndCheckKind(Sampler& sampler, unsigned long long calls,
+                         unsigned long long zero_copy, bool pageable) {
+  testing::internal::CaptureStderr();
+  sampler.reset();
+  const std::string log = testing::internal::GetCapturedStderr();
+  std::fputs(log.c_str(), stderr);
+  constexpr char kPrefix[] = "NVIDIA CUDA greedy sampler completed ";
+  const size_t pos = log.find(kPrefix);
+  ASSERT_NE(pos, std::string::npos) << log;
+  unsigned long long actual_calls, actual_zero_copy;
+  const int parsed = std::sscanf(
+      log.c_str() + pos + sizeof(kPrefix) - 1,
+      "%llu calls (0 from the invocation's own argmax), %llu zero-copy",
+      &actual_calls, &actual_zero_copy);
+  ASSERT_EQ(parsed, 2) << log;
+  EXPECT_EQ(actual_calls, calls);
+  EXPECT_EQ(actual_zero_copy, zero_copy);
+  EXPECT_EQ(log.find("the host result is pageable memory", pos) !=
+                std::string::npos,
+            pageable)
+      << log;
+}
+
+// A host result in pageable memory holds the ids a page-locked one holds,
+// across the growth of the result buffer. It is pageable also where the
+// zero-copy upload would have it be host memory the device maps, which is
+// page-locked as well: the ids are then copied to it.
+TEST_F(GreedySamplerCApiTest, PageableResultMatchesPageLockedAcrossGrowth) {
+  constexpr struct {
+    int rows;
+    int vocab;
+  } kShapes[] = {{1, 262144}, {4, 262144}, {1, 262144}, {4097, 8}, {1, 262144}};
+  for (bool fp16 : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "fp16=" << fp16);
+    auto locked = NewSampler("0");
+    auto pageable = NewSampler("1");
+    int step = 0;
+    for (auto [rows, vocab] : kShapes) {
+      ++step;
+      SCOPED_TRACE(testing::Message() << "step=" << step << " rows=" << rows);
+      std::vector<float> values(rows * vocab, -4.0f);
+      std::vector<int32_t> expected(rows);
+      for (int row = 0; row < rows; ++row) {
+        expected[row] = 1 + (step + row) % (vocab - 2);
+        values[row * vocab + expected[row]] = 9.0f;
+        values[row * vocab + vocab - 1] = 9.0f;
+      }
+      SetLogits(values, rows, fp16);
+      ASSERT_FALSE(HasFatalFailure());
+
+      std::vector<int32_t> locked_ids(rows, -1), pageable_ids(rows, -1);
+      ASSERT_EQ(SampleWith(locked, "0", nullptr, logits_.handle(), rows, vocab,
+                           locked_ids.data()),
+                kLiteRtStatusOk);
+      ASSERT_EQ(SampleWith(pageable, "1", "0", logits_.handle(), rows, vocab,
+                           pageable_ids.data()),
+                kLiteRtStatusOk);
+      EXPECT_EQ(locked_ids, expected);
+      EXPECT_EQ(pageable_ids, locked_ids);
+    }
+    DestroyAndCheckKind(locked, /*calls=*/5, /*zero_copy=*/0,
+                        /*pageable=*/false);
+    DestroyAndCheckKind(pageable, /*calls=*/5, /*zero_copy=*/0,
+                        /*pageable=*/true);
+  }
+}
+
+// A result buffer that grows is replaced by one of the kind the driver gives
+// then, and each is freed as the kind it is: host memory the device maps,
+// pageable memory, mapped memory again, and the other way around.
+TEST_F(GreedySamplerCApiTest, ResultChangesKindOfHostMemoryAsItGrows) {
+  constexpr int kVocab = 64;
+  constexpr int kRows[] = {1, 4, 16};
+  for (const bool pageable_first : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "pageable_first=" << pageable_first);
+    auto sampler = NewSampler("1");
+    bool pageable = pageable_first;
+    for (const int rows : kRows) {
+      SCOPED_TRACE(testing::Message() << "rows=" << rows);
+      std::vector<float> values(rows * kVocab, -4.0f);
+      std::vector<int32_t> expected(rows);
+      for (int row = 0; row < rows; ++row) {
+        expected[row] = (3 * rows + row) % kVocab;
+        values[row * kVocab + expected[row]] = 9.0f;
+      }
+      SetLogits(values, rows, /*fp16=*/false);
+      ASSERT_FALSE(HasFatalFailure());
+      std::vector<int32_t> ids(rows, -1);
+      ASSERT_EQ(SampleWith(sampler, "1", pageable ? "0" : nullptr,
+                           logits_.handle(), rows, kVocab, ids.data()),
+                kLiteRtStatusOk);
+      EXPECT_EQ(ids, expected);
+      pageable = !pageable;
+    }
+    // The mapped results were written in place; the last one tells the kind.
+    DestroyAndCheckKind(sampler, /*calls=*/3,
+                        /*zero_copy=*/pageable_first ? 1 : 2,
+                        /*pageable=*/pageable_first);
+  }
+}
+
+// A driver that refuses page-locked memory for the host result, with either
+// status a refusal comes with: the result is pageable memory and holds the
+// right ids, the error of the refusal is not left behind, and the driver is
+// not asked again, not for a larger result and not for another sampler's,
+// which would have been host memory the device maps.
+TEST_F(GreedySamplerCApiTest, PageLockRefusalLeavesTheHostResultPageable) {
+  constexpr int kVocab = 64;
+  ScopedPinnedUploadBuffers page_locked("1");
+  for (const int status :
+       {kCudaErrorMemoryAllocation, kCudaErrorAlreadyMapped}) {
+    SCOPED_TRACE(testing::Message() << "status=" << status);
+    ScopedPageLockAnswers driver(status);
+    auto sampler = NewSampler("0");
+    std::vector<int32_t> expected;
+    for (const int rows : {1, 4}) {
+      SCOPED_TRACE(testing::Message() << "rows=" << rows);
+      std::vector<float> values(rows * kVocab, -4.0f);
+      expected.assign(rows, 0);
+      for (int row = 0; row < rows; ++row) {
+        expected[row] = (5 * rows + row) % kVocab;
+        values[row * kVocab + expected[row]] = 9.0f;
+      }
+      SetLogits(values, rows, /*fp16=*/false);
+      ASSERT_FALSE(HasFatalFailure());
+      std::vector<int32_t> ids(rows, -1);
+      ASSERT_EQ(SampleWithMode(sampler, "0", logits_.handle(), rows, kVocab,
+                               ids.data()),
+                kLiteRtStatusOk);
+      EXPECT_EQ(ids, expected);
+    }
+    // The refusal left its error behind, and the sampler took it away.
+    EXPECT_TRUE(driver.left_error());
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    // Asked once, for the first result: the larger one is pageable unasked.
+    EXPECT_EQ(driver.requests(), 1);
+    EXPECT_TRUE(PinnedUploadBuffersRefused().load());
+
+    auto mapped = NewSampler("1");
+    std::vector<int32_t> ids(4, -1);
+    ASSERT_EQ(SampleWithMode(mapped, "1", logits_.handle(), 4, kVocab,
+                             ids.data()),
+              kLiteRtStatusOk);
+    EXPECT_EQ(ids, expected);
+    EXPECT_EQ(driver.requests(), 1);
+    DestroyAndCheckKind(sampler, /*calls=*/2, /*zero_copy=*/0,
+                        /*pageable=*/true);
+    DestroyAndCheckKind(mapped, /*calls=*/1, /*zero_copy=*/0,
+                        /*pageable=*/true);
+  }
+}
+
+// Any other error of cudaMallocHost fails the call and is not taken for a
+// refusal: nothing is remembered, and the call after it asks the driver, is
+// given page-locked memory and succeeds.
+TEST_F(GreedySamplerCApiTest,
+       AnotherPageLockErrorFailsTheCallAndIsNotRemembered) {
+  ScopedPinnedUploadBuffers page_locked("1");
+  SetLogits({-4, 7, 2, 7}, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  ScopedPageLockAnswers driver(static_cast<int>(cudaErrorInvalidValue));
+  auto sampler = NewSampler("0");
+  int32_t id = -1;
+  EXPECT_EQ(SampleWithMode(sampler, "0", logits_.handle(), 1, 4, &id),
+            kLiteRtStatusErrorRuntimeFailure);
+  EXPECT_EQ(driver.requests(), 1);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  // The error the failing call left behind is this test's to take away.
+  static_cast<void>(cudaGetLastError());
+
+  driver.AskTheDriver();
+  ASSERT_EQ(SampleWithMode(sampler, "0", logits_.handle(), 1, 4, &id),
+            kLiteRtStatusOk);
+  EXPECT_EQ(id, 1);
+  EXPECT_EQ(driver.requests(), 1);
+  EXPECT_EQ(driver.driver_failures(), 0);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  DestroyAndCheckKind(sampler, /*calls=*/1, /*zero_copy=*/0,
+                      /*pageable=*/false);
 }
 
 }  // namespace

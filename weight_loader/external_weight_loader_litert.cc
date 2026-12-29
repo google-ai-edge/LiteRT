@@ -28,6 +28,7 @@
 #include <windows.h>
 #endif  // !defined(_WIN32)
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -1034,6 +1035,18 @@ class LiteRtWeightLoader : public WeightLoader {
         }
       }
     }
+    // Resolved once, here, and never changed: GetExternalWeightFileRange()
+    // hands out pointers into these strings, from any thread.
+    for (const auto& [group_id, group_path] : group_paths_) {
+      if (group_path.empty()) {
+        continue;  // A group without a name is not a file.
+      }
+      auto file_path =
+          ResolveGroupPath(group_id, group_paths_, model_directory_);
+      if (file_path.HasValue()) {
+        group_file_paths_.emplace(group_id, std::move(*file_path));
+      }
+    }
   }
 
   ~LiteRtWeightLoader() override {
@@ -1125,6 +1138,75 @@ class LiteRtWeightLoader : public WeightLoader {
       uint32_t external_buffer_id) override {
     return ToLiteRtStatus(ReleaseExternalWeightByBufferImpl(external_buffer_id),
                           "ReleaseExternalWeightByBuffer");
+  }
+
+  // Reads only what the constructor set up and nothing that the methods above
+  // change, so that it is safe on any thread. In particular it does not go
+  // through ResolveWeightSource(), which maps the whole file on Windows.
+  LiteRtStatus GetExternalWeightFileRange(uint32_t external_buffer_id,
+                                          WeightFileRange* range) override {
+    if (range == nullptr || range->struct_size < sizeof(range->struct_size)) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    const auto entry_it = entries_.find(external_buffer_id);
+    if (entry_it == entries_.end()) {
+      return kLiteRtStatusErrorNotFound;
+    }
+#if defined(__EMSCRIPTEN__)
+    // There are no files to read from on the web.
+    return kLiteRtStatusErrorUnsupported;
+#else
+    const LiteRtWeightInfo& info = infos_[entry_it->second.info_index];
+    const auto path_it = group_paths_.find(info.group_id);
+    if (path_it != group_paths_.end() && weight_in_memory_map_ != nullptr &&
+        weight_in_memory_map_->find(path_it->second) !=
+            weight_in_memory_map_->end()) {
+      return kLiteRtStatusErrorUnsupported;  // The group is in host memory.
+    }
+
+    WeightFileRange found;
+    const auto section_it = scoped_weight_source_
+                                ? group_sections_.find(info.group_id)
+                                : group_sections_.end();
+    if (section_it != group_sections_.end()) {
+      if (!scoped_weight_source_->file.IsValid()) {
+        return kLiteRtStatusErrorUnsupported;
+      }
+      const litert::ScopedWeightSection& section = section_it->second;
+      if (info.offset > section.length ||
+          info.length > section.length - info.offset ||
+          section.offset > std::numeric_limits<uint64_t>::max() - info.offset) {
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+#if defined(_WIN32)
+      found.os_file_handle = scoped_weight_source_->file.file();
+#else
+      found.fd = scoped_weight_source_->file.file();
+#endif  // defined(_WIN32)
+      found.offset = section.offset + info.offset;
+    } else {
+      const auto file_path_it = group_file_paths_.find(info.group_id);
+      if (file_path_it == group_file_paths_.end() ||
+          file_path_it->second.empty()) {
+        return kLiteRtStatusErrorUnsupported;  // The group names no file.
+      }
+      found.path = file_path_it->second.c_str();
+      found.offset = info.offset;
+    }
+    found.length = info.length;
+    // The end of the range is an offset in the file too: it must not wrap.
+    // The offset and the length of a buffer are whatever the model says.
+    if (found.offset > std::numeric_limits<uint64_t>::max() - found.length) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+
+    // Fill only what the caller's struct holds, and leave its size as it is.
+    const uint32_t caller_size = range->struct_size;
+    std::memcpy(static_cast<void*>(range), &found,
+                std::min<size_t>(caller_size, sizeof(WeightFileRange)));
+    range->struct_size = caller_size;
+    return kLiteRtStatusOk;
+#endif  // defined(__EMSCRIPTEN__)
   }
 
  private:
@@ -1510,6 +1592,9 @@ class LiteRtWeightLoader : public WeightLoader {
   absl::flat_hash_map<uint32_t, Entry> entries_;
   absl::flat_hash_map<uint32_t, uint32_t> canonical_external_buffer_ids_;
   absl::flat_hash_map<uint32_t, std::string> group_paths_;
+  // The file of each group that is read by path: its name joined with the
+  // model directory. Filled by the constructor and immutable afterwards.
+  absl::flat_hash_map<uint32_t, std::string> group_file_paths_;
   std::unique_ptr<litert::ScopedWeightSource> scoped_weight_source_;
 #if defined(_WIN32)
   std::unique_ptr<void, decltype(&UnmapViewOfFile)> scoped_file_view_{
