@@ -2684,6 +2684,7 @@ cc_library(
         "//litert/test/generators:tfl_moe",
         "//tensor:datatypes",
         "//tflite/types:half",
+        "@com_google_absl//absl/flags:flag",
     ],
 )
 

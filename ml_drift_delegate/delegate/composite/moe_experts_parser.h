@@ -15,9 +15,11 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_MOE_EXPERTS_PARSER_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_COMPOSITE_MOE_EXPERTS_PARSER_H_
 
+#include <cstdint>
 #include <optional>
 
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
@@ -57,6 +59,12 @@ struct MoeExpertsAttributes {
   float gate_softcap = 0.0f;
   float up_softcap = 0.0f;
   float weight_zero_point = 0.0f;
+  // Non-shared quantized weights borrow the packed TFLite constant buffers
+  // until GPU model construction. Shared weights remain graph inputs instead.
+  using LocalWeights = std::optional<absl::Span<const int8_t>>;
+  LocalWeights ff_gate_weight;
+  LocalWeights ff1_weight;
+  LocalWeights linear_weight;
   // Per-expert (blockwise) weight scales, shaped
   // [out_channels, experts, 1, blocks_per_row]. When a scale tensor is shared
   // across subgraphs it is converted to the GPU scale layout once by

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "litert/ats/compile_fixture.h"
 #include "litert/ats/configure.h"
 #include "litert/ats/inference_fixture.h"
@@ -37,6 +38,14 @@ void RegisterTflMoeImpl(const AtsConf& options, size_t& test_id, size_t iters,
       Fixture, TflMoe, TypeList<float, tflite::half>,
       TypeList<float, tflite::half, int8_t, litert::tensor::int4_t>,
       TypeList<std::true_type>>(iters, test_id, options, cap, "CompositeOp");
+  // GraphFloat32 packs non-shared quantized weights separately from the
+  // shared-weight path. Exercise both against the same reference graphs.
+  if (options.IsGpu() && !absl::GetFlag(FLAGS_gpu_use_ir_model)) {
+    RegisterCombinations<Fixture, TflMoe, TypeList<float, tflite::half>,
+                         TypeList<int8_t, litert::tensor::int4_t>,
+                         TypeList<std::false_type>>(iters, test_id, options, cap,
+                                                    "CompositeOp");
+  }
 }
 
 }  // namespace

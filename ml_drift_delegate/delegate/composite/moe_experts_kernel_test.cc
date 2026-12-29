@@ -24,6 +24,7 @@
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "flatbuffers/buffer.h"  // from @flatbuffers
@@ -34,6 +35,7 @@
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_generated.h"  // from @ml_drift
+#include "ml_drift/common/gpu_model_util.h"  // from @ml_drift
 #include "ml_drift/common/ir_model.h"  // from @ml_drift
 #include "ml_drift/common/kernel_info.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
@@ -46,7 +48,14 @@
 #include "ml_drift/common/types.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/ir/moe_experts_parser.h"
+#include "ml_drift_delegate/delegate/composite/litert_op_selector.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
+#include "ml_drift_delegate/tflite/convert/convert_testing_utils.h"
+#include "ml_drift_delegate/tflite/object_reader.h"
+#include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
+#include "tflite/builtin_ops.h"
+#include "tflite/c/common.h"
+#include "tflite/interpreter.h"
 
 namespace litert::ml_drift {
 namespace {
@@ -409,6 +418,182 @@ TEST(MoeExpertsKernelTest,
   }
   EXPECT_TRUE(saw_inv_remap);
   EXPECT_TRUE(saw_packed_combine);
+}
+
+// Exercise the GraphFloat32 parser, not just the kernel with synthetic handles.
+// Quantized projections use one signed value each: gate = -1, up = 0, down = 1.
+void CheckExpertWeights(TfLiteType type, int bytes, int blocks, uint8_t one,
+                        const std::vector<uint8_t>& expected_local_weights,
+                        const TensorIndexToBufferIdMap& shared_buffers = {},
+                        bool missing_gate_data = false) {
+  using ::testing::HasSubstr;
+  using ::testing::status::StatusIs;
+
+  const bool quantized = type != kTfLiteFloat32;
+  const std::vector<uint8_t> gate(bytes, quantized ? 0xff : 0);
+  const std::vector<uint8_t> up(bytes, 0), down(bytes, one);
+  const std::vector<uint8_t> scales(64 * 8 * blocks * sizeof(float), 0);
+  const std::vector<uint8_t> expert_scale(8 * sizeof(float), 0);
+  ir::SingleOpInterpreterBuilder builder(kTfLiteBuiltinCustom);
+  builder.SetCustomName("moe");
+  builder.AddInput(kTfLiteFloat32, {1, 4, 64});
+  builder.AddInput(kTfLiteFloat32, {1, 4, 2});
+  builder.AddInput(kTfLiteInt32, {1, 4, 2});
+  for (const auto* weights : {&gate, &up, &down}) {
+    builder.AddConstInput(type, {64, 8, 1, 64}, *weights);
+    if (quantized) {
+      builder.AddConstInput(kTfLiteFloat32, {64, 8, 1, blocks}, scales);
+    }
+  }
+  builder.AddConstInput(kTfLiteFloat32, {1, 1, 1, 8}, expert_scale);
+  builder.AddOutput(kTfLiteFloat32, {1, 4, 64});
+  auto interpreter = builder.Build();
+  auto* context = interpreter->primary_subgraph().context();
+  const auto& [node, registration] = *interpreter->node_and_registration(0);
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  SharedConstTensorsMap shared;
+  ObjectReader reader(&graph, context, &node, &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      shared_buffers.empty() ? nullptr : &shared_buffers,
+                      /*tensor_to_external_buffer_id_map=*/nullptr, &shared);
+  if (missing_gate_data) {
+    // The tensor still declares its original byte count but has no host data.
+    reader.GetInputTensor(3)->data.raw = nullptr;
+  }
+  MoeExpertsOperationParser parser;
+  ASSERT_OK(parser.IsSupported(context, &node, &registration));
+  parser.Parse(&node, &registration, &graph, &reader);
+  ASSERT_THAT(shared, ::testing::SizeIs(shared_buffers.size()));
+  EXPECT_THAT(graph.inputs(), ::testing::SizeIs(3 + shared.size()));
+  // Supply the packed shapes that SharedMemoryManager exposes to the kernel.
+  for (const auto& [id, tensor] : shared) {
+    ASSERT_EQ(shared_buffers.count(tensor.tflite_tensor_id), 1);
+    auto& ref = graph.GetValue(id)->tensor;
+    if (ref.type == ::ml_drift::DataType::kFloat32) {
+      ref.shape = ::ml_drift::BHWC(1, 8, 64 / 4, 4 * blocks);
+    } else {
+      ref.type = ::ml_drift::DataType::kUint8;
+      ref.shape = ::ml_drift::BHWC(1, 1, 1, bytes);
+    }
+  }
+
+  ::ml_drift::GpuInfo gpu_info;
+  ::ml_drift::GetGpuInfoFromDeviceDescription(
+      "Apple M4 Pro", ::ml_drift::GpuApi::kMetal, &gpu_info);
+  gpu_info.metal_info.max_work_group_size_x = 1024;
+  gpu_info.metal_info.max_work_group_size_y = 1024;
+  gpu_info.metal_info.max_work_group_size_z = 1024;
+  gpu_info.metal_info.buffer_max_size = 256 * 1024 * 1024;
+  ::ml_drift::CreateGpuModelInfo info;
+  info.precision = ::ml_drift::CalculationsPrecision::kF32;
+  info.storage_type = ::ml_drift::TensorStorageType::kBuffer;
+  LiteRtOpSelector selector(&info, &gpu_info);
+  ::ml_drift::GpuModel model;
+  const absl::Status status =
+      ::ml_drift::GraphToGpuModel(graph, info, gpu_info, &model, &selector);
+  if (missing_gate_data) {
+    EXPECT_THAT(status, StatusIs(absl::StatusCode::kInvalidArgument,
+                                 HasSubstr("Missing or truncated")));
+    return;
+  }
+  ASSERT_OK(status);
+  EXPECT_THAT(model.input_ids_and_refs, ::testing::SizeIs(3 + shared.size()));
+  std::vector<::ml_drift::ValueId> consumed;
+  for (const auto& op : model.nodes) {
+    consumed.insert(consumed.end(), op.inputs.begin(), op.inputs.end());
+  }
+  for (const auto& [id, tensor] : shared) {
+    EXPECT_THAT(consumed, ::testing::Contains(id));
+  }
+  std::vector<uint8_t> packed;
+  for (const auto& [id, desc] : model.const_tensors) {
+    if (desc.GetDataType() == ::ml_drift::DataType::kUint8 &&
+        desc.GetData().size() == static_cast<size_t>(bytes)) {
+      EXPECT_THAT(consumed, ::testing::Contains(id));
+      packed.push_back(desc.GetData().front());
+      EXPECT_THAT(desc.GetData(), ::testing::Each(desc.GetData().front()));
+    }
+  }
+  EXPECT_THAT(packed,
+              ::testing::UnorderedElementsAreArray(expected_local_weights));
+}
+
+TEST(MoeExpertsKernelTest, FloatWeightsUseSevenInputLayoutOnMetal) {
+  CheckExpertWeights(kTfLiteFloat32, 64 * 8 * 64 * sizeof(float), /*blocks=*/0,
+                     /*one=*/0, /*expected_local_weights=*/{});
+}
+
+TEST(MoeExpertsKernelTest, RejectsMissingNonSharedGateWeights) {
+  CheckExpertWeights(kTfLiteInt8, 64 * 8 * 64, /*blocks=*/1, /*one=*/0x01,
+                     /*expected_local_weights=*/{}, /*shared_buffers=*/{},
+                     /*missing_gate_data=*/true);
+}
+
+TEST(MoeExpertsKernelTest, RejectsOversizedPaddedWeightsBeforeReadingData) {
+  using ::testing::HasSubstr;
+  using ::testing::status::StatusIs;
+
+  ::ml_drift::GpuModelBuilder builder(MakeTestGpuInfo(), {});
+  MoeExpertsAttributes attr;
+  attr.weight_type = MoeExpertsAttributes::WeightType::kInt8;
+  attr.num_experts = 2;
+  attr.num_active_experts = 1;
+  // The logical count fits in int, but rounding both channels to 32768
+  // would require 2^31 elements. No weight storage should be needed here.
+  attr.model_dim = 32767;
+  attr.hidden_dim = 32767;
+  attr.ff_gate_weight.emplace();
+  attr.ff1_weight.emplace();
+  attr.linear_weight.emplace();
+  ::ml_drift::Node node{.id = 0};
+  node.operation.attributes = attr;
+  auto value = [&](int channels, ::ml_drift::DataType type) {
+    const auto handle = builder.AddTensor(1, 1, 1, channels, type);
+    return ::ml_drift::Value{.id = handle.id};
+  };
+  auto src = value(attr.model_dim, ::ml_drift::DataType::kFloat32);
+  auto routing = value(1, ::ml_drift::DataType::kFloat32);
+  auto indices = value(1, ::ml_drift::DataType::kInt32);
+  auto scale = value(attr.num_experts, ::ml_drift::DataType::kFloat32);
+  auto dst = value(attr.model_dim, ::ml_drift::DataType::kFloat32);
+  EXPECT_THAT(
+      CreateMoeExpertsFromNode(
+          {}, {&src, &routing, &indices, &scale, &scale, &scale, &scale},
+          {&dst}, node, &builder),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("padded")));
+}
+
+TEST(MoeExpertsKernelTest, NonSharedInt8ChannelwiseWeightsOnMetal) {
+  // Signed -1, 0, 1 are offset by 128 in the GPU weights layout.
+  CheckExpertWeights(kTfLiteInt8, 64 * 8 * 64, /*blocks=*/1, /*one=*/0x01,
+                     {0x7f, 0x80, 0x81});
+}
+
+TEST(MoeExpertsKernelTest, NonSharedInt4BlockwiseWeightsOnMetal) {
+  // Two signed nibbles per byte, each offset by 8 in the GPU layout.
+  CheckExpertWeights(kTfLiteInt4, 64 * 8 * 64 / 2, /*blocks=*/2, /*one=*/0x11,
+                     {0x77, 0x88, 0x99});
+}
+
+TEST(MoeExpertsKernelTest, NonSharedInt2BlockwiseWeightsOnMetal) {
+  // Four signed values per byte, each offset by 2 in the GPU layout.
+  CheckExpertWeights(kTfLiteInt2, 64 * 8 * 64 / 4, /*blocks=*/2, /*one=*/0x55,
+                     {0x55, 0xaa, 0xff});
+}
+
+TEST(MoeExpertsKernelTest, MixedSharedAndLocalInt4WeightsOnMetal) {
+  // Share the up projection and the down scale. Only the gate and down
+  // weights should be uploaded as local constants.
+  CheckExpertWeights(kTfLiteInt4, 64 * 8 * 64 / 2, /*blocks=*/2, /*one=*/0x11,
+                     {0x77, 0x99}, /*shared_buffers=*/{{5, 10}, {8, 11}});
+}
+
+TEST(MoeExpertsKernelTest, SharedInt4WeightsAndScalesStayExternalOnMetal) {
+  CheckExpertWeights(kTfLiteInt4, 64 * 8 * 64 / 2, /*blocks=*/2, /*one=*/0x11,
+                     /*expected_local_weights=*/{},
+                     /*shared_buffers=*/{{3, 10}, {4, 11}, {5, 12},
+                                         {6, 13}, {7, 14}, {8, 15}});
 }
 
 TEST(MoeExpertsKernelTest, PrefillPackedGroupsAssemblesForAppleMetal) {

@@ -26,6 +26,7 @@
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/status_macros.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_info.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model.h"  // from @ml_drift
@@ -42,12 +43,14 @@
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
+#include "ml_drift/common/task/weights_conversion.h"  // from @ml_drift
 #include "ml_drift/common/task/weights_layout.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
 #include "ml_drift/common/util.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/composite/ir/moe_experts_parser.h"
 #include "ml_drift_delegate/delegate/composite/moe_experts_parser.h"
+#include "tflite/kernels/internal/portable_tensor_utils.h"
 
 namespace litert::ml_drift {
 namespace {
@@ -485,6 +488,62 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
   return dst;
 }
 
+::ml_drift::WeightsDescription GetExpertWeightsDesc(
+    ::ml_drift::GpuModelBuilder* model_builder, const ::ml_drift::OHWI& shape,
+    MoeExpertsAttributes::WeightType weight_type,
+    ::ml_drift::DataType src_type) {
+  switch (weight_type) {
+    case MoeExpertsAttributes::WeightType::kInt2:
+      return model_builder->GetFullyConnectedInt2WeightsDesc(shape);
+    case MoeExpertsAttributes::WeightType::kInt4:
+      return model_builder->GetFullyConnectedInt4WeightsDesc(shape);
+    case MoeExpertsAttributes::WeightType::kInt8:
+      return model_builder->GetFullyConnectedInt8WeightsDesc(shape);
+    case MoeExpertsAttributes::WeightType::kFp32:
+      return model_builder->GetFullyConnectedWeightsDesc(src_type, shape);
+  }
+}
+
+// Pack one projection at a time so the unpacked INT4/INT2 scratch buffer
+// is released before processing the next projection.
+absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> UploadExpertWeights(
+    ::ml_drift::GpuModelBuilder* model_builder, const ::ml_drift::OHWI& shape,
+    MoeExpertsAttributes::WeightType weight_type, ::ml_drift::DataType src_type,
+    absl::Span<const int8_t> data) {
+  if (shape.o <= 0 || shape.h <= 0 || shape.w != 1 || shape.i <= 0) {
+    return absl::InvalidArgumentError("Invalid MoE weight dimensions.");
+  }
+  // Both quantized FC layouts pad input and output channels to groups of
+  // four. Check the padded count before choosing a layout or packing data.
+  const int64_t padded_o = ::ml_drift::AlignByN<int64_t>(shape.o, 4);
+  const int64_t padded_i = ::ml_drift::AlignByN<int64_t>(shape.i, 4);
+  if (padded_o > std::numeric_limits<int>::max() / padded_i / shape.h) {
+    return absl::InvalidArgumentError("MoE padded weight count exceeds int.");
+  }
+  const ::ml_drift::WeightsDescription desc =
+      GetExpertWeightsDesc(model_builder, shape, weight_type, src_type);
+  const int bits = ::ml_drift::SizeInBitsOf(desc.type);
+  if (bits != 2 && bits != 4 && bits != 8) {
+    return absl::InvalidArgumentError("Expected quantized MoE weights.");
+  }
+  const int elements = shape.o * shape.h * shape.i;
+  if (data.size() < (static_cast<uint64_t>(elements) * bits + 7) / 8) {
+    return absl::InvalidArgumentError("Missing or truncated MoE weights.");
+  }
+  ::ml_drift::Tensor<::ml_drift::OHWI, ::ml_drift::DataType::kInt8> weights;
+  weights.shape = shape;
+  if (bits == 8) {
+    const absl::Span<const int8_t> values = data.first(elements);
+    weights.data.assign(values.begin(), values.end());
+  } else {
+    weights.data.resize(elements);
+    tflite::tensor_utils::UnpackPackedIntToInt8(data.data(), elements, bits,
+                                                weights.data.data());
+  }
+  return model_builder->AddConstantTensor(
+      ::ml_drift::GetTensorDescriptorForWeightsLayout(weights, desc));
+}
+
 ::ml_drift::GpuModelBuilder::Weights BuildExpertWeights(
     ::ml_drift::GpuModelBuilder* model_builder,
     const ::ml_drift::GpuModelBuilder::TensorHandle& src,
@@ -495,15 +554,8 @@ absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> ScaleWithBatchIds(
     MoeExpertsAttributes::WeightType weight_type, float weight_zero_point) {
   const ::ml_drift::OHWI weights_shape(output_channels, num_experts, 1,
                                        input_channels);
-  ::ml_drift::WeightsDescription weights_desc =
-      weight_type == MoeExpertsAttributes::WeightType::kInt2
-          ? model_builder->GetFullyConnectedInt2WeightsDesc(weights_shape)
-      : weight_type == MoeExpertsAttributes::WeightType::kInt4
-          ? model_builder->GetFullyConnectedInt4WeightsDesc(weights_shape)
-      : weight_type == MoeExpertsAttributes::WeightType::kInt8
-          ? model_builder->GetFullyConnectedInt8WeightsDesc(weights_shape)
-          : model_builder->GetFullyConnectedWeightsDesc(
-                src.tensor_desc.GetDataType(), weights_shape);
+  const ::ml_drift::WeightsDescription weights_desc = GetExpertWeightsDesc(
+      model_builder, weights_shape, weight_type, src.tensor_desc.GetDataType());
 
   ::ml_drift::GpuModelBuilder::TensorHandle scale_handle;
   ::ml_drift::GpuModelBuilder::TensorHandle* scale_handle_ptr = nullptr;
@@ -856,8 +908,13 @@ absl::Status CreateMoeExpertsFromNode(
     const ::ml_drift::Node& node, ::ml_drift::GpuModelBuilder* model_builder) {
   const MoeExpertsAttributes& attr =
       std::any_cast<const MoeExpertsAttributes&>(node.operation.attributes);
+  const int local_weights = attr.ff_gate_weight.has_value() +
+                            attr.ff1_weight.has_value() +
+                            attr.linear_weight.has_value();
   const int expected_inputs =
-      attr.weight_type == MoeExpertsAttributes::WeightType::kFp32 ? 7 : 10;
+      attr.weight_type == MoeExpertsAttributes::WeightType::kFp32
+          ? 7
+          : 10 - local_weights;
   if (inputs.size() != expected_inputs || outputs.size() != 1) {
     return absl::InvalidArgumentError(
         "MoE experts operation received an unexpected input/output count.");
@@ -894,12 +951,34 @@ absl::Status CreateMoeExpertsFromNode(
     ABSL_ASSIGN_OR_RETURN(per_expert_scale,
                           model_builder->GetTensor(inputs[6]->id));
   } else {
-    ABSL_ASSIGN_OR_RETURN(gate_weight, model_builder->GetTensor(inputs[3]->id));
-    ABSL_ASSIGN_OR_RETURN(ff1_weight, model_builder->GetTensor(inputs[5]->id));
-    ABSL_ASSIGN_OR_RETURN(linear_weight,
-                          model_builder->GetTensor(inputs[7]->id));
+    // Each projection has an optional shared weight input followed by its
+    // scale input. Sharing is decided independently for each TFLite tensor.
+    int next_input = 3;
+    auto get_weight = [&](const MoeExpertsAttributes::LocalWeights& local,
+                          int out_channels, int in_channels)
+        -> absl::StatusOr<::ml_drift::GpuModelBuilder::TensorHandle> {
+      if (!local) {
+        return model_builder->GetTensor(inputs[next_input++]->id);
+      }
+      const ::ml_drift::OHWI shape(out_channels, attr.num_experts, 1,
+                                    in_channels);
+      return UploadExpertWeights(model_builder, shape, attr.weight_type,
+                                 src.tensor_desc.GetDataType(), *local);
+    };
+    ABSL_ASSIGN_OR_RETURN(
+        gate_weight,
+        get_weight(attr.ff_gate_weight, attr.hidden_dim, attr.model_dim));
+    const int gate_scale_index = next_input++;
+    ABSL_ASSIGN_OR_RETURN(
+        ff1_weight,
+        get_weight(attr.ff1_weight, attr.hidden_dim, attr.model_dim));
+    const int ff1_scale_index = next_input++;
+    ABSL_ASSIGN_OR_RETURN(
+        linear_weight,
+        get_weight(attr.linear_weight, attr.model_dim, attr.hidden_dim));
+    const int linear_scale_index = next_input++;
     ABSL_ASSIGN_OR_RETURN(per_expert_scale,
-                          model_builder->GetTensor(inputs[9]->id));
+                          model_builder->GetTensor(inputs[next_input]->id));
     if (!attr.ff_gate_scale.has_value() || !attr.ff1_scale.has_value() ||
         !attr.linear_scale.has_value()) {
       return absl::InvalidArgumentError(
@@ -912,18 +991,21 @@ absl::Status CreateMoeExpertsFromNode(
     // a shared constant: SharedMemoryManager converted it to the GPU scale
     // layout once and exposes it on the corresponding scale input.
     if (gate_scale_ptr->empty()) {
-      ABSL_ASSIGN_OR_RETURN(gate_shared_scale,
-                            model_builder->GetTensor(inputs[4]->id));
+      ABSL_ASSIGN_OR_RETURN(
+          gate_shared_scale,
+          model_builder->GetTensor(inputs[gate_scale_index]->id));
       gate_shared_scale_ptr = &gate_shared_scale;
     }
     if (ff1_scale_ptr->empty()) {
-      ABSL_ASSIGN_OR_RETURN(ff1_shared_scale,
-                            model_builder->GetTensor(inputs[6]->id));
+      ABSL_ASSIGN_OR_RETURN(
+          ff1_shared_scale,
+          model_builder->GetTensor(inputs[ff1_scale_index]->id));
       ff1_shared_scale_ptr = &ff1_shared_scale;
     }
     if (linear_scale_ptr->empty()) {
-      ABSL_ASSIGN_OR_RETURN(linear_shared_scale,
-                            model_builder->GetTensor(inputs[8]->id));
+      ABSL_ASSIGN_OR_RETURN(
+          linear_shared_scale,
+          model_builder->GetTensor(inputs[linear_scale_index]->id));
       linear_shared_scale_ptr = &linear_shared_scale;
     }
   }

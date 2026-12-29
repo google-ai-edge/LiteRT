@@ -540,26 +540,28 @@ absl::StatusOr<MoeExpertsAttributes> ReadAttributesOrInfer(
       reader->GetInputTensor(linear_weight_index));
 }
 
-void AddQuantizedConstInputPreserveShape(::ml_drift::GraphFloat32* graph,
-                                         ObjectReader* reader,
-                                         int node_input_index,
-                                         ::ml_drift::Node* node) {
+void AddQuantizedWeight(::ml_drift::GraphFloat32* graph, ObjectReader* reader,
+                        int node_input_index, ::ml_drift::Node* node,
+                        MoeExpertsAttributes::LocalWeights* local_weights) {
   reader->AllowSharingInput(node_input_index);
   const TfLiteTensor* tensor = reader->GetInputTensor(node_input_index);
+  const auto share = reader->GetSharingInfoByNodeInputIndex(node_input_index);
+  if (!share.IsShared()) {
+    // AddConstInput dequantizes to float, but MoE applies separate scales.
+    // Keep the original bytes for packing into the device's weights layout.
+    local_weights->emplace(tensor->data.int8,
+                           tensor->data.int8 == nullptr ? 0 : tensor->bytes);
+    return;
+  }
   ::ml_drift::Value* input = graph->NewValue();
   input->tensor.type = ToDataType(tensor->type);
   input->tensor.shape = ExtractTensorShape(tensor);
   input->tensor.ref = reader->GetTensorId(node_input_index);
   input->tensor.is_variable_input = tensor->is_variable;
   graph->AddConsumer(node->id, input->id);
-  const ObjectReader::ConstantInputSharingInfo share =
-      reader->GetSharingInfoByNodeInputIndex(node_input_index);
-  if (share.IsShared()) {
-    reader->SetSharedTensor(input->id, share.PreferredId(),
-                            reader->GetTensorId(node_input_index),
-                            /*dequant_forced=*/false,
-                            /*layout=*/std::nullopt);
-  }
+  reader->SetSharedTensor(input->id, share.PreferredId(),
+                          reader->GetTensorId(node_input_index),
+                          /*dequant_forced=*/false, /*layout=*/std::nullopt);
 }
 
 void AddConstInput(::ml_drift::GraphFloat32* graph, ObjectReader* reader,
@@ -857,7 +859,7 @@ void MoeExpertsOperationParser::Parse(const TfLiteNode* tflite_node,
                                       ::ml_drift::GraphFloat32* graph,
                                       ObjectReader* reader) {
   absl::StatusOr<MoeExpertsAttributes> attr_or =
-      ReadAttributesOrInfer(tflite_node, registration ,reader);
+      ReadAttributesOrInfer(tflite_node, registration, reader);
   ABSL_CHECK_OK(attr_or.status());
   MoeExpertsAttributes attr = std::move(attr_or.value());
 
@@ -882,16 +884,16 @@ void MoeExpertsOperationParser::Parse(const TfLiteNode* tflite_node,
       ABSL_CHECK_OK(zp.status());
       attr.weight_zero_point = *zp;
     }
-    AddQuantizedConstInputPreserveShape(graph, reader, kInputInt8GateWeight,
-                                        node);
+    AddQuantizedWeight(graph, reader, kInputInt8GateWeight, node,
+                       &attr.ff_gate_weight);
     AddBlockScaleConstInput(graph, reader, kInputInt8GateScale, node,
                             &attr.ff_gate_scale);
-    AddQuantizedConstInputPreserveShape(graph, reader, kInputInt8Ff1Weight,
-                                        node);
+    AddQuantizedWeight(graph, reader, kInputInt8Ff1Weight, node,
+                       &attr.ff1_weight);
     AddBlockScaleConstInput(graph, reader, kInputInt8Ff1Scale, node,
                             &attr.ff1_scale);
-    AddQuantizedConstInputPreserveShape(graph, reader, kInputInt8LinearWeight,
-                                        node);
+    AddQuantizedWeight(graph, reader, kInputInt8LinearWeight, node,
+                       &attr.linear_weight);
     AddBlockScaleConstInput(graph, reader, kInputInt8LinearScale, node,
                             &attr.linear_scale);
     AddConstInput(graph, reader, kInputInt8PerExpertScale, node);
