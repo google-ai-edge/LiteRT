@@ -26,12 +26,29 @@ namespace {
 constexpr int32_t kMaxK = 1024;
 
 TEST(FusedTopKRegistryTest, RegistrationEligibilityRules) {
-  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/false, 5, false));
-  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 0, false));
-  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 1, false));
-  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 5, true));
-  EXPECT_TRUE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 2, false));
-  EXPECT_TRUE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 5, false));
+  // Never with the fusion off, without rows, or for a row a step feed serves.
+  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/false, 5,
+                                       /*fed=*/false, /*host_newer=*/false));
+  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/false, 1,
+                                       /*fed=*/false, /*host_newer=*/false));
+  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 0, /*fed=*/false,
+                                       /*host_newer=*/false));
+  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 5, /*fed=*/true,
+                                       /*host_newer=*/false));
+  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 1, /*fed=*/true,
+                                       /*host_newer=*/false));
+  // Several rows register, also after a host write to the logits.
+  EXPECT_TRUE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 2, /*fed=*/false,
+                                      /*host_newer=*/false));
+  EXPECT_TRUE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 5, /*fed=*/false,
+                                      /*host_newer=*/false));
+  EXPECT_TRUE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 5, /*fed=*/false,
+                                      /*host_newer=*/true));
+  // One row registers unless the host rewrote its logits.
+  EXPECT_TRUE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 1, /*fed=*/false,
+                                      /*host_newer=*/false));
+  EXPECT_FALSE(ShouldRegisterFusedTopK(/*fused_enabled=*/true, 1, /*fed=*/false,
+                                       /*host_newer=*/true));
 }
 
 TEST(FusedTopKRegistryTest, FirstCallMissesThenSteadyStateTakesOncePerInvoke) {
@@ -378,6 +395,140 @@ TEST(FusedTopKRegistryTest, HostWriteUploadedByAnotherReaderForgetsEntry) {
   registry.ForgetRange(logits, bytes);
   EXPECT_EQ(registry.TakeFresh(logits, owner, 5, 4096, 64, false, false, false),
             FusedTopKTakeResult::kMiss);
+}
+
+// An entry of `rows` rows of 4096 FP32 logits and k = 64 for `context`.
+FusedTopKEntry EntryOfRows(void* context, size_t rows) {
+  FusedTopKEntry entry;
+  entry.context = context;
+  entry.rows = rows;
+  entry.count = 4096;
+  entry.k = 64;
+  return entry;
+}
+
+TEST(FusedTopKRegistryTest, SingleRowKeepsFusingWhileItsCandidatesAreAskedFor) {
+  FusedTopKRegistry registry;
+  int ctx_storage = 0;
+  void* ctx = &ctx_storage;
+  const auto* logits = reinterpret_cast<const void*>(uintptr_t{0xb0000});
+  const size_t bytes = 4096 * sizeof(float);
+  registry.Register(logits, EntryOfRows(ctx, 1));
+
+  // A decode loop: every invocation selects, every selection call takes.
+  for (int step = 0; step < 8; ++step) {
+    FusedTopKEntry enqueued;
+    ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, &enqueued));
+    EXPECT_EQ(enqueued.rows, 1u);
+    registry.MarkFresh(logits, ctx);
+    EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false, false, false),
+              FusedTopKTakeResult::kTaken);
+  }
+
+  // A call that falls back (a host write here) asked for them all the same.
+  for (int step = 0; step < 4; ++step) {
+    ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+    registry.MarkFresh(logits, ctx);
+    EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false,
+                                 /*host_newer=*/true, /*inconsistent=*/false),
+              FusedTopKTakeResult::kFallback);
+  }
+
+  // One invocation's candidates unasked for, then a call: the count starts
+  // over, round after round.
+  for (int round = 0; round < 4; ++round) {
+    ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+    registry.MarkFresh(logits, ctx);
+    ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+    registry.MarkFresh(logits, ctx);
+    EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false, false, false),
+              FusedTopKTakeResult::kTaken);
+  }
+
+  // Invocations whose selection was not launched (never marked fresh) leave
+  // nothing unasked for.
+  for (int step = 0; step < 4; ++step) {
+    ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  }
+  registry.MarkFresh(logits, ctx);
+  EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false, false, false),
+            FusedTopKTakeResult::kTaken);
+}
+
+TEST(FusedTopKRegistryTest, SingleRowStopsFusingOnceItsCandidatesGoUnaskedFor) {
+  FusedTopKRegistry registry;
+  int ctx_storage = 0;
+  int other_ctx_storage = 0;
+  void* ctx = &ctx_storage;
+  void* other_ctx = &other_ctx_storage;
+  const auto* logits = reinterpret_cast<const void*>(uintptr_t{0xc0000});
+  const size_t bytes = 4096 * sizeof(float);
+  ASSERT_EQ(kMaxUntakenSingleRowRuns, 2u);
+  registry.Register(logits, EntryOfRows(ctx, 1));
+
+  // Two invocations select and nobody asks: the third does not select, and
+  // the entry is gone.
+  ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  registry.MarkFresh(logits, ctx);
+  ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  registry.MarkFresh(logits, ctx);
+  // Another context's call is not the owner's.
+  EXPECT_EQ(
+      registry.TakeFresh(logits, other_ctx, 1, 4096, 64, false, false, false),
+      FusedTopKTakeResult::kMiss);
+  EXPECT_FALSE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false, false, false),
+            FusedTopKTakeResult::kMiss);
+  // Nor does a later invocation select, or mark anything fresh.
+  EXPECT_FALSE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  registry.MarkFresh(logits, ctx);
+  EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false, false, false),
+            FusedTopKTakeResult::kMiss);
+
+  // The selector's next direct call registers the logits again, and the
+  // count starts over.
+  registry.Register(logits, EntryOfRows(ctx, 1));
+  ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  registry.MarkFresh(logits, ctx);
+  ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  registry.MarkFresh(logits, ctx);
+  EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false, false, false),
+            FusedTopKTakeResult::kTaken);
+
+  // An invocation that declines the logits (a step feed's port, an output too
+  // small) neither selects nor counts, however many there are.
+  ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  registry.MarkFresh(logits, ctx);
+  for (int step = 0; step < 4; ++step) {
+    EXPECT_FALSE(registry.BeginEnqueue(logits, bytes,
+                                       /*step_feed_logits_port=*/true, kMaxK,
+                                       nullptr));
+    EXPECT_FALSE(
+        registry.BeginEnqueue(logits, bytes - 4, false, kMaxK, nullptr));
+  }
+  // Still registered: one more unasked-for selection, and the next is the
+  // last.
+  ASSERT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  registry.MarkFresh(logits, ctx);
+  EXPECT_FALSE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+  EXPECT_EQ(registry.TakeFresh(logits, ctx, 1, 4096, 64, false, false, false),
+            FusedTopKTakeResult::kMiss);
+}
+
+TEST(FusedTopKRegistryTest, SeveralRowsKeepFusingWhenUnaskedFor) {
+  FusedTopKRegistry registry;
+  int ctx_storage = 0;
+  void* ctx = &ctx_storage;
+  const auto* logits = reinterpret_cast<const void*>(uintptr_t{0xd0000});
+  const size_t bytes = 5 * 4096 * sizeof(float);
+  registry.Register(logits, EntryOfRows(ctx, 5));
+
+  for (int step = 0; step < 8; ++step) {
+    EXPECT_TRUE(registry.BeginEnqueue(logits, bytes, false, kMaxK, nullptr));
+    registry.MarkFresh(logits, ctx);
+  }
+  EXPECT_EQ(registry.TakeFresh(logits, ctx, 5, 4096, 64, false, false, false),
+            FusedTopKTakeResult::kTaken);
 }
 
 }  // namespace

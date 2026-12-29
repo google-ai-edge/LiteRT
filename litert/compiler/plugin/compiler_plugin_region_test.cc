@@ -36,6 +36,7 @@
 #include "litert/c/litert_model_types.h"
 #include "litert/c/litert_op_code.h"
 #include "litert/cc/internal/litert_op_options.h"
+#include "litert/cc/litert_common.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/compiler/plugin/compiler_plugin.h"
 #include "litert/core/model/model.h"
@@ -1010,6 +1011,103 @@ TEST_F(RegionPartitionTest, PostMutationFailureInvalidatesModel) {
       auto result, ApplyPlugins(&model, kLiteRtHwAcceleratorNpu, plugins));
   EXPECT_TRUE(result.model_invalidated);
   EXPECT_EQ(result.num_applied_plugins, 0);
+}
+
+// --- CheckFallbackAfterPluginFailure on ApplyPlugins results ---
+
+// `result` is of plugins that failed: going on without them is refused on
+// request, or when it would copy a model above the size limit, and nothing
+// else. The refusal carries the plugins' error.
+void ExpectFallbackRefusedOnRequestOrAboveCopyLimit(
+    const ApplyPluginsResult& result) {
+  constexpr uint64_t kLimit = kMaxModelBytesCopiedAfterPluginFailure;
+  ASSERT_THAT(result.error_message, Not(IsEmpty()));
+
+  LITERT_EXPECT_OK(CheckFallbackAfterPluginFailure(
+      result, /*fail_on_plugin_error=*/false, /*fallback_copies_model=*/false,
+      /*model_bytes=*/kLimit + 1));
+  LITERT_EXPECT_OK(CheckFallbackAfterPluginFailure(
+      result, /*fail_on_plugin_error=*/false, /*fallback_copies_model=*/true,
+      /*model_bytes=*/kLimit));
+
+  const auto above_limit = CheckFallbackAfterPluginFailure(
+      result, /*fail_on_plugin_error=*/false, /*fallback_copies_model=*/true,
+      /*model_bytes=*/kLimit + 1);
+  ASSERT_THAT(above_limit, IsError(kLiteRtStatusErrorCompilation));
+  EXPECT_THAT(above_limit.Error().Message(), HasSubstr(result.error_message));
+
+  const auto on_request = CheckFallbackAfterPluginFailure(
+      result, /*fail_on_plugin_error=*/true, /*fallback_copies_model=*/false,
+      /*model_bytes=*/0);
+  ASSERT_THAT(on_request, IsError(kLiteRtStatusErrorCompilation));
+  EXPECT_THAT(on_request.Error().Message(), HasSubstr(result.error_message));
+}
+
+TEST_F(RegionPartitionTest, FallbackAfterPostMutationFailureCanBeRefused) {
+  auto& model = Load("tfl_while_region.tflite");
+  state_.select = SelectCodes({kLiteRtOpCodeTflMul});
+  state_.fail_compile = true;
+  std::vector<CompilerPlugin> plugins;
+  plugins.push_back(MakePlugin(&kFakeInterfaceV1));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto result, ApplyPlugins(&model, kLiteRtHwAcceleratorNpu, plugins));
+  ASSERT_TRUE(result.model_invalidated);
+  ExpectFallbackRefusedOnRequestOrAboveCopyLimit(result);
+}
+
+// The plugin fails in its partition function, before the model is changed, and
+// leaves its message as the thread's last error.
+TEST_F(RegionPartitionTest, FallbackAfterPreMutationFailureCanBeRefused) {
+  static constexpr char kPluginError[] = "fake plugin: FAKE_CACHE_DIR not set";
+  auto& model = Load("one_mul.tflite");
+  state_.accepts_helper_subgraphs = true;
+  state_.custom_partition_v2 = [](LiteRtModel, LiteRtParamIndex, LiteRtOpList) {
+    const auto error = Error::FromExistingMessage(
+        kLiteRtStatusErrorInvalidArgument, kPluginError);
+    return ToLiteRtStatus(error.StatusCC());
+  };
+  std::vector<CompilerPlugin> plugins;
+  plugins.push_back(MakePlugin());
+
+  bool mutated = false;
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto result,
+      ApplyPlugins(&model, kLiteRtHwAcceleratorNpu, plugins, &mutated));
+  EXPECT_TRUE(state_.called_partition_v2);
+  EXPECT_FALSE(mutated);
+  EXPECT_FALSE(result.model_invalidated);
+  EXPECT_EQ(result.num_applied_plugins, 0);
+  EXPECT_THAT(result.error_message, HasSubstr(kPluginError));
+  ExpectFallbackRefusedOnRequestOrAboveCopyLimit(result);
+}
+
+// A plugin that fails while another one is applied, and plugins that do not
+// fail, leave the model to be used: nothing is refused.
+TEST_F(RegionPartitionTest, PartialDelegationIsNotAPluginFailure) {
+  auto& model = Load("npu_call_region.tflite");
+  LiteRtCompilerPluginT v1_state, v2_state;
+  v2_state.accepts_helper_subgraphs = true;
+  std::vector<CompilerPlugin> plugins;
+  plugins.push_back(CompilerPluginFriend::Wrap(&kFakeInterfaceV1, &v1_state));
+  plugins.push_back(CompilerPluginFriend::Wrap(&kFakeInterfaceV2, &v2_state));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto one_applied_one_failed,
+      ApplyPlugins(&model, kLiteRtHwAcceleratorNpu, plugins));
+  ASSERT_EQ(one_applied_one_failed.num_applied_plugins, 1);
+  ASSERT_THAT(one_applied_one_failed.error_message, Not(IsEmpty()));
+
+  ApplyPluginsResult one_applied;
+  one_applied.num_applied_plugins = 1;
+  ApplyPluginsResult none_applied_none_failed;
+  none_applied_none_failed.num_applied_plugins = 0;
+
+  for (const ApplyPluginsResult* result :
+       {&one_applied_one_failed, &one_applied, &none_applied_none_failed}) {
+    LITERT_EXPECT_OK(CheckFallbackAfterPluginFailure(
+        *result, /*fail_on_plugin_error=*/true, /*fallback_copies_model=*/true,
+        /*model_bytes=*/UINT64_MAX));
+  }
 }
 
 }  // namespace

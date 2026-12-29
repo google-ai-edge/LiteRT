@@ -92,6 +92,26 @@ TEST(LiteRtRuntimeOptionsTest, ParseInvalidBool) {
   EXPECT_FALSE(options.enable_profiling);  // Default is unset (false)
 }
 
+TEST(LiteRtRuntimeOptionsTest, ParseFailOnCompilerPluginError) {
+  // Unset by default, also when other options are given.
+  std::string without_key = "enable_profiling = true";
+  LiteRtRuntimeOptionsT defaults;
+  EXPECT_EQ(ParseLiteRtRuntimeOptions(without_key.data(), without_key.size(),
+                                      &defaults),
+            kLiteRtStatusOk);
+  EXPECT_FALSE(defaults.fail_on_compiler_plugin_error);
+
+  std::string with_key = "fail_on_compiler_plugin_error = true";
+  LiteRtRuntimeOptionsT options;
+  EXPECT_EQ(
+      ParseLiteRtRuntimeOptions(with_key.data(), with_key.size(), &options),
+      kLiteRtStatusOk);
+  EXPECT_TRUE(options.fail_on_compiler_plugin_error);
+  // The other options keep their defaults.
+  EXPECT_FALSE(options.enable_profiling);
+  EXPECT_THAT(options.selected_signature_keys, ::testing::IsEmpty());
+}
+
 // Opaque option identifiers are a wire contract between the client-side API
 // and the LiteRT runtime, which can come from different LiteRT versions (e.g.
 // LiteRT in Google Play services, or a dynamically loaded libLiteRt.so).

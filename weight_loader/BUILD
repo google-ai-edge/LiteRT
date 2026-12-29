@@ -21,12 +21,18 @@ package(
 )
 
 cc_library(
+    name = "weight_file_range",
+    hdrs = ["weight_file_range.h"],
+)
+
+cc_library(
     name = "external_weight_loader",
     srcs = ["external_weight_loader_litert.cc"],
     hdrs = [
         "external_weight_loader_litert.h",
     ],
     deps = [
+        ":weight_file_range",
         "//litert/c:litert_common",
         "//litert/c:litert_layout",
         "//litert/c:litert_model_types",
@@ -63,6 +69,7 @@ cc_test(
     srcs = ["external_weight_loader_litert_test.cc"],
     deps = [
         ":external_weight_loader",
+        ":weight_file_range",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_environment",  # buildcleaner: keep

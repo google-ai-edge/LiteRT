@@ -171,6 +171,7 @@ cc_test(
     ],
     deps = [
         ":dispatch",
+        ":dispatch_delegate_kernel",
         "//litert/c:litert_common",
         "//litert/c:litert_profiler_types",
         "//litert/c/internal:litert_dispatch_delegate",
@@ -205,6 +206,7 @@ cc_test(
     ],
     deps = [
         ":dispatch",
+        ":dispatch_delegate_kernel",
         "//litert/c:litert_common",
         "//litert/cc:litert_common",
         "//litert/cc:litert_compiled_model",

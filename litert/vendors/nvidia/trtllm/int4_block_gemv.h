@@ -412,6 +412,65 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
     const float* per_expert_scale, void* workspace, void* output,
     cudaStream_t stream);
 
+// --- Dynamic storage-tier streaming over a mapped host pool (§7) -------------
+//
+// Three-tier execution for general `tfl.custom("moe")`:
+//   T0: existing sticky LiteRtNvidiaMoeStage in device memory
+//   T1: mapped pinned host pool of `pool_slots` expert-major records with
+//       mapped `pool_slot[experts]` table (-1 absent, else 0..pool_slots-1)
+//   T2: host MoeStreamSession storage reader via LiteRtNvidiaMoePoolMailbox
+//
+// Decode (rows == 1) and verify (2 <= rows <= 8) stage misses from T1 into T0
+// (with hit bypass when all needed experts are in T0/T1, and grouped verify
+// waves when group_rows != 0). Prefill (rows > 8) runs in waves of at most
+// `pool_slots` experts per wave (blocks outside the wave return at entry).
+// On a wait/read failure, missing experts contribute exact zeros and
+// `mailbox->device_status` is latched (never slot-0 fallback).
+struct LiteRtNvidiaMoePool {
+  // Device-visible LiteRtNvidiaMoePoolMailbox*.
+  void* mailbox;
+  // Device-visible mapped table [experts]: >= 0 is pool slot, -1 absent.
+  const int32_t* pool_slot;
+  // Device-visible mapped base of the host pool [pool_slots, pool_slot_stride].
+  const uint8_t* pool_records;
+  int32_t pool_slots;
+  uint64_t pool_slot_stride;
+  // Byte offsets of the 9 expert-major pieces inside one pool slot:
+  //   0..2: gate, up, down weights
+  //   3..5: gate, up, down scales (compact fractions when compact_scales != 0)
+  //   6..8: gate, up, down scale maxima (FP16 when compact_scales != 0, else 0)
+  uint64_t piece_offsets[9];
+  int32_t compact_scales;
+  int32_t group_rows;
+  int32_t weight_bits;  // 0 or 4: INT4; 2: INT2 (compact)
+  int32_t centered;
+  const float* hidden_rot_q2;
+  const float* hidden_rot_q1;
+  int32_t hidden_rot_d;
+};
+
+extern "C" bool LiteRtNvidiaMoeStreamedSupports(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoePool* pool,
+    const LiteRtNvidiaMoeStage* stage);
+
+extern "C" size_t LiteRtNvidiaMoeStreamedWorkspaceBytes(
+    const LiteRtNvidiaMoeShape* shape);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockStreamed(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoePool* pool,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const int32_t* top_indices, const float* top_weights,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStreamed(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoePool* pool,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const void* logits, int32_t logits_offset, int32_t logits_stride,
+    int renormalize, int select_bf16_prob, int logits_fp32,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream);
+
 // Slots found and slots copied since the buffer was zero-filled: the routed
 // (row, slot) pairs whose expert the stage held, and the experts copied into
 // it. Synchronizes the device: not for a stream that is being captured.
