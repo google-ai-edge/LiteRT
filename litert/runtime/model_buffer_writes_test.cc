@@ -254,6 +254,34 @@ TEST_F(FileViewTest, MakesARangeOfAReadOnlyViewCopyOnWrite) {
   EXPECT_TRUE(FileUnchanged());
 }
 
+// A view that a runtime maps read-only, so that Windows does not charge the
+// size of the model file when it is mapped: only the pages asked for are
+// charged, and initializing a model in the view leaves it as it is.
+TEST_F(FileViewTest, ChargesOnlyThePagesOfAReadOnlyViewThatAreAskedFor) {
+  const int64_t before = Commit();
+  uint8_t* view = Map(/*copy_on_write=*/false);
+  ASSERT_NE(view, nullptr);
+  EXPECT_LT(Commit() - before, static_cast<int64_t>(1 << 20))
+      << "the read-only view was charged";
+
+  uint8_t* target = view + 5 * (1 << 20) + 4000;  // Spans two pages.
+  ASSERT_TRUE(MakeModelBufferWritable(target, 200).HasValue());
+  for (int i = 0; i < 200; ++i) target[i] = static_cast<uint8_t>(~target[i]);
+  KeepModelBufferReadOnlyUntilWritten(view);
+  EXPECT_LT(Commit() - before, static_cast<int64_t>(4 * kPage + (1 << 20)))
+      << "more than the pages asked for was charged";
+  for (int i = 0; i < 200; ++i) {
+    ASSERT_EQ(target[i], static_cast<uint8_t>(~Pattern(target - view + i)));
+  }
+  EXPECT_EQ(Protection(target), PAGE_READWRITE);
+  EXPECT_EQ(Protection(target + 199), PAGE_READWRITE);
+  EXPECT_EQ(Protection(target - kPage), PAGE_READONLY);
+  EXPECT_EQ(Protection(target + 199 + kPage), PAGE_READONLY);
+  EXPECT_EQ(Protection(view), PAGE_READONLY);
+  EXPECT_EQ(Protection(view + kBytes - 1), PAGE_READONLY);
+  EXPECT_TRUE(FileUnchanged());
+}
+
 // A pass that writes many values asks for the same pages many times: inside a
 // scope they are made writable once, and the rest of the view stays read-only.
 TEST_F(FileViewTest, AScopeRemembersThePagesItMadeWritable) {

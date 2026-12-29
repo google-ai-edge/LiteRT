@@ -2862,5 +2862,86 @@ TEST(MoeHostBudgetTest, AutoBudget) {
             kMaxU64 / 2 - kMoeHostPinnedMarginBytes);
 }
 
+// A limit of 2776 MiB over arenas of the reference vectors: seven of them
+// are page-locked and the eighth is refused.
+TEST(MoeHostAllocLimitTest, AdmitsTheArenasUpToTheLimit) {
+  const int64_t limit = MoeHostAllocLimitBytes(2776);
+  ASSERT_EQ(limit, static_cast<int64_t>(2776 * kMiB));
+  uint64_t locked = 0;
+  int admitted = 0;
+  for (int arena = 0; arena < 10; ++arena) {
+    if (MoeHostAllocOverLimit(limit, locked, kVectorArenaBytes)) break;
+    locked += kVectorArenaBytes;
+    ++admitted;
+  }
+  EXPECT_EQ(admitted, 7);
+  EXPECT_EQ(locked, 7 * kVectorArenaBytes);
+  // The eighth is refused, and so is every arena after it.
+  EXPECT_TRUE(MoeHostAllocOverLimit(limit, 7 * kVectorArenaBytes,
+                                    kVectorArenaBytes));
+  EXPECT_TRUE(MoeHostAllocOverLimit(limit, 8 * kVectorArenaBytes,
+                                    kVectorArenaBytes));
+  // An arena that ends at the limit is admitted, a byte more is not.
+  EXPECT_FALSE(MoeHostAllocOverLimit(limit, 2776 * kMiB - kVectorArenaBytes,
+                                     kVectorArenaBytes));
+  EXPECT_TRUE(MoeHostAllocOverLimit(limit, 2776 * kMiB - kVectorArenaBytes + 1,
+                                    kVectorArenaBytes));
+}
+
+TEST(MoeHostAllocLimitTest, ANegativeLimitRefusesNothing) {
+  EXPECT_FALSE(MoeHostAllocOverLimit(-1, 0, kVectorArenaBytes));
+  EXPECT_FALSE(MoeHostAllocOverLimit(-1, 30 * kVectorArenaBytes,
+                                     kVectorArenaBytes));
+  EXPECT_FALSE(MoeHostAllocOverLimit(-1, kMaxU64, kMaxU64));
+  EXPECT_FALSE(MoeHostAllocOverLimit(std::numeric_limits<int64_t>::min(),
+                                     kMaxU64, kMaxU64));
+}
+
+TEST(MoeHostAllocLimitTest, ALimitOfZeroRefusesEveryArena) {
+  EXPECT_TRUE(MoeHostAllocOverLimit(0, 0, 1));
+  EXPECT_TRUE(MoeHostAllocOverLimit(0, 0, kVectorArenaBytes));
+  EXPECT_TRUE(MoeHostAllocOverLimit(0, kVectorArenaBytes, kVectorArenaBytes));
+}
+
+TEST(MoeHostAllocLimitTest, DoesNotOverflow) {
+  constexpr int64_t kMaxLimit = std::numeric_limits<int64_t>::max();
+  const int64_t limit = MoeHostAllocLimitBytes(2776);
+  EXPECT_TRUE(MoeHostAllocOverLimit(kMaxLimit, kMaxU64, kMaxU64));
+  EXPECT_TRUE(MoeHostAllocOverLimit(kMaxLimit, 0, kMaxU64));
+  EXPECT_TRUE(MoeHostAllocOverLimit(kMaxLimit, kMaxU64, 1));
+  EXPECT_TRUE(MoeHostAllocOverLimit(limit, kMaxU64, kVectorArenaBytes));
+  EXPECT_FALSE(MoeHostAllocOverLimit(kMaxLimit, 0, kVectorArenaBytes));
+  EXPECT_TRUE(MoeHostAllocOverLimit(kMaxLimit, 0, uint64_t{1} << 63));
+  EXPECT_FALSE(
+      MoeHostAllocOverLimit(kMaxLimit, 0, static_cast<uint64_t>(kMaxLimit)));
+}
+
+TEST(MoeHostAllocLimitTest, LimitBytesFromMegabytes) {
+  EXPECT_EQ(MoeHostAllocLimitBytes(-1), -1);
+  EXPECT_EQ(MoeHostAllocLimitBytes(std::numeric_limits<int64_t>::min()), -1);
+  EXPECT_EQ(MoeHostAllocLimitBytes(0), 0);
+  EXPECT_EQ(MoeHostAllocLimitBytes(1), int64_t{1} << 20);
+  constexpr int64_t kMaxMb = std::numeric_limits<int64_t>::max() >> 20;
+  EXPECT_EQ(MoeHostAllocLimitBytes(kMaxMb), kMaxMb << 20);
+  EXPECT_EQ(MoeHostAllocLimitBytes(kMaxMb + 1),
+            std::numeric_limits<int64_t>::max());
+  EXPECT_EQ(MoeHostAllocLimitBytes(std::numeric_limits<int64_t>::max()),
+            std::numeric_limits<int64_t>::max());
+}
+
+// Three arenas that went to the device instead of host memory left 3523 MiB
+// free where the plan reserved 4287.625 MiB.
+TEST(MoeReserveShortfallTest, IsWhatTheFreeMemoryLacksOfTheReserve) {
+  const uint64_t reserve = 4287 * kMiB + 5 * kMiB / 8;
+  EXPECT_EQ(MoeReserveShortfallBytes(3523 * kMiB, reserve),
+            764 * kMiB + 5 * kMiB / 8);
+  EXPECT_EQ(MoeReserveShortfallBytes(reserve, reserve), 0u);
+  EXPECT_EQ(MoeReserveShortfallBytes(reserve + 1, reserve), 0u);
+  EXPECT_EQ(MoeReserveShortfallBytes(reserve - 1, reserve), 1u);
+  EXPECT_EQ(MoeReserveShortfallBytes(0, reserve), reserve);
+  EXPECT_EQ(MoeReserveShortfallBytes(kMaxU64, 0), 0u);
+  EXPECT_EQ(MoeReserveShortfallBytes(0, kMaxU64), kMaxU64);
+}
+
 }  // namespace
 }  // namespace litert::nvidia

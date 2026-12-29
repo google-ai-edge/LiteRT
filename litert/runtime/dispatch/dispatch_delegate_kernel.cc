@@ -15,6 +15,7 @@
 #include "litert/runtime/dispatch/dispatch_delegate_kernel.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -95,6 +96,10 @@ bool WaitOnCpu(LiteRtEventT& event) {
   return false;
 #endif  // LITERT_HAS_SYNC_FENCE_SUPPORT
 }
+
+// The evaluations, of every kernel, that allocated and attached their buffers
+// rather than run with the ones already bound.
+std::atomic<uint64_t> num_binding_passes{0};
 
 }  // namespace
 
@@ -483,43 +488,74 @@ Expected<void> DispatchDelegateKernel::InitHelper(
 
 Expected<void> DispatchDelegateKernel::PrepareHelper(
     TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
+  // The tensors may have been resized: the next evaluation checks every
+  // buffer again.
+  bindings_bound_ = false;
   return {};
+}
+
+uint64_t DispatchDelegateKernel::NumBindingPassesForTesting() {
+  return num_binding_passes.load(std::memory_order_relaxed);
 }
 
 Expected<void> DispatchDelegateKernel::EvalHelper(TfLiteOpaqueContext* context,
                                                   TfLiteOpaqueNode* node) {
-  LITERT_RETURN_IF_ERROR(AllocateTensorBuffersIfNeeded(context));
-  LITERT_RETURN_IF_ERROR(AttachBuffersToInvocationContextsIfNeeded(context));
-  if (async_dispatch_ && !multi_inflight_async_ && buffer_context_ &&
-      buffer_context_->IsAsyncExecutionMode()) {
-    // In single-inflight async mode, AllocateTensorBuffersIfNeeded() already
-    // waited for the previous invocation's output events to signal, and
-    // AttachBuffersToInvocationContextsIfNeeded() has now replaced any old
-    // buffers on the invocation context ports. Unregister those replaced
-    // buffers immediately before scheduling the next invocation.
-    ProcessDeferredUnregistrations();
+  // The buffers that the last evaluation left bound are the ones to run with
+  // when no tensor's buffer has been registered, replaced or unregistered
+  // since, none awaits a deferred unregistration, and the run is synchronous:
+  // allocating and attaching them again would find nothing to do.
+  const bool bound =
+      bindings_bound_ && buffer_context_ != nullptr &&
+      buffer_context_->registration_epoch() == bound_registration_epoch_ &&
+      deferred_unregistrations_.empty() &&
+      !(async_dispatch_ && buffer_context_->IsAsyncExecutionMode());
+  if (!bound) {
+    bindings_bound_ = false;
+    num_binding_passes.fetch_add(1, std::memory_order_relaxed);
+    LITERT_RETURN_IF_ERROR(AllocateTensorBuffersIfNeeded(context));
+    LITERT_RETURN_IF_ERROR(AttachBuffersToInvocationContextsIfNeeded(context));
+    if (async_dispatch_ && !multi_inflight_async_ && buffer_context_ &&
+        buffer_context_->IsAsyncExecutionMode()) {
+      // In single-inflight async mode, AllocateTensorBuffersIfNeeded() already
+      // waited for the previous invocation's output events to signal, and
+      // AttachBuffersToInvocationContextsIfNeeded() has now replaced any old
+      // buffers on the invocation context ports. Unregister those replaced
+      // buffers immediately before scheduling the next invocation.
+      ProcessDeferredUnregistrations();
+    }
+    if (buffer_context_ != nullptr) {
+      // Read after the calls above, which register this kernel's own buffers.
+      bound_registration_epoch_ = buffer_context_->registration_epoch();
+      any_cpu_sync_ = absl::c_any_of(
+          tensor_buffer_infos_,
+          [](const auto& info) { return info.second.maybe_sync_with_cpu; });
+      bindings_bound_ = true;
+    }
   }
 
   // Copy input buffers from CPU, if needed.
-  for (int tensor_id : input_tensor_ids_) {
-    auto* tfl_tensor = TfLiteOpaqueContextGetOpaqueTensor(context, tensor_id);
-    if (!tfl_tensor) {
-      continue;
-    }
+  if (any_cpu_sync_) {
+    for (int tensor_id : input_tensor_ids_) {
+      auto* tfl_tensor = TfLiteOpaqueContextGetOpaqueTensor(context, tensor_id);
+      if (!tfl_tensor) {
+        continue;
+      }
 
-    if (auto& tensor_buffer_info = tensor_buffer_infos_.find(tensor_id)->second;
-        tensor_buffer_info.maybe_sync_with_cpu) {
-      void* tensor_data = TfLiteOpaqueTensorData(tfl_tensor);
-      // Note that tensor_data may be null if the TFL allocated decided to not
-      // allocate heap memory for the tensor and, instead, just use the attached
-      // tensor buffer. No memcpy is necessary in that case.
-      if (tensor_data) {
-        size_t buffer_size = tensor_buffer_info.tensor_buffer_used_size;
-        LITERT_ASSIGN_OR_RETURN(void* host_buffer,
-                                tensor_buffer_info.tensor_buffer->Lock(
-                                    kLiteRtTensorBufferLockModeWrite));
-        std::memcpy(host_buffer, tensor_data, buffer_size);
-        LITERT_RETURN_IF_ERROR(tensor_buffer_info.tensor_buffer->Unlock());
+      if (auto& tensor_buffer_info =
+              tensor_buffer_infos_.find(tensor_id)->second;
+          tensor_buffer_info.maybe_sync_with_cpu) {
+        void* tensor_data = TfLiteOpaqueTensorData(tfl_tensor);
+        // Note that tensor_data may be null if the TFL allocated decided to not
+        // allocate heap memory for the tensor and, instead, just use the
+        // attached tensor buffer. No memcpy is necessary in that case.
+        if (tensor_data) {
+          size_t buffer_size = tensor_buffer_info.tensor_buffer_used_size;
+          LITERT_ASSIGN_OR_RETURN(void* host_buffer,
+                                  tensor_buffer_info.tensor_buffer->Lock(
+                                      kLiteRtTensorBufferLockModeWrite));
+          std::memcpy(host_buffer, tensor_data, buffer_size);
+          LITERT_RETURN_IF_ERROR(tensor_buffer_info.tensor_buffer->Unlock());
+        }
       }
     }
   }
@@ -549,25 +585,29 @@ Expected<void> DispatchDelegateKernel::EvalHelper(TfLiteOpaqueContext* context,
     LITERT_RETURN_IF_ERROR(ScheduleSyncExecution(context));
   }
 
-  for (int tensor_id : output_tensor_ids_) {
-    auto* tfl_tensor = TfLiteOpaqueContextGetOpaqueTensor(context, tensor_id);
-    if (!tfl_tensor) {
-      continue;
-    }
+  // Copy output buffers to CPU, if needed.
+  if (any_cpu_sync_) {
+    for (int tensor_id : output_tensor_ids_) {
+      auto* tfl_tensor = TfLiteOpaqueContextGetOpaqueTensor(context, tensor_id);
+      if (!tfl_tensor) {
+        continue;
+      }
 
-    if (auto& tensor_buffer_info = tensor_buffer_infos_.find(tensor_id)->second;
-        tensor_buffer_info.maybe_sync_with_cpu) {
-      void* tensor_data = TfLiteOpaqueTensorData(tfl_tensor);
-      // Note that tensor_data may be null if the TFL allocated decided to not
-      // allocate heap memory for the tensor and, instead, just use the attached
-      // tensor buffer. No memcpy is necessary in that case.
-      if (tensor_data) {
-        size_t buffer_size = tensor_buffer_info.tensor_buffer_used_size;
-        LITERT_ASSIGN_OR_RETURN(void* host_buffer,
-                                tensor_buffer_info.tensor_buffer->Lock(
-                                    kLiteRtTensorBufferLockModeRead));
-        std::memcpy(tensor_data, host_buffer, buffer_size);
-        LITERT_RETURN_IF_ERROR(tensor_buffer_info.tensor_buffer->Unlock());
+      if (auto& tensor_buffer_info =
+              tensor_buffer_infos_.find(tensor_id)->second;
+          tensor_buffer_info.maybe_sync_with_cpu) {
+        void* tensor_data = TfLiteOpaqueTensorData(tfl_tensor);
+        // Note that tensor_data may be null if the TFL allocated decided to not
+        // allocate heap memory for the tensor and, instead, just use the
+        // attached tensor buffer. No memcpy is necessary in that case.
+        if (tensor_data) {
+          size_t buffer_size = tensor_buffer_info.tensor_buffer_used_size;
+          LITERT_ASSIGN_OR_RETURN(void* host_buffer,
+                                  tensor_buffer_info.tensor_buffer->Lock(
+                                      kLiteRtTensorBufferLockModeRead));
+          std::memcpy(tensor_data, host_buffer, buffer_size);
+          LITERT_RETURN_IF_ERROR(tensor_buffer_info.tensor_buffer->Unlock());
+        }
       }
     }
   }
