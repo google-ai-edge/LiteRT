@@ -66,6 +66,13 @@ cc_library(
 )
 
 cc_library(
+    name = "decode_slots_c_api",
+    hdrs = ["decode_slots_c_api.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//litert/c:litert_common"],
+)
+
+cc_library(
     name = "dispatch_profiler",
     srcs = ["dispatch_profiler.cc"],
     hdrs = ["dispatch_profiler.h"],
@@ -135,11 +142,13 @@ cc_library(
     }),
     deps = [
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_logging",
         "//litert/cc:litert_expected",
         "//litert/cc:litert_macros",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cuda_vmm",
         "//litert/vendors/nvidia:tensorrt_features",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
@@ -178,6 +187,7 @@ cc_test(
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cuda_vmm",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia/compiler:compiler_plugin",
         "//litert/vendors/nvidia/compiler:weight_holder_calibration",
         "//tflite/schema:schema_fbs",
@@ -393,6 +403,7 @@ litert_dispatch_api(
     srcs = ["dispatch_api.cc"],
     hdrs = [
         "cuda_buffer_host_cache.h",
+        "decode_slot_bindings.h",
         "draft_chain.h",
         "dump_outputs_spec.h",
         "fused_topk_registry.h",
@@ -437,6 +448,7 @@ litert_dispatch_api(
     deps = [
         ":aot_artifact",
         ":capture_fallback",
+        ":decode_slots_c_api",
         ":deferred_run_c_api",
         ":dispatch_profiler",
         ":greedy_sampler_c_api",
@@ -480,6 +492,7 @@ litert_dispatch_api(
         "//litert/vendors/nvidia:memory_profile",
         "//litert/vendors/nvidia:tensorrt_logger",
         "//litert/vendors/nvidia:tensorrt_runtime",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:argmax_plugin",
         "//litert/vendors/nvidia/compiler:cache_update_plugin",
@@ -527,6 +540,22 @@ cc_test(
     ],
     deps = [
         "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Which buffers can be a decode slot, what the slots are bound to and which
+# slots a step may name (decode_slots_c_api.h): needs no GPU.
+cc_test(
+    name = "decode_slot_bindings_test",
+    srcs = [
+        "cuda_buffer_host_cache.h",
+        "decode_slot_bindings.h",
+        "decode_slot_bindings_test.cc",
+        "in_place_state.h",
+    ],
+    deps = [
+        "//litert/c:litert_common",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -849,6 +878,7 @@ cc_test(
         "//litert/vendors/nvidia:windows_compat",
         "//litert/vendors/nvidia/compiler:quant_attention_test_graph",
         "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "//litert/vendors/nvidia/trtllm:gemma4_head_kernels",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers",
         "@local_cuda//:cuda_headers",
@@ -896,6 +926,19 @@ cc_test(
     ],
 )
 
+# For the GPU tests: a driver that refuses page-locked memory when a test says
+# so (CudaPageLockCallForTest of upload_buffer.h).
+cc_library(
+    name = "page_lock_test_answers",
+    testonly = True,
+    hdrs = ["page_lock_test_answers.h"],
+    tags = ["manual"],
+    deps = [
+        "//litert/vendors/nvidia:upload_buffer",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
 cc_test(
     name = "zero_copy_upload_dispatch_test",
     srcs = ["zero_copy_upload_dispatch_test.cc"],
@@ -913,6 +956,7 @@ cc_test(
     deps = [
         ":dispatch_api",
         ":greedy_sampler_c_api",
+        ":page_lock_test_answers",
         ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
@@ -924,6 +968,7 @@ cc_test(
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:bytecode",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
@@ -1150,6 +1195,7 @@ cc_test(
     deps = [
         ":dispatch_api",
         ":greedy_sampler_c_api",
+        ":page_lock_test_answers",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
@@ -1158,6 +1204,7 @@ cc_test(
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
@@ -1225,6 +1272,7 @@ cc_test(
     }),
     deps = [
         ":dispatch_api",
+        ":page_lock_test_answers",
         ":topk_candidates_c_api",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
@@ -1234,10 +1282,53 @@ cc_test(
         "//litert/c/internal:litert_runtime_context_header",
         "//litert/vendors/c:litert_dispatch_c_api",
         "//litert/vendors/nvidia:cache_layout",
+        "//litert/vendors/nvidia:upload_buffer",
         "//litert/vendors/nvidia:windows_compat",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# The decode slots a runtime steps (decode_slots_c_api.h), on a device: a
+# slot's step in the decode engine and in the batched engines of 2 to 4 slots
+# against the decode engine's own invocation.
+cc_test(
+    name = "decode_slots_c_api_test",
+    srcs = ["decode_slots_c_api_test.cc"],
+    env = {
+        "LITERT_NVIDIA_DISPATCH_SLOTS": "4",
+    },
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":decode_slots_c_api",
+        ":dispatch_api",
+        ":tensor_buffer_copy_c_api",
+        "//litert/c:litert_common",
+        "//litert/c:litert_custom_tensor_buffer",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_tensor_buffer_types",
+        "//litert/c/internal:litert_custom_tensor_buffer_handlers_def",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/c:litert_dispatch_c_api",
+        "//litert/vendors/nvidia:bytecode",
+        "//litert/vendors/nvidia/compiler:subbyte_gemv_plugin",
+        "//litert/vendors/nvidia/compiler:tensorrt_graph_builder",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
     ],
 )
 
