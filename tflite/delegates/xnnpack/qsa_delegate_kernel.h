@@ -19,11 +19,12 @@ limitations under the License.
 
 #include "pthreadpool.h"  // from @pthreadpool
 #include "tflite/core/c/common.h"
+#include "tflite/delegates/xnnpack/runtime_delegate_kernel_util.h"
 
 namespace tflite {
 namespace xnnpack {
 
-// Executor for the QSA sparse-attention StableHLO composites:
+// Factory for the QSA sparse-attention StableHLO composites:
 //
 //   * `odml.sparse_sdpa_transposed`: GQA attention restricted to the KV
 //     micro-blocks selected by `topk_block_indices`, plus partially visible
@@ -42,9 +43,7 @@ namespace xnnpack {
 // reference decompositions that the exporter embeds in each composite.
 class QsaDelegateKernel {
  public:
-  class Impl;
-
-  ~QsaDelegateKernel();
+  QsaDelegateKernel() = delete;
 
   // Returns true if `node` is a StableHLO composite implemented by this class.
   static bool IsQsaNode(const TfLiteRegistration* registration,
@@ -57,17 +56,9 @@ class QsaDelegateKernel {
                                   int node_index);
 
   // Returns nullptr unless `params` describes a singleton supported QSA node.
-  static std::unique_ptr<QsaDelegateKernel> Create(
+  static std::unique_ptr<RuntimeDelegateKernel> Create(
       TfLiteContext* context, const TfLiteDelegateParams* params,
       pthreadpool_t threadpool);
-
-  TfLiteStatus Prepare(TfLiteContext* context);
-  TfLiteStatus Invoke(TfLiteContext* context);
-
- private:
-  explicit QsaDelegateKernel(std::unique_ptr<Impl> impl);
-
-  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace xnnpack
