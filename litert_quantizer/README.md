@@ -559,7 +559,7 @@ for ways to deploy a quantized LiteRT model.
 |SPACE_TO_DEPTH   |<div align="center"> &check; </div>|     |
 |SPLIT            |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |SQRT             |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
-|SQUARED_DIFFERENCE |<div align="center"> &check; </div>|     |
+|SQUARED_DIFFERENCE |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |STRIDED_SLICE    |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |SUB              |<div align="center"> &check; </div>|<div align="center"> &check; </div>|
 |SUM              |<div align="center"> &check; </div>|<div align="center"> &check; </div>|

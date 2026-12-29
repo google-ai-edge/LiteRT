@@ -62,6 +62,7 @@ class SquaredDifferenceTest(op_test_utils.BaseQuantizeTest):
       activations_num_bits_and_symmetric=[
           (8, False),
           (8, True),
+          (16, True),
       ],
   )
   def test_materialize_squared_difference_succeeds(
