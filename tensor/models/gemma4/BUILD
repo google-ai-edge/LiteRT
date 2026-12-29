@@ -471,6 +471,22 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "mobile_quality_test",
+    srcs = ["mobile_quality_test.cc"],
+    deps = [
+        ":gemma4_runtime",
+        ":mobile_quality",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # copybara:uncomment_begin(google-only)
 # cc_library(
 #     name = "gemma4_runtime_ml_drift_test_ios_lib",
@@ -499,6 +515,26 @@ cc_test(
 #     alwayslink = True,
 # )
 #
+# copybara:uncomment_end
+
+cc_library(
+    name = "mobile_quality",
+    srcs = ["mobile_quality.cc"],
+    hdrs = ["mobile_quality.h"],
+    deps = [
+        ":gemma4_runtime",
+        "//tensor/utils:macros",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+# copybara:uncomment_begin(google-only)
 # ios_unit_test(
 #     name = "gemma4_runtime_ml_drift_test_ios",
 #     minimum_os_version = "15.5",
@@ -526,13 +562,16 @@ cc_binary(
         ":gemma4_config",
         ":gemma4_forward_pass",
         ":gemma4_runtime",
+        ":mobile_quality",
         "//tensor/examples/utils:initialization",
         "//tensor/models/common:ml_drift_runtime_backend",
         "//tensor/models/common:text_decoder_cli",
         "//tensor/models/common:transformer_ops_ml_drift",
+        "//tensor/models/common:weight_hooks",
         "//tensor/models/common:xnnpack_runtime_backend",
         "//tensor/models/common:ynnpack_runtime_backend",
         "//tensor/utils:macros",
+        "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

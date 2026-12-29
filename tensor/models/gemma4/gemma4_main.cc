@@ -19,10 +19,16 @@ limitations under the License.
 //   gemma4_main --model_dir=/path/to/gemma-4-E2B-it \
 //       --prompt="What is the capital of France?" --backend=xnnpack
 //
-// All flags come from the shared CLI (models/common/text_decoder_cli.cc).
+// --mobile_tasks scores the held-out E2B slice. Other flags use the shared CLI.
 
+#include <fstream>
+#include <ios>
+#include <iostream>
 #include <memory>
+#include <string>
+#include <utility>
 
+#include "absl/flags/flag.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -31,12 +37,18 @@ limitations under the License.
 #include "tensor/models/common/ml_drift_runtime_backend.h"
 #include "tensor/models/common/text_decoder_cli.h"
 #include "tensor/models/common/transformer_ops_ml_drift.h"  // IWYU pragma: keep
+#include "tensor/models/common/weight_hooks.h"
 #include "tensor/models/common/xnnpack_runtime_backend.h"
 #include "tensor/models/common/ynnpack_runtime_backend.h"
 #include "tensor/models/gemma4/gemma4_config.h"
 #include "tensor/models/gemma4/gemma4_forward_pass.h"
 #include "tensor/models/gemma4/gemma4_runtime.h"
+#include "tensor/models/gemma4/mobile_quality.h"
 #include "tensor/utils/macros.h"
+
+ABSL_FLAG(std::string, mobile_tasks, "",
+          "Evaluate the 24-row TSV from prepare_mobile_tasks instead of "
+          "generation. Requires a real E2B GGUF and matching tokenizer.");
 
 namespace litert::tensor::models::gemma4 {
 namespace {
@@ -106,11 +118,67 @@ absl::StatusOr<std::unique_ptr<RuntimeBackend>> MakeBackend(
                    "; use xnnpack, ynnpack, ml_drift, or ml_drift_fp16"));
 }
 
+absl::Status RunMobileTasks(const std::string& path) {
+  LRT_TENSOR_ASSIGN_OR_RETURN(const common::TextDecoderCliFlags flags,
+                              common::ReadTextDecoderCliFlags());
+  if (flags.weight_quantization != common::WeightQuantization::kNone ||
+      flags.int8_head || flags.low_memory ||
+      !flags.benchmark_json_output.empty()) {
+    return absl::InvalidArgumentError(
+        "--mobile_tasks requires unmodified GGUF weights, standard memory "
+        "mode and no benchmark output");
+  }
+  if (flags.benchmark || flags.raw || !flags.sampling.IsPureGreedy() ||
+      flags.prefill_tokens != 0 || flags.warmup || !flags.synthetic.empty() ||
+      flags.model_dir.empty() || flags.gguf_path.empty() ||
+      !flags.performance_report.empty() || !flags.weight_cache_path.empty() ||
+      flags.prefill_chunk_size != 0) {
+    return absl::InvalidArgumentError(
+        "Use --model_dir and --gguf_path only "
+        "with a backend and --mobile_tasks");
+  }
+  std::ifstream input(path, std::ios::binary);
+  if (!input) return absl::InvalidArgumentError("Cannot read task file");
+  RuntimeOptions options = flags.ToRuntimeOptions();
+  options.enable_performance_reporting = true;
+  LRT_TENSOR_ASSIGN_OR_RETURN(std::unique_ptr<RuntimeBackend> backend,
+                              MakeBackend(flags));
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      std::unique_ptr<Gemma4Runtime> runtime,
+      Gemma4Runtime::Create(options, std::move(backend)));
+  const Config& config = runtime->config();
+  if (config.num_hidden_layers != 35 || config.hidden_size != 1536 ||
+      config.vocab_size != 262144) {
+    return absl::InvalidArgumentError("Expected a Gemma 4 E2B checkpoint");
+  }
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const std::string scores,
+      ScoreMobileTasks(input, [&](absl::string_view prompt) {
+        return PredictMobileAnswer(*runtime, prompt);
+      }));
+  std::string json = absl::StrCat("{\"correct\":\"", scores, "\",\"passes\":[");
+  bool first = true;
+  for (const auto& pass : runtime->PerformancePasses()) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(const std::string report, pass.ToJson());
+    absl::StrAppend(&json, first ? "" : ",", report);
+    first = false;
+  }
+  std::cout << json << "]}\n";
+  return absl::OkStatus();
+}
+
 }  // namespace
 }  // namespace litert::tensor::models::gemma4
 
 int main(int argc, char** argv) {
   litert::tensor::Initialize(argv[0], argc, argv, /*remove_flags=*/true);
+  const std::string tasks = absl::GetFlag(FLAGS_mobile_tasks);
+  if (!tasks.empty()) {
+    const absl::Status status =
+        litert::tensor::models::gemma4::RunMobileTasks(tasks);
+    if (!status.ok()) std::cerr << status << "\n";
+    return status.ok() ? 0 : 1;
+  }
   using litert::tensor::models::gemma4::Gemma4Runtime;
   return litert::tensor::models::common::TextDecoderCliMain<Gemma4Runtime>(
       litert::tensor::models::gemma4::MakeBackend,
