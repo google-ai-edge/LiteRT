@@ -4298,5 +4298,626 @@ TEST(CompiledModelTest, HostMemoryUndersizedFallsBackToCpuAllocation) {
   LiteRtDestroyModel(model);
   LiteRtDestroyEnvironment(env_ptr);
 }
+
+// BuildMultiSignatureDispatchModel() with "sig_a" changed to return its first
+// input as a second output: one tensor behind an input and an output of the
+// signature.
+Expected<flatbuffers::DetachedBuffer> BuildPassThroughDispatchModel() {
+  LITERT_ASSIGN_OR_RETURN(flatbuffers::DetachedBuffer model_buffer,
+                          BuildMultiSignatureDispatchModel());
+  std::unique_ptr<tflite::ModelT> tfl_model =
+      tflite::UnPackModel(model_buffer.data());
+  if (tfl_model == nullptr || tfl_model->subgraphs.empty() ||
+      tfl_model->signature_defs.empty()) {
+    return Unexpected(kLiteRtStatusErrorInvalidArgument,
+                      "Expected the two-signature dispatch model");
+  }
+  tflite::SubGraphT& subgraph = *tfl_model->subgraphs[0];
+  const int32_t input = subgraph.inputs[0];
+  subgraph.outputs.push_back(input);
+  auto tensor_map = std::make_unique<tflite::TensorMapT>();
+  tensor_map->name = subgraph.tensors[input]->name;
+  tensor_map->tensor_index = input;
+  tfl_model->signature_defs[0]->outputs.push_back(std::move(tensor_map));
+
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder,
+                            tflite::Model::Pack(builder, tfl_model.get()));
+  return builder.Release();
+}
+
+// Runs of a compiled model whose tensor buffers the backend takes as they
+// are: Run() registers them with it once, and again only when a run's buffers
+// or what binds them have changed.
+//
+// The model is BuildMultiSignatureDispatchModel() under a delegate that adds
+// the two inputs of a signature into its output, reading and writing the
+// buffers registered for the tensors. Every tensor of a signature requires a
+// host buffer of kBackendBufferBytes.
+class CompiledModelBoundRunTest : public ::testing::Test {
+ protected:
+  // The size that the backend requires of a buffer: a host buffer this large
+  // is registered with it, a smaller one is locked for the CPU instead.
+  static constexpr size_t kBackendBufferBytes = 64;
+  static constexpr size_t kTensorBytes = sizeof(float) * kTestOutputSize;
+
+  void SetUp() override {
+    fail_invoke_ = false;
+    reregister_output_in_invoke_ = false;
+  }
+
+  void TearDown() override {
+    for (LiteRtTensorBuffer buffer : buffers_) {
+      LiteRtDestroyTensorBuffer(buffer);
+    }
+    compiled_model_.reset();
+    if (model_ != nullptr) {
+      LiteRtDestroyModel(model_);
+    }
+    if (env_ != nullptr) {
+      LiteRtDestroyEnvironment(env_);
+    }
+  }
+
+  // The delegate kernel: output = input 0 + input 1, of the tensors' registered
+  // buffers, or of their CPU memory where a tensor has no buffer registered.
+  static TfLiteStatus AddInputs(TfLiteContext* context, TfLiteNode* node) {
+    if (fail_invoke_) {
+      return kTfLiteError;
+    }
+    auto buffer_context = LiteRtExternalLiteRtBufferContextT::GetInstance(
+        reinterpret_cast<TfLiteOpaqueContext*>(context));
+    if (!buffer_context.HasValue() || node->inputs->size != 2 ||
+        node->outputs->size != 1) {
+      return kTfLiteError;
+    }
+    float sum[kTestOutputSize] = {};
+    for (int i = 0; i < node->inputs->size; ++i) {
+      TfLiteTensor* input = &context->tensors[node->inputs->data[i]];
+      if (auto buffer = (*buffer_context)->GetTensorBuffer(input);
+          buffer.HasValue()) {
+        void* address = nullptr;
+        if (LiteRtLockTensorBuffer(buffer->get(), &address,
+                                   kLiteRtTensorBufferLockModeRead) !=
+            kLiteRtStatusOk) {
+          return kTfLiteError;
+        }
+        for (size_t k = 0; k < kTestOutputSize; ++k) {
+          sum[k] += static_cast<const float*>(address)[k];
+        }
+        LiteRtUnlockTensorBuffer(buffer->get());
+      } else if (input->data.f != nullptr) {
+        for (size_t k = 0; k < kTestOutputSize; ++k) {
+          sum[k] += input->data.f[k];
+        }
+      } else {
+        return kTfLiteError;
+      }
+    }
+    TfLiteTensor* output = &context->tensors[node->outputs->data[0]];
+    if (auto buffer = (*buffer_context)->GetTensorBuffer(output);
+        buffer.HasValue()) {
+      void* address = nullptr;
+      if (LiteRtLockTensorBuffer(buffer->get(), &address,
+                                 kLiteRtTensorBufferLockModeWrite) !=
+          kLiteRtStatusOk) {
+        return kTfLiteError;
+      }
+      std::memcpy(address, sum, sizeof(sum));
+      LiteRtUnlockTensorBuffer(buffer->get());
+      if (reregister_output_in_invoke_) {
+        // What a delegate that manages the tensor's buffer itself may do
+        // while it runs: the tensor is bound as it was, by a new registration.
+        (*buffer_context)->UnregisterTensorBuffer(output);
+        (*buffer_context)->RegisterTensorBuffer(output, std::move(*buffer));
+      }
+    } else if (output->data.f != nullptr) {
+      std::memcpy(output->data.f, sum, sizeof(sum));
+    } else {
+      return kTfLiteError;
+    }
+    return kTfLiteOk;
+  }
+
+  // Creates the compiled model, of BuildPassThroughDispatchModel() if
+  // `pass_through`, and registers the backend's requirements.
+  void CreateModel(bool pass_through = false) {
+    LITERT_ASSERT_OK_AND_ASSIGN(LiteRtEnvironmentT::Ptr env,
+                                LiteRtEnvironmentT::CreateWithOptions({}));
+    env_ = env.release();
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        model_buffer_, pass_through ? BuildPassThroughDispatchModel()
+                                    : BuildMultiSignatureDispatchModel());
+    ASSERT_EQ(LiteRtCreateModelFromBuffer(env_, model_buffer_.data(),
+                                          model_buffer_.size(), &model_),
+              kLiteRtStatusOk);
+    ASSERT_EQ(model_->Signatures().size(), 2);
+
+    LiteRtOptions options = nullptr;
+    ASSERT_EQ(LiteRtCreateOptions(&options), kLiteRtStatusOk);
+    ASSERT_EQ(
+        LiteRtSetOptionsHardwareAccelerators(options, kLiteRtHwAcceleratorCpu),
+        kLiteRtStatusOk);
+    // The dispatch op keeps the signatures' tensors out of the CPU's.
+    dispatch_op_.builtin_code = kTfLiteBuiltinCustom;
+    dispatch_op_.custom_name = internal::kLiteRtDispatchOpCustomName.data();
+    dispatch_op_.prepare = [](TfLiteContext*, TfLiteNode*) {
+      return kTfLiteOk;
+    };
+    dispatch_op_.invoke = [](TfLiteContext*, TfLiteNode*) { return kTfLiteOk; };
+    options->custom_tflite_op_registrations.push_back(&dispatch_op_);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        compiled_model_, LiteRtCompiledModelT::Create(env_, model_, options));
+    LiteRtDestroyOptions(options);
+
+    LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
+                                GetInterpreter(compiled_model_.get()));
+    delegate_kernel_.builtin_code = kTfLiteBuiltinDelegate;
+    delegate_kernel_.custom_name = "AddInputsDelegate";
+    delegate_kernel_.invoke = AddInputs;
+    delegate_ = TfLiteDelegateCreate();
+    delegate_.data_ = &delegate_kernel_;
+    delegate_.Prepare = [](TfLiteContext* context,
+                           TfLiteDelegate* delegate) -> TfLiteStatus {
+      TfLiteIntArray* plan = nullptr;
+      if (context->GetExecutionPlan(context, &plan) != kTfLiteOk) {
+        return kTfLiteError;
+      }
+      return context->ReplaceNodeSubsetsWithDelegateKernels(
+          context, *static_cast<TfLiteRegistration*>(delegate->data_), plan,
+          delegate);
+    };
+    ASSERT_EQ(interpreter->ModifyGraphWithDelegate(&delegate_), kTfLiteOk);
+
+    for (size_t s = 0; s < interpreter->subgraphs_size(); ++s) {
+      tflite::Subgraph* subgraph = interpreter->subgraph(s);
+      for (const std::vector<int>* io :
+           {&subgraph->inputs(), &subgraph->outputs()}) {
+        for (int tensor_index : *io) {
+          RequireBackendBuffer(subgraph->tensor(tensor_index));
+        }
+      }
+    }
+  }
+
+  // Registers the backend's requirements of `tensor`'s buffers.
+  void RequireBackendBuffer(const TfLiteTensor* tensor) {
+    const LiteRtTensorBufferType supported_types[] = {
+        kLiteRtTensorBufferTypeHostMemory};
+    LiteRtTensorBufferRequirements requirements = nullptr;
+    ASSERT_EQ(LiteRtCreateTensorBufferRequirements(
+                  /*num_supported_tensor_buffer_types=*/1, supported_types,
+                  kBackendBufferBytes, /*num_strides=*/0, /*strides=*/nullptr,
+                  &requirements),
+              kLiteRtStatusOk);
+    ASSERT_EQ(compiled_model_->GetBufferContext()->RegisterBufferRequirements(
+                  tensor, LiteRtTensorBufferRequirementsPtr(requirements)),
+              kLiteRtStatusOk);
+  }
+
+  // Host buffers of `bytes` each for the inputs, or the outputs, of the
+  // signature `key`. The fixture destroys them.
+  std::vector<LiteRtTensorBuffer> NewBuffers(
+      absl::string_view key, bool is_input,
+      size_t bytes = kBackendBufferBytes) {
+    auto created = CreateInputOutputBuffersOfType(
+        env_, *model_, key, kLiteRtTensorBufferTypeHostMemory, bytes, is_input);
+    EXPECT_TRUE(created.HasValue());
+    if (!created.HasValue()) {
+      return {};
+    }
+    buffers_.insert(buffers_.end(), created->begin(), created->end());
+    return *created;
+  }
+
+  void Write(LiteRtTensorBuffer buffer, absl::Span<const float> values) {
+    void* address = nullptr;
+    ASSERT_EQ(LiteRtLockTensorBuffer(buffer, &address,
+                                     kLiteRtTensorBufferLockModeWrite),
+              kLiteRtStatusOk);
+    std::memcpy(address, values.data(), values.size() * sizeof(float));
+    ASSERT_EQ(LiteRtUnlockTensorBuffer(buffer), kLiteRtStatusOk);
+  }
+
+  std::vector<float> Read(LiteRtTensorBuffer buffer) {
+    std::vector<float> values(kTestOutputSize, -1.0f);
+    void* address = nullptr;
+    EXPECT_EQ(LiteRtLockTensorBuffer(buffer, &address,
+                                     kLiteRtTensorBufferLockModeRead),
+              kLiteRtStatusOk);
+    if (address != nullptr) {
+      std::memcpy(values.data(), address, kTensorBytes);
+      EXPECT_EQ(LiteRtUnlockTensorBuffer(buffer), kLiteRtStatusOk);
+    }
+    return values;
+  }
+
+  Expected<void> Run(absl::string_view key,
+                     const std::vector<LiteRtTensorBuffer>& inputs,
+                     const std::vector<LiteRtTensorBuffer>& outputs) {
+    bool async = false;
+    return compiled_model_->Run(key, inputs, outputs, async);
+  }
+
+  // The runs so far that registered their buffers.
+  uint64_t Passes() const {
+    return compiled_model_->buffer_registration_passes();
+  }
+
+  // The inputs and the outputs of "sig_a", with the test vectors' inputs.
+  void NewSigABuffers(std::vector<LiteRtTensorBuffer>* inputs,
+                      std::vector<LiteRtTensorBuffer>* outputs) {
+    *inputs = NewBuffers("sig_a", /*is_input=*/true);
+    *outputs = NewBuffers("sig_a", /*is_input=*/false);
+    ASSERT_EQ(inputs->size(), 2);
+    ASSERT_FALSE(outputs->empty());
+    Write((*inputs)[0], kTestInput0Tensor);
+    Write((*inputs)[1], kTestInput1Tensor);
+  }
+
+  static inline bool fail_invoke_ = false;
+  static inline bool reregister_output_in_invoke_ = false;
+
+  LiteRtEnvironmentT* env_ = nullptr;
+  flatbuffers::DetachedBuffer model_buffer_;
+  LiteRtModel model_ = nullptr;
+  // Outlive the interpreter of compiled_model_.
+  TfLiteRegistration dispatch_op_ = {};
+  TfLiteRegistration delegate_kernel_ = {};
+  TfLiteDelegate delegate_ = {};
+  LiteRtCompiledModelT::Ptr compiled_model_;
+  std::vector<LiteRtTensorBuffer> buffers_;
+};
+
+TEST_F(CompiledModelBoundRunTest, RunsOfTheSameBuffersRegisterThemOnce) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  EXPECT_EQ(Passes(), 0);
+
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 1);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+
+  // The same buffers, from other vectors and with other contents.
+  const std::vector<LiteRtTensorBuffer> same_inputs = inputs;
+  const std::vector<LiteRtTensorBuffer> same_outputs = outputs;
+  Write(inputs[0], kTestInput0Tensor_2);
+  Write(inputs[1], kTestInput1Tensor_2);
+  LITERT_ASSERT_OK(Run("sig_a", same_inputs, same_outputs));
+  EXPECT_THAT(Read(outputs[0]),
+              Pointwise(FloatNear(1e-5), kTestOutputTensor_2));
+  Write(inputs[0], kTestInput0Tensor_3);
+  Write(inputs[1], kTestInput1Tensor_3);
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_THAT(Read(outputs[0]),
+              Pointwise(FloatNear(1e-5), kTestOutputTensor_3));
+  EXPECT_EQ(Passes(), 1);
+
+  // The tensors are bound as the first run left them.
+  LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
+                              GetInterpreter(compiled_model_.get()));
+  const TfLiteTensor* output_tensor = interpreter->output_tensor(0);
+  EXPECT_EQ(output_tensor->allocation_type, kTfLiteNonCpu);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      LiteRtTensorBufferPtr registered,
+      compiled_model_->GetBufferContext()->GetTensorBuffer(output_tensor));
+  EXPECT_EQ(registered.get(), outputs[0]);
+}
+
+TEST_F(CompiledModelBoundRunTest, AReplacedBufferIsRegistered) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  ASSERT_EQ(Passes(), 1);
+
+  // Another buffer for an input: registered once, then bound in its turn.
+  std::vector<LiteRtTensorBuffer> other_inputs = inputs;
+  other_inputs[0] = NewBuffers("sig_a", /*is_input=*/true)[0];
+  Write(other_inputs[0], kTestInput0Tensor_2);
+  LITERT_ASSERT_OK(Run("sig_a", other_inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+  const float expected[] = {kTestInput0Tensor_2[0] + kTestInput1Tensor[0],
+                            kTestInput0Tensor_2[1] + kTestInput1Tensor[1]};
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), expected));
+  LITERT_ASSERT_OK(Run("sig_a", other_inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+
+  // Another buffer for the output.
+  const std::vector<LiteRtTensorBuffer> other_outputs =
+      NewBuffers("sig_a", /*is_input=*/false);
+  LITERT_ASSERT_OK(Run("sig_a", other_inputs, other_outputs));
+  EXPECT_EQ(Passes(), 3);
+  EXPECT_THAT(Read(other_outputs[0]), Pointwise(FloatNear(1e-5), expected));
+  LITERT_ASSERT_OK(Run("sig_a", other_inputs, other_outputs));
+  EXPECT_EQ(Passes(), 3);
+
+  // The first buffers again are not the last run's.
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 4);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 4);
+}
+
+TEST_F(CompiledModelBoundRunTest, AResizeRegistersAgain) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  ASSERT_EQ(Passes(), 1);
+
+  // A resize to the shape that the input has changes nothing.
+  LITERT_ASSERT_OK(compiled_model_->ResizeInputTensorNonStrict(
+      /*signature_index=*/0, /*input_index=*/0, kTestInput0Dimensions));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 1);
+
+  // A resize to another shape and back leaves the input with the shape of its
+  // buffer, and every tensor's buffer registered as it was: the next run
+  // registers them all the same.
+  const int other_dimensions[] = {4};
+  LITERT_ASSERT_OK(compiled_model_->ResizeInputTensorNonStrict(
+      /*signature_index=*/0, /*input_index=*/0, other_dimensions));
+  LITERT_ASSERT_OK(compiled_model_->ResizeInputTensorNonStrict(
+      /*signature_index=*/0, /*input_index=*/0, kTestInput0Dimensions));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+}
+
+TEST_F(CompiledModelBoundRunTest, ARunOfAnotherSignatureRegistersAgain) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  const std::vector<LiteRtTensorBuffer> b_inputs =
+      NewBuffers("sig_b", /*is_input=*/true);
+  const std::vector<LiteRtTensorBuffer> b_outputs =
+      NewBuffers("sig_b", /*is_input=*/false);
+  ASSERT_EQ(b_inputs.size(), 2);
+  ASSERT_EQ(b_outputs.size(), 1);
+  Write(b_inputs[0], kTestInput0Tensor_2);
+  Write(b_inputs[1], kTestInput1Tensor_2);
+
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  ASSERT_EQ(Passes(), 1);
+
+  // A run of "sig_b" that registers its buffers unbinds "sig_a".
+  LITERT_ASSERT_OK(Run("sig_b", b_inputs, b_outputs));
+  EXPECT_EQ(Passes(), 2);
+  EXPECT_THAT(Read(b_outputs[0]),
+              Pointwise(FloatNear(1e-5), kTestOutputTensor_2));
+  LITERT_ASSERT_OK(Run("sig_b", b_inputs, b_outputs));
+  EXPECT_EQ(Passes(), 2);
+
+  // And a run of "sig_a" that registers its buffers unbinds "sig_b".
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 3);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 3);
+  LITERT_ASSERT_OK(Run("sig_b", b_inputs, b_outputs));
+  EXPECT_EQ(Passes(), 4);
+}
+
+TEST_F(CompiledModelBoundRunTest, ABufferLockedOnTheHostIsNeverBound) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  ASSERT_EQ(Passes(), 1);
+
+  // An output buffer too small for the backend: locked and given to the CPU
+  // at every run, and unlocked after it.
+  const std::vector<LiteRtTensorBuffer> host_outputs =
+      NewBuffers("sig_a", /*is_input=*/false, kTensorBytes);
+  ASSERT_EQ(host_outputs.size(), 1);
+  Write(inputs[0], kTestInput0Tensor_2);
+  Write(inputs[1], kTestInput1Tensor_2);
+  for (uint64_t run = 2; run <= 4; ++run) {
+    LITERT_ASSERT_OK(Run("sig_a", inputs, host_outputs));
+    EXPECT_EQ(Passes(), run);
+    EXPECT_THAT(Read(host_outputs[0]),
+                Pointwise(FloatNear(1e-5), kTestOutputTensor_2));
+  }
+}
+
+TEST_F(CompiledModelBoundRunTest, ANullInputIsNeverBound) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  ASSERT_EQ(Passes(), 1);
+
+  // The second input is left as the last run bound it.
+  const std::vector<LiteRtTensorBuffer> unbound_inputs = {inputs[0], nullptr};
+  Write(inputs[0], kTestInput0Tensor_2);
+  const float expected[] = {kTestInput0Tensor_2[0] + kTestInput1Tensor[0],
+                            kTestInput0Tensor_2[1] + kTestInput1Tensor[1]};
+  for (uint64_t run = 2; run <= 4; ++run) {
+    LITERT_ASSERT_OK(Run("sig_a", unbound_inputs, outputs));
+    EXPECT_EQ(Passes(), run);
+    EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), expected));
+  }
+}
+
+TEST_F(CompiledModelBoundRunTest, AChangedRequirementRegistersAgain) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  ASSERT_EQ(Passes(), 1);
+
+  LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
+                              GetInterpreter(compiled_model_.get()));
+  ASSERT_NO_FATAL_FAILURE(RequireBackendBuffer(interpreter->output_tensor(0)));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+}
+
+TEST_F(CompiledModelBoundRunTest,
+       ATensorBoundThroughTwoPortsToDifferentBuffersIsNeverBound) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel(/*pass_through=*/true));
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+  // The second output is the tensor of the first input.
+  ASSERT_EQ(outputs.size(), 2);
+
+  // Two buffers for that tensor: only the output's stays registered, and the
+  // input's is the caller's alone.
+  Write(outputs[1], kTestInput0Tensor);
+  for (uint64_t run = 1; run <= 3; ++run) {
+    LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+    EXPECT_EQ(Passes(), run);
+    EXPECT_THAT(Read(outputs[0]),
+                Pointwise(FloatNear(1e-5), kTestOutputTensor));
+  }
+
+  // One buffer for it through both ports is bound.
+  const std::vector<LiteRtTensorBuffer> shared_outputs = {outputs[0],
+                                                          inputs[0]};
+  LITERT_ASSERT_OK(Run("sig_a", inputs, shared_outputs));
+  EXPECT_EQ(Passes(), 4);
+  LITERT_ASSERT_OK(Run("sig_a", inputs, shared_outputs));
+  EXPECT_EQ(Passes(), 4);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+}
+
+TEST_F(CompiledModelBoundRunTest, AFailedRunIsNotBound) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+
+  // A run that registers its buffers and fails.
+  fail_invoke_ = true;
+  EXPECT_THAT(Run("sig_a", inputs, outputs),
+              IsError(kLiteRtStatusErrorRuntimeFailure));
+  EXPECT_EQ(Passes(), 1);
+  fail_invoke_ = false;
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 2);
+
+  // A bound run that fails.
+  fail_invoke_ = true;
+  EXPECT_THAT(Run("sig_a", inputs, outputs),
+              IsError(kLiteRtStatusErrorRuntimeFailure));
+  EXPECT_EQ(Passes(), 2);
+  fail_invoke_ = false;
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 3);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 3);
+}
+
+TEST_F(CompiledModelBoundRunTest, ARegistrationDuringARunLeavesItUnbound) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  std::vector<LiteRtTensorBuffer> inputs, outputs;
+  ASSERT_NO_FATAL_FAILURE(NewSigABuffers(&inputs, &outputs));
+
+  // The delegate registers the output's buffer anew at every run.
+  reregister_output_in_invoke_ = true;
+  for (uint64_t run = 1; run <= 3; ++run) {
+    LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+    EXPECT_EQ(Passes(), run);
+  }
+
+  // Once it no longer does, a run is bound; and the first time it does again,
+  // the run after that one registers.
+  reregister_output_in_invoke_ = false;
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 4);
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 4);
+  reregister_output_in_invoke_ = true;
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 4);
+  reregister_output_in_invoke_ = false;
+  LITERT_ASSERT_OK(Run("sig_a", inputs, outputs));
+  EXPECT_EQ(Passes(), 5);
+  EXPECT_THAT(Read(outputs[0]), Pointwise(FloatNear(1e-5), kTestOutputTensor));
+}
+
+// The registration epoch of a buffer context counts what changes a tensor's
+// binding, and nothing else.
+TEST_F(CompiledModelBoundRunTest, BufferContextCountsChangedRegistrations) {
+  ASSERT_NO_FATAL_FAILURE(CreateModel());
+  LiteRtExternalLiteRtBufferContextT* context =
+      compiled_model_->GetBufferContext();
+  LITERT_ASSERT_OK_AND_ASSIGN(tflite::Interpreter * interpreter,
+                              GetInterpreter(compiled_model_.get()));
+  const TfLiteTensor* tensor = interpreter->output_tensor(0);
+  const TfLiteTensor* other_tensor = interpreter->input_tensor(0);
+  const std::vector<LiteRtTensorBuffer> buffers =
+      NewBuffers("sig_a", /*is_input=*/true);
+  ASSERT_EQ(buffers.size(), 2);
+  // A reference for the context to own.
+  const auto reference = [](LiteRtTensorBuffer buffer) {
+    buffer->Duplicate();
+    return LiteRtTensorBufferPtr(buffer);
+  };
+
+  // A tensor's first buffer.
+  uint64_t epoch = context->registration_epoch();
+  ASSERT_EQ(context->RegisterTensorBuffer(tensor, reference(buffers[0])),
+            kLiteRtStatusOk);
+  EXPECT_EQ(context->registration_epoch(), epoch + 1);
+
+  // The buffer that it has, again: nothing changes.
+  epoch = context->registration_epoch();
+  ASSERT_EQ(context->RegisterTensorBuffer(tensor, reference(buffers[0])),
+            kLiteRtStatusOk);
+  EXPECT_EQ(context->registration_epoch(), epoch);
+  // Nor do lookups change anything.
+  EXPECT_TRUE(context->GetTensorBuffer(tensor).HasValue());
+  EXPECT_TRUE(context->GetBufferRequirements(tensor).HasValue());
+  EXPECT_EQ(context->registration_epoch(), epoch);
+
+  // The same buffer for another tensor, and another buffer for this one.
+  ASSERT_EQ(context->RegisterTensorBuffer(other_tensor, reference(buffers[0])),
+            kLiteRtStatusOk);
+  EXPECT_EQ(context->registration_epoch(), epoch + 1);
+  ASSERT_EQ(context->RegisterTensorBuffer(tensor, reference(buffers[1])),
+            kLiteRtStatusOk);
+  EXPECT_EQ(context->registration_epoch(), epoch + 2);
+
+  // A buffer unregistered; a tensor without one has nothing to unregister.
+  epoch = context->registration_epoch();
+  EXPECT_EQ(context->UnregisterTensorBuffer(tensor), kLiteRtStatusOk);
+  EXPECT_EQ(context->registration_epoch(), epoch + 1);
+  EXPECT_EQ(context->UnregisterTensorBuffer(tensor),
+            kLiteRtStatusErrorNotFound);
+  EXPECT_EQ(context->registration_epoch(), epoch + 1);
+  // The buffer that it had, registered after that, is a new registration.
+  ASSERT_EQ(context->RegisterTensorBuffer(tensor, reference(buffers[1])),
+            kLiteRtStatusOk);
+  EXPECT_EQ(context->registration_epoch(), epoch + 2);
+
+  // Requirements, for a tensor that has some as for one that has none.
+  epoch = context->registration_epoch();
+  ASSERT_NO_FATAL_FAILURE(RequireBackendBuffer(tensor));
+  EXPECT_EQ(context->registration_epoch(), epoch + 1);
+
+  // A buffer registered without a tensor binds nothing.
+  epoch = context->registration_epoch();
+  context->RegisterBuffer(buffers[0]);
+  context->UnregisterBuffer(buffers[0]);
+  EXPECT_EQ(context->registration_epoch(), epoch);
+}
+
 }  // namespace
 }  // namespace litert

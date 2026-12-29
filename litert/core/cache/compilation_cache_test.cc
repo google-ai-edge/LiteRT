@@ -1068,4 +1068,95 @@ TEST(CompilationCacheTest, DifferentShapeSpecializationsChangesHash) {
   LiteRtDestroyOptions(options_512);
 }
 
+TEST(CompilationCacheTest, ConfigLimitRetainsNewlySavedModelWithoutSleep) {
+  const std::string cache_root_path =
+      ::testing::TempDir() + "/ConfigLimitRetainsNewlySavedModel";
+  LITERT_ABORT_IF_ERROR(litert::internal::MkDir(cache_root_path));
+  LITERT_ASSIGN_OR_ABORT(CompilationCache compilation_cache,
+                         CompilationCache::Create(cache_root_path));
+  compilation_cache.SetMaxConfigsPerModel(1);
+
+  LITERT_ASSIGN_OR_ABORT(std::unique_ptr<LiteRtModelT> model,
+                         LoadModelFromFile(litert::testing::GetTestFilePath(
+                             "simple_model.tflite")));
+
+  const std::string model_name = "rapid_config_model";
+  std::optional<CompilationCache::CacheKey> prev_key;
+  for (int i = 0; i < 20; ++i) {
+    SCOPED_TRACE(absl::StrCat("iteration=", i));
+    LiteRtOptionsT options = GetTestOptions();
+    options.version.major += i;
+    LITERT_ASSIGN_OR_ABORT(CompilationCache::CacheKey key,
+                           CompilationCache::GetModelHash(
+                               *model, options, GetTestCompilerPluginInfo()));
+    LITERT_ABORT_IF_ERROR(compilation_cache.SaveModel(*model, key, model_name));
+
+    const std::string current_path = litert::internal::Join(
+        {cache_root_path, model_name, absl::StrCat(key.content_hash),
+         absl::StrCat(key.config_hash, ".tflite")});
+    EXPECT_TRUE(litert::internal::Exists(current_path));
+
+    LITERT_ASSIGN_OR_ABORT(std::optional<LiteRtModelT::Ptr> hit,
+                           compilation_cache.TryLoadModel(key, model_name));
+    EXPECT_TRUE(hit.has_value());
+
+    if (prev_key.has_value()) {
+      const std::string prev_path = litert::internal::Join(
+          {cache_root_path, model_name, absl::StrCat(prev_key->content_hash),
+           absl::StrCat(prev_key->config_hash, ".tflite")});
+      EXPECT_FALSE(litert::internal::Exists(prev_path));
+    }
+    prev_key = key;
+  }
+}
+
+TEST(CompilationCacheTest, GlobalLruRetainsNewlySavedModelWithoutSleep) {
+  const std::string cache_root_path =
+      ::testing::TempDir() + "/GlobalLruRetainsNewlySavedModel";
+  LITERT_ABORT_IF_ERROR(litert::internal::MkDir(cache_root_path));
+  LITERT_ASSIGN_OR_ABORT(CompilationCache compilation_cache,
+                         CompilationCache::Create(cache_root_path));
+
+  LITERT_ASSIGN_OR_ABORT(std::unique_ptr<LiteRtModelT> model,
+                         LoadModelFromFile(litert::testing::GetTestFilePath(
+                             "simple_model.tflite")));
+
+  LITERT_ASSIGN_OR_ABORT(
+      CompilationCache::CacheKey key,
+      CompilationCache::GetModelHash(*model, GetTestOptions(),
+                                     GetTestCompilerPluginInfo()));
+  LITERT_ABORT_IF_ERROR(compilation_cache.SaveModel(*model, key, "temp"));
+  const std::string temp_path = litert::internal::Join(
+      {cache_root_path, "temp", absl::StrCat(key.content_hash),
+       absl::StrCat(key.config_hash, ".tflite")});
+  LITERT_ASSIGN_OR_ABORT(size_t file_size, litert::internal::Size(temp_path));
+  LITERT_ABORT_IF_ERROR(litert::internal::RemoveFile(temp_path));
+  LITERT_ABORT_IF_ERROR(litert::internal::RmDir(
+      litert::internal::Join({cache_root_path, "temp"})));
+
+  // Room for only a single cached model file.
+  compilation_cache.SetMaxTotalSize(file_size + file_size / 2);
+
+  std::optional<std::string> prev_path;
+  for (int i = 0; i < 10; ++i) {
+    SCOPED_TRACE(absl::StrCat("iteration=", i));
+    const std::string model_name = absl::StrCat("model_", i);
+    LITERT_ABORT_IF_ERROR(compilation_cache.SaveModel(*model, key, model_name));
+
+    const std::string current_path = litert::internal::Join(
+        {cache_root_path, model_name, absl::StrCat(key.content_hash),
+         absl::StrCat(key.config_hash, ".tflite")});
+    EXPECT_TRUE(litert::internal::Exists(current_path));
+
+    LITERT_ASSIGN_OR_ABORT(std::optional<LiteRtModelT::Ptr> hit,
+                           compilation_cache.TryLoadModel(key, model_name));
+    EXPECT_TRUE(hit.has_value());
+
+    if (prev_path.has_value()) {
+      EXPECT_FALSE(litert::internal::Exists(*prev_path));
+    }
+    prev_path = current_path;
+  }
+}
+
 }  // namespace litert::internal

@@ -15,12 +15,14 @@
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -28,9 +30,15 @@
 
 #include <gtest/gtest.h>
 #include "cuda_runtime_api.h"
+#include "litert/vendors/nvidia/dispatch/moe_stream_session.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "litert/vendors/nvidia/trtllm/moe_stream_mailbox.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
+#include "weight_loader/streaming/expert_record_layout.h"
+#include "weight_loader/streaming/expert_record_source.h"
+#include "weight_loader/streaming/io_executor.h"
 
 namespace litert::nvidia {
 namespace {
@@ -391,16 +399,11 @@ void ExpectBytes(const void* arena, const void* expected, size_t bytes,
                 << static_cast<int>(want[first]);
 }
 
-// The arena of `layer` holds what the scalar conversions make of the file.
-void ExpectArena(const Layer& layer, bool expect_device,
-                 bool expect_expert_major) {
+void ExpectArenaPieces(const Layer& layer, const LiteRtNvidiaMoeArena& arena,
+                       bool on_device, bool expect_device,
+                       bool expect_expert_major) {
   SCOPED_TRACE(::testing::Message()
                << "experts at " << layer.source.offsets[0]);
-  LiteRtNvidiaMoeArena arena{};
-  bool on_device = false;
-  ASSERT_TRUE(LoadMoeArena(layer.source, layer.shape.experts,
-                           layer.shape.model_dim, layer.shape.hidden_dim,
-                           &arena, &on_device));
   EXPECT_EQ(on_device, expect_device);
   EXPECT_EQ(arena.host_memory != 0, !expect_device);
   EXPECT_EQ(arena.compact_scales, 1);
@@ -438,6 +441,18 @@ void ExpectArena(const Layer& layer, bool expect_device,
               layer.dense_down_scales.size(), "dense down scales");
 }
 
+// The arena of `layer` holds what the scalar conversions make of the file.
+void ExpectArena(const Layer& layer, bool expect_device,
+                 bool expect_expert_major) {
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  ASSERT_TRUE(LoadMoeArena(layer.source, layer.shape.experts,
+                           layer.shape.model_dim, layer.shape.hidden_dim,
+                           &arena, &on_device));
+  ExpectArenaPieces(layer, arena, on_device, expect_device,
+                    expect_expert_major);
+}
+
 size_t LoadedBytes() {
   size_t device = 0;
   size_t host = 0;
@@ -459,6 +474,7 @@ class MoePluginTest : public testing::TestWithParam<const char*> {
     unsetenv("LITERT_NVIDIA_MOE_PREFILL_UNIQUE_ROWS");
   }
   void TearDown() override {
+    ClearAnnouncedMoeArenasForTest();
     SetMoeFailDeviceAllocForTest(false);
     unsetenv("LITERT_NVIDIA_MOE_DEVICE_RESERVE_MB");
     for (const std::string& path : paths_) std::remove(path.c_str());
@@ -645,6 +661,55 @@ TEST_P(MoePluginTest, HostAllocFailureFallsBackToDevice) {
   }
 }
 
+// The loader's staging and working buffers in pageable host memory, as they
+// are where the driver gives out no page-locked memory for them: the arenas
+// hold the bytes of the file all the same, in device memory and in host
+// memory.
+TEST_P(MoePluginTest, LoadsArenasThroughPageableBuffers) {
+  struct ScopedPageableBuffers {
+    ScopedPageableBuffers() {
+      setenv("LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS", "0", 1);
+    }
+    ~ScopedPageableBuffers() {
+      unsetenv("LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS");
+    }
+  } pageable;
+  {
+    // Gemma 4 26B-A4B's layer: every expert piece spans several staging
+    // buffers, which take turns.
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+    const std::vector<Layer> layers = WriteModel(
+        Path("pageable_26b_layer"), {128, 2816, 704, 2112, 1}, 1, 46);
+    ASSERT_EQ(layers.size(), 1u);
+    const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(layers[0]);
+    ASSERT_NE(plugin, nullptr);
+    ExpectArena(layers[0], /*expect_device=*/true, ExpertMajor());
+  }
+  int seed = 47;
+  for (const char* placement : {"device", "host"}) {
+    setenv("LITERT_NVIDIA_MOE_PLACEMENT", placement, 1);
+    const bool on_device = std::strcmp(placement, "device") == 0;
+    // FP32 scales are converted in the working buffers, FP16 ones are not.
+    for (const int scale_type : {0, 1}) {
+      SCOPED_TRACE(::testing::Message()
+                   << placement << ", scale type " << scale_type);
+      const std::vector<Layer> layers = WriteModel(
+          Path(std::string("pageable_") + placement + "_" +
+               std::to_string(scale_type)),
+          {16, 704, 128, 96, scale_type}, 3, ++seed);
+      ASSERT_EQ(layers.size(), 3u);
+      std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+      for (const Layer& layer : layers) {
+        plugins.push_back(Deserialize(layer));
+        ASSERT_NE(plugins.back(), nullptr);
+      }
+      for (const Layer& layer : layers) {
+        ExpectArena(layer, on_device, ExpertMajor());
+      }
+    }
+  }
+}
+
 // A hosted arena keeps its router and dense pieces in device memory: the
 // kernels are handed pointers into that copy, which holds the bytes of the
 // file, and the experts stay in host memory.
@@ -735,6 +800,61 @@ TEST_P(MoePluginTest, KeepsTheModelsOrderForChannelsLargerThanTheStaging) {
       WriteModel(Path("wide_channels"), {1024, 8224, 32, 64, 1}, 1, 11);
   ASSERT_EQ(layers.size(), 1u);
   ExpectArena(layers[0], /*expect_device=*/true, /*expect_expert_major=*/false);
+}
+
+// Standalone LoadMoeArena() retains every arena it hands out even with no live
+// plugin, and ClearAnnouncedMoeArenasForTest() releases them back to baseline.
+TEST_P(MoePluginTest, LoadMoeArenaKeepsPiecesValidWithoutAPlugin) {
+  ClearAnnouncedMoeArenasForTest();
+  size_t dev_before = 0;
+  size_t host_before = 0;
+  MoeArenaBytes(&dev_before, &host_before);
+
+  const std::vector<Layer> layers_a =
+      WriteModel(Path("standalone_a"), {12, 256, 96, 64, 0}, 1, 801);
+  const std::vector<Layer> layers_b =
+      WriteModel(Path("standalone_b"), {12, 256, 96, 64, 1}, 1, 802);
+  ASSERT_EQ(layers_a.size(), 1u);
+  ASSERT_EQ(layers_b.size(), 1u);
+
+  LiteRtNvidiaMoeArena pieces_a{};
+  bool on_device_a = false;
+  ASSERT_TRUE(LoadMoeArena(layers_a[0].source, layers_a[0].shape.experts,
+                           layers_a[0].shape.model_dim,
+                           layers_a[0].shape.hidden_dim, &pieces_a,
+                           &on_device_a));
+
+  LiteRtNvidiaMoeArena pieces_b{};
+  bool on_device_b = false;
+  ASSERT_TRUE(LoadMoeArena(layers_b[0].source, layers_b[0].shape.experts,
+                           layers_b[0].shape.model_dim,
+                           layers_b[0].shape.hidden_dim, &pieces_b,
+                           &on_device_b));
+
+  // Re-loading arena A reuses the same retained arena without adding bytes.
+  const size_t loaded_after_two = LoadedBytes();
+  EXPECT_GT(loaded_after_two, dev_before + host_before);
+  LiteRtNvidiaMoeArena pieces_a_again{};
+  bool on_device_a_again = false;
+  ASSERT_TRUE(LoadMoeArena(layers_a[0].source, layers_a[0].shape.experts,
+                           layers_a[0].shape.model_dim,
+                           layers_a[0].shape.hidden_dim, &pieces_a_again,
+                           &on_device_a_again));
+  EXPECT_EQ(pieces_a_again.gate, pieces_a.gate);
+  EXPECT_EQ(LoadedBytes(), loaded_after_two);
+
+  // Both arenas' original pointers remain readable and match their files.
+  ExpectArenaPieces(layers_a[0], pieces_a, on_device_a, /*expect_device=*/true,
+                    ExpertMajor());
+  ExpectArenaPieces(layers_b[0], pieces_b, on_device_b, /*expect_device=*/true,
+                    ExpertMajor());
+
+  ClearAnnouncedMoeArenasForTest();
+  size_t dev_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&dev_after, &host_after);
+  EXPECT_EQ(dev_after, dev_before);
+  EXPECT_EQ(host_after, host_before);
 }
 
 // A file that is not the one the plan was built from is not loaded.
@@ -2029,6 +2149,7 @@ struct ScopedOffloadOverrides {
     SetMoePostAllocMbOverrideForTest(-1);
     SetMoeFailDeviceAllocForTest(false);
     SetMoeFailHostAllocForTest(false);
+    SetMoeFailHostAllocAfterBytesForTest(-1);
     SetMoeSafePromoteOverrideForTest(-1);
     SetMoePromoteHeadroomMbOverrideForTest(-1);
     SetMoeAllDeviceFreeMbOverrideForTest(0);
@@ -2098,23 +2219,29 @@ struct OffloadBatch {
   }
 };
 
-// Loads a layer of kOffloadShape in host memory with a stage. Its arena
-// stays loaded and keeps the shared prefetch buffer in use at an arena's
-// bytes or more, so that the plans of the batches after it share the buffer
-// at no cost whatever other tests of the process left of it.
-void HoldSharedPrefetchBuffer(const std::string& path, int seed) {
+// Loads a layer of kOffloadShape in host memory with a stage and returns the
+// owning plugin so its arena stays loaded and keeps the shared prefetch buffer
+// in use for the duration of the calling test.
+std::unique_ptr<nvinfer1::IPluginV3> HoldSharedPrefetchBuffer(
+    const std::string& path, int seed) {
   setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host_staged", 1);
   const std::vector<Layer> layers =
       WriteModel(path, kOffloadShape, 1, seed, /*odd_rows=*/false);
-  ASSERT_EQ(layers.size(), 1u);
-  const auto plugin = MakePlugin(layers[0]);
-  ASSERT_NE(plugin, nullptr);
-  ASSERT_NE(Attach(plugin.get()), nullptr);
+  if (layers.size() != 1u) {
+    ADD_FAILURE() << "expected 1 layer";
+    return nullptr;
+  }
+  auto plugin = MakePlugin(layers[0]);
+  if (plugin == nullptr || Attach(plugin.get()) == nullptr) {
+    ADD_FAILURE() << "failed to create/attach prefetch holder plugin";
+    return nullptr;
+  }
   setenv("LITERT_NVIDIA_MOE_PLACEMENT", "", 1);
   MoeArenaOffloadInfo info;
-  ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layers[0].source, &info));
-  ASSERT_FALSE(info.on_device);
-  ASSERT_GE(info.prefetch_bytes, kOffloadArenaAtLeast);
+  EXPECT_TRUE(GetMoeArenaOffloadInfoForTest(layers[0].source, &info));
+  EXPECT_FALSE(info.on_device);
+  EXPECT_GE(info.prefetch_bytes, kOffloadArenaAtLeast);
+  return plugin;
 }
 
 // Six layers placed with 632 MiB free and 600 MiB to stay free for what is
@@ -2383,7 +2510,7 @@ TEST_P(MoePluginTest, BlockArenaPrefillPrefetchMatchesDevice) {
 // buffer. A promoted arena keeps no buffer.
 TEST_P(MoePluginTest, SafePromotionKeepsHeadroomAndAttachesBuffers) {
   ScopedOffloadOverrides overrides;
-  HoldSharedPrefetchBuffer(Path("safe_promotion_hold"), 80);
+  const auto hold = HoldSharedPrefetchBuffer(Path("safe_promotion_hold"), 80);
   if (::testing::Test::HasFatalFailure()) return;
   BlockRig rig(kOffloadShape, 1);
   ASSERT_TRUE(rig.ok());
@@ -2515,7 +2642,7 @@ TEST_P(MoePluginTest, SafePromotionKeepsHeadroomAndAttachesBuffers) {
 // Each switch of the offload, off, gives what there was before it.
 TEST_P(MoePluginTest, OffloadSwitchesOffRevertToBaseline) {
   ScopedOffloadOverrides overrides;
-  HoldSharedPrefetchBuffer(Path("switches_hold"), 90);
+  const auto hold = HoldSharedPrefetchBuffer(Path("switches_hold"), 90);
   if (::testing::Test::HasFatalFailure()) return;
   BlockRig rig(kOffloadShape, 1);
   ASSERT_TRUE(rig.ok());
@@ -2617,12 +2744,236 @@ TEST_P(MoePluginTest, OffloadSwitchesOffRevertToBaseline) {
   }
 }
 
+// Page-locked host memory that runs out partway through a batch: the arenas
+// up to the limit are hosted, the ones after it are loaded into device
+// memory, and every arena holds the bytes of the file.
+TEST_P(MoePluginTest, HostAllocLimitHostsArenasUpToItAndFallsBackAfter) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  struct ScopedLimit {
+    ~ScopedLimit() { SetMoeFailHostAllocAfterBytesForTest(-1); }
+  } restore;
+  const Shape shape = {16, 256, 96, 64, 0};
+  // The bytes of an arena of the shape, from one that is hosted.
+  size_t device_before = 0;
+  size_t host_before = 0;
+  MoeArenaBytes(&device_before, &host_before);
+  {
+    const std::vector<Layer> probe =
+        WriteModel(Path("host_alloc_limit_probe"), shape, 1, 53);
+    ASSERT_EQ(probe.size(), 1u);
+    const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(probe[0]);
+    ASSERT_NE(plugin, nullptr);
+    ExpectArena(probe[0], /*expect_device=*/false, ExpertMajor());
+  }
+  size_t device_start = 0;
+  size_t host_start = 0;
+  MoeArenaBytes(&device_start, &host_start);
+  ASSERT_EQ(device_start, device_before);
+  ASSERT_GT(host_start, host_before);
+  const size_t arena_bytes = host_start - host_before;
+
+  // Page-locked memory for one more arena and half of another.
+  SetMoeFailHostAllocAfterBytesForTest(
+      static_cast<int64_t>(host_start + arena_bytes + arena_bytes / 2));
+  const std::vector<Layer> layers =
+      WriteModel(Path("host_alloc_limit"), shape, 3, 54);
+  ASSERT_EQ(layers.size(), 3u);
+  std::vector<std::unique_ptr<nvinfer1::IPluginV3>> plugins;
+  for (const Layer& layer : layers) {
+    plugins.push_back(Deserialize(layer));
+    ASSERT_NE(plugins.back(), nullptr);
+  }
+  ScopedStderrCapture capture;
+  int hosted = 0;
+  for (const Layer& layer : layers) {
+    LiteRtNvidiaMoeArena arena{};
+    bool on_device = false;
+    ASSERT_TRUE(LoadMoeArena(layer.source, layer.shape.experts,
+                             layer.shape.model_dim, layer.shape.hidden_dim,
+                             &arena, &on_device));
+    if (!on_device) ++hosted;
+    ExpectArena(layer, on_device, ExpertMajor());
+  }
+  const std::string log = capture.Finish();
+  EXPECT_EQ(hosted, 1);
+  size_t device_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(host_after - host_start, arena_bytes);
+  EXPECT_EQ(device_after - device_start, 2 * arena_bytes);
+  // The limit refuses two arenas, each with a warning of its own, and the
+  // batch says how many went to the device.
+  const std::string refusal = "simulated out of memory; loading the arena";
+  const size_t first_refusal = log.find(refusal);
+  ASSERT_NE(first_refusal, std::string::npos) << log;
+  const size_t second_refusal = log.find(refusal, first_refusal + 1);
+  EXPECT_NE(second_refusal, std::string::npos) << log;
+  if (second_refusal != std::string::npos) {
+    EXPECT_EQ(log.find(refusal, second_refusal + 1), std::string::npos) << log;
+  }
+  EXPECT_NE(log.find("2 of the batch's arenas went to device memory"),
+            std::string::npos)
+      << log;
+}
+
+// A hosted arena that fails to load gives the page-locked bytes the limit
+// counted for it back: with one loading thread and room for one arena, the
+// layer after one whose read of the file fails is hosted all the same.
+TEST_P(MoePluginTest, HostAllocLimitGetsBackTheBytesOfAnArenaThatFailsToLoad) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  // One loading thread: the arenas of a batch load one after the other.
+  setenv("LITERT_NVIDIA_MOE_LOAD_THREADS", "1", 1);
+  struct ScopedLimit {
+    ~ScopedLimit() {
+      SetMoeFailHostAllocAfterBytesForTest(-1);
+      setenv("LITERT_NVIDIA_MOE_LOAD_THREADS", "", 1);
+    }
+  } restore;
+  // Nothing that was announced and not loaded joins the batches.
+  ClearAnnouncedMoeArenasForTest();
+  const Shape shape = {16, 256, 96, 64, 0};
+  // The bytes of an arena of the shape, from one that is hosted.
+  size_t device_before = 0;
+  size_t host_before = 0;
+  MoeArenaBytes(&device_before, &host_before);
+  {
+    const std::vector<Layer> probe =
+        WriteModel(Path("host_alloc_refund_probe"), shape, 1, 55);
+    ASSERT_EQ(probe.size(), 1u);
+    const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(probe[0]);
+    ASSERT_NE(plugin, nullptr);
+    ExpectArena(probe[0], /*expect_device=*/false, ExpertMajor());
+  }
+  size_t device_start = 0;
+  size_t host_start = 0;
+  MoeArenaBytes(&device_start, &host_start);
+  ASSERT_EQ(device_start, device_before);
+  ASSERT_GT(host_start, host_before);
+  const size_t arena_bytes = host_start - host_before;
+
+  // Page-locked memory for one more arena and half of another.
+  SetMoeFailHostAllocAfterBytesForTest(
+      static_cast<int64_t>(host_start + arena_bytes + arena_bytes / 2));
+  const std::vector<Layer> layers =
+      WriteModel(Path("host_alloc_refund"), shape, 2, 56);
+  ASSERT_EQ(layers.size(), 2u);
+  // The first layer with its first piece where the file ends: its arena is
+  // page-locked, and the read into it fails.
+  MoeExpertSource failing = layers[0].source;
+  failing.offsets[0] = failing.model_size;
+  // The second layer is announced, so that it loads in the batch of the
+  // first, which is the one asked for: after it.
+  const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(layers[1]);
+  ASSERT_NE(plugin, nullptr);
+  ASSERT_EQ(AnnouncedMoeArenasForTest().size(), 1u);
+  ScopedStderrCapture capture;
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  EXPECT_FALSE(LoadMoeArena(failing, shape.experts, shape.model_dim,
+                            shape.hidden_dim, &arena, &on_device));
+  const std::string log = capture.Finish();
+  // One thread loaded the batch, the read of the first layer failed, and no
+  // arena was refused page-locked memory or went to the device.
+  EXPECT_NE(log.find(" by 1 threads"), std::string::npos) << log;
+  EXPECT_NE(log.find("failed: read failed: unexpected end of file"),
+            std::string::npos)
+      << log;
+  EXPECT_EQ(log.find("simulated out of memory"), std::string::npos) << log;
+  EXPECT_EQ(log.find("device memory"), std::string::npos) << log;
+  // The second layer is loaded by now, in page-locked host memory: the one
+  // arena more that the limit has room for. The first is not loaded.
+  MoeArenaOffloadInfo info;
+  ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layers[1].source, &info));
+  EXPECT_FALSE(info.on_device);
+  EXPECT_FALSE(GetMoeArenaOffloadInfoForTest(failing, &info));
+  size_t device_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(host_after - host_start, arena_bytes);
+  EXPECT_EQ(device_after, device_start);
+  ExpectArena(layers[1], /*expect_device=*/false, ExpertMajor());
+  // Checking it loaded nothing more.
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(host_after - host_start, arena_bytes);
+  EXPECT_EQ(device_after, device_start);
+}
+
+// The line a batch logs about its fallbacks counts the arenas that are in
+// device memory when it is written: one that fell back and then failed to
+// load gave the device its bytes back, and is not among them.
+TEST_P(MoePluginTest, FallbackSummaryCountsTheArenasThatLoaded) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "host", 1);
+  struct ScopedLimit {
+    ~ScopedLimit() { SetMoeFailHostAllocAfterBytesForTest(-1); }
+  } restore;
+  // Nothing that was announced and not loaded joins the batches.
+  ClearAnnouncedMoeArenasForTest();
+  const Shape shape = {16, 256, 96, 64, 0};
+  const std::vector<Layer> layers =
+      WriteModel(Path("fallback_summary"), shape, 2, 57);
+  ASSERT_EQ(layers.size(), 2u);
+  // The first layer with its first piece where the file ends: the read into
+  // its arena fails.
+  MoeExpertSource failing = layers[0].source;
+  failing.offsets[0] = failing.model_size;
+  size_t device_start = 0;
+  size_t host_start = 0;
+  MoeArenaBytes(&device_start, &host_start);
+  // No page-locked memory for any arena: every one takes the fallback.
+  SetMoeFailHostAllocAfterBytesForTest(0);
+  const std::string summary = " of the batch's arenas went to device memory";
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  {
+    // Alone, the layer falls back and fails: no arena of the batch is in
+    // device memory, and the batch has no such line.
+    ScopedStderrCapture capture;
+    EXPECT_FALSE(LoadMoeArena(failing, shape.experts, shape.model_dim,
+                              shape.hidden_dim, &arena, &on_device));
+    const std::string log = capture.Finish();
+    EXPECT_NE(log.find("simulated out of memory; loading the arena"),
+              std::string::npos)
+        << log;
+    EXPECT_NE(log.find("failed: read failed: unexpected end of file"),
+              std::string::npos)
+        << log;
+    EXPECT_EQ(log.find(summary), std::string::npos) << log;
+  }
+  size_t device_after = 0;
+  size_t host_after = 0;
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_EQ(device_after, device_start);
+  EXPECT_EQ(host_after, host_start);
+
+  // In a batch with a layer that loads, one arena went to the device: the
+  // layer that loads.
+  const std::unique_ptr<nvinfer1::IPluginV3> plugin = Deserialize(layers[1]);
+  ASSERT_NE(plugin, nullptr);
+  ASSERT_EQ(AnnouncedMoeArenasForTest().size(), 1u);
+  {
+    ScopedStderrCapture capture;
+    EXPECT_FALSE(LoadMoeArena(failing, shape.experts, shape.model_dim,
+                              shape.hidden_dim, &arena, &on_device));
+    const std::string log = capture.Finish();
+    EXPECT_NE(log.find("WARNING: 1" + summary), std::string::npos) << log;
+    EXPECT_EQ(log.find("WARNING: 2" + summary), std::string::npos) << log;
+  }
+  MoeArenaOffloadInfo info;
+  ASSERT_TRUE(GetMoeArenaOffloadInfoForTest(layers[1].source, &info));
+  EXPECT_TRUE(info.on_device);
+  EXPECT_FALSE(GetMoeArenaOffloadInfoForTest(failing, &info));
+  MoeArenaBytes(&device_after, &host_after);
+  EXPECT_GT(device_after, device_start);
+  EXPECT_EQ(host_after, host_start);
+  ExpectArena(layers[1], /*expect_device=*/true, ExpertMajor());
+}
+
 // The hosted arenas of a load stay within the pinned host budget: the plan
 // gives up some of the reserve for what is allocated after the arenas, down
 // to the headroom at most, to keep more arenas on the device.
 TEST_P(MoePluginTest, HostPinnedBudgetMovesArenasToDevice) {
   ScopedOffloadOverrides overrides;
-  HoldSharedPrefetchBuffer(Path("host_budget_hold"), 100);
+  const auto hold = HoldSharedPrefetchBuffer(Path("host_budget_hold"), 100);
   if (::testing::Test::HasFatalFailure()) return;
   {
     // Without a budget in the way: one device arena and five hosted ones.
@@ -2666,7 +3017,8 @@ TEST_P(MoePluginTest, HostPinnedBudgetMovesArenasToDevice) {
 // the reserve is kept, the plan stays staged, and a WARNING is logged.
 TEST_P(MoePluginTest, DeviceHintReserveSurvivesSmallHostBudget) {
   ScopedOffloadOverrides overrides;
-  HoldSharedPrefetchBuffer(Path("device_hint_budget_hold"), 110);
+  const auto hold =
+      HoldSharedPrefetchBuffer(Path("device_hint_budget_hold"), 110);
   if (::testing::Test::HasFatalFailure()) return;
 
   size_t device_before = 0;
@@ -2733,7 +3085,7 @@ TEST_P(MoePluginTest, DeviceHintReserveSurvivesSmallHostBudget) {
 // the 512 MiB headroom whenever the floor is not met or disabled.
 TEST_P(MoePluginTest, AllDeviceCompletionPromotesEverything) {
   ScopedOffloadOverrides overrides;
-  HoldSharedPrefetchBuffer(Path("all_device_hold"), 115);
+  const auto hold = HoldSharedPrefetchBuffer(Path("all_device_hold"), 115);
   if (::testing::Test::HasFatalFailure()) return;
   BlockRig rig(kOffloadShape, 1);
   ASSERT_TRUE(rig.ok());
@@ -3083,6 +3435,802 @@ TEST_P(MoePluginTest, SoftcapSerializationAndEnqueueMatchesReference) {
     }
   }
   EXPECT_NE(capped_decode, uncapped_decode);
+}
+
+// What the tests below have answer the loader's requests for page-locked
+// memory in the driver's place (CudaPageLockCallForTest): the status it
+// answers with, how often it was asked, how often the driver's own call
+// failed, and whether the call that fails left its error behind.
+std::atomic<int> g_page_lock_answer{0};
+std::atomic<int> g_page_lock_calls{0};
+std::atomic<int> g_page_lock_failures{0};
+std::atomic<bool> g_page_lock_left_error{false};
+
+// Answers g_page_lock_answer and gives no memory, after a cudaMallocHost
+// that fails: a failed call leaves its error behind for cudaGetLastError,
+// and so does this one.
+int AnswerPageLock(void** data, size_t bytes) {
+  static_cast<void>(bytes);
+  g_page_lock_calls.fetch_add(1);
+  *data = nullptr;
+  // More than any host has: the driver refuses at once.
+  void* unused = nullptr;
+  if (cudaMallocHost(&unused, size_t{1} << 60) == cudaSuccess) {
+    cudaFreeHost(unused);
+  }
+  g_page_lock_left_error.store(cudaPeekAtLastError() != cudaSuccess);
+  return g_page_lock_answer.load();
+}
+
+// The driver's own call, counted.
+int CountPageLock(void** data, size_t bytes) {
+  g_page_lock_calls.fetch_add(1);
+  const cudaError_t status = cudaMallocHost(data, bytes);
+  if (status != cudaSuccess) g_page_lock_failures.fetch_add(1);
+  return static_cast<int>(status);
+}
+
+// Has the loader ask for page-locked buffers, whatever the environment of
+// the run says and whatever the driver refused before, and has `call` answer
+// in the driver's place. Puts back, when it goes, the environment, the
+// refusal that was remembered, the driver's call and a CUDA with no error
+// left behind.
+class ScopedPageLockCall {
+ public:
+  ScopedPageLockCall(CudaPageLockCall call, int answer)
+      : refused_(PinnedUploadBuffersRefused().exchange(false)) {
+    if (const char* pinned = std::getenv(kPinnedUploadBuffersEnv)) {
+      had_pinned_ = true;
+      pinned_ = pinned;
+    }
+    setenv(kPinnedUploadBuffersEnv, "1", 1);
+    static_cast<void>(cudaGetLastError());
+    Use(call, answer);
+  }
+  ~ScopedPageLockCall() {
+    CudaPageLockCallForTest().store(nullptr);
+    PinnedUploadBuffersRefused().store(refused_);
+    if (had_pinned_) {
+      setenv(kPinnedUploadBuffersEnv, pinned_.c_str(), 1);
+    } else {
+      unsetenv(kPinnedUploadBuffersEnv);
+    }
+    static_cast<void>(cudaGetLastError());
+  }
+
+  // `call` from here on, with `answer` and the counts starting over.
+  void Use(CudaPageLockCall call, int answer) {
+    g_page_lock_answer.store(answer);
+    g_page_lock_calls.store(0);
+    g_page_lock_failures.store(0);
+    g_page_lock_left_error.store(false);
+    CudaPageLockCallForTest().store(call);
+  }
+
+ private:
+  const bool refused_;
+  bool had_pinned_ = false;
+  std::string pinned_;
+};
+
+// A driver that refuses page-locked memory for a buffer of the loader, with
+// either status a refusal comes with: the arena is loaded through pageable
+// buffers, the error of the refusal is not left behind, and the driver is
+// not asked again.
+TEST_P(MoePluginTest, PageLockRefusalLeavesTheLoaderBuffersPageable) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+  // The one arena of each batch below is loaded on this thread.
+  ClearAnnouncedMoeArenasForTest();
+  int seed = 400;
+  for (const int status :
+       {kCudaErrorMemoryAllocation, kCudaErrorAlreadyMapped}) {
+    SCOPED_TRACE(status);
+    const std::vector<Layer> layers =
+        WriteModel(Path("page_lock_refused_" + std::to_string(status)),
+                   {16, 704, 128, 96, 0}, 1, ++seed);
+    ASSERT_EQ(layers.size(), 1u);
+    const Layer& layer = layers[0];
+    ScopedPageLockCall call(AnswerPageLock, status);
+    LiteRtNvidiaMoeArena arena{};
+    bool on_device = false;
+    ASSERT_TRUE(LoadMoeArena(layer.source, layer.shape.experts,
+                             layer.shape.model_dim, layer.shape.hidden_dim,
+                             &arena, &on_device));
+    // The refusal left its error behind, and the loader took it away.
+    EXPECT_TRUE(g_page_lock_left_error.load());
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    // Asked once, for the first buffer: the ones after it are pageable
+    // unasked.
+    EXPECT_EQ(g_page_lock_calls.load(), 1);
+    EXPECT_TRUE(PinnedUploadBuffersRefused().load());
+    ExpectArena(layer, /*expect_device=*/true, ExpertMajor());
+  }
+}
+
+// Any other error of cudaMallocHost fails the load and is not taken for a
+// refusal: nothing is remembered, and the load after it asks the driver, is
+// given page-locked buffers and succeeds.
+TEST_P(MoePluginTest, AnotherPageLockErrorFailsTheLoadAndIsNotRemembered) {
+  setenv("LITERT_NVIDIA_MOE_PLACEMENT", "device", 1);
+  // The one arena of each batch below is loaded on this thread.
+  ClearAnnouncedMoeArenasForTest();
+  const std::vector<Layer> layers =
+      WriteModel(Path("page_lock_failed"), {16, 704, 128, 96, 0}, 1, 403);
+  ASSERT_EQ(layers.size(), 1u);
+  const Layer& layer = layers[0];
+  ScopedPageLockCall call(AnswerPageLock,
+                          static_cast<int>(cudaErrorInvalidValue));
+  LiteRtNvidiaMoeArena arena{};
+  bool on_device = false;
+  {
+    ScopedStderrCapture capture;
+    EXPECT_FALSE(LoadMoeArena(layer.source, layer.shape.experts,
+                              layer.shape.model_dim, layer.shape.hidden_dim,
+                              &arena, &on_device));
+    const std::string log = capture.Finish();
+    EXPECT_NE(log.find("failed: cudaMallocHost failed: "), std::string::npos)
+        << log;
+  }
+  EXPECT_EQ(g_page_lock_calls.load(), 1);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  // The error the failing call left behind is this test's to take away.
+  static_cast<void>(cudaGetLastError());
+
+  call.Use(CountPageLock, 0);
+  ExpectArena(layer, /*expect_device=*/true, ExpertMajor());
+  EXPECT_GT(g_page_lock_calls.load(), 0);
+  EXPECT_EQ(g_page_lock_failures.load(), 0);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+}
+
+// --- §7 Dynamic storage-tier streaming tests for tfl.custom("moe") ----------
+
+class InMemoryPoolBankSource final
+    : public weight_loader::streaming::ExpertRecordSource {
+ public:
+  InMemoryPoolBankSource(
+      const weight_loader::streaming::ExpertRecordLayout& layout,
+      std::vector<uint8_t> bank,
+      weight_loader::streaming::IoExecutor* executor)
+      : layout_(layout), bank_(std::move(bank)), executor_(executor) {}
+
+  void FailExpert(int32_t expert, LiteRtStatus status) {
+    fail_expert_.store(expert, std::memory_order_release);
+    fail_status_.store(status, std::memory_order_release);
+  }
+
+  const weight_loader::streaming::ExpertRecordLayout& layout() const override {
+    return layout_;
+  }
+  bool direct_io() const override { return false; }
+
+  LiteRtStatus ReadRecord(uint32_t expert, void* dst) override {
+    if (expert >= layout_.num_experts || dst == nullptr ||
+        reinterpret_cast<uintptr_t>(dst) % layout_.record_alignment != 0) {
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    if (static_cast<int32_t>(expert) ==
+        fail_expert_.load(std::memory_order_acquire)) {
+      read_errors_.fetch_add(1, std::memory_order_relaxed);
+      return fail_status_.load(std::memory_order_acquire);
+    }
+    const size_t off = static_cast<size_t>(expert) * layout_.record_stride;
+    std::memcpy(dst, bank_.data() + off, layout_.record_stride);
+    reads_.fetch_add(1, std::memory_order_relaxed);
+    bytes_read_.fetch_add(layout_.record_stride, std::memory_order_relaxed);
+    return kLiteRtStatusOk;
+  }
+
+  void ReadRecordAsync(uint32_t expert, void* dst,
+                       std::function<void(LiteRtStatus)> done) override {
+    if (executor_ == nullptr) {
+      done(ReadRecord(expert, dst));
+      return;
+    }
+    executor_->Submit(
+        [this, expert, dst, done = std::move(done)](bool cancelled) {
+          done(cancelled ? kLiteRtStatusCancelled : ReadRecord(expert, dst));
+        });
+  }
+
+  weight_loader::streaming::StreamCounters counters() const override {
+    weight_loader::streaming::StreamCounters c;
+    c.reads = reads_.load(std::memory_order_relaxed);
+    c.bytes_read = bytes_read_.load(std::memory_order_relaxed);
+    c.read_errors = read_errors_.load(std::memory_order_relaxed);
+    return c;
+  }
+
+ private:
+  weight_loader::streaming::ExpertRecordLayout layout_;
+  std::vector<uint8_t> bank_;
+  weight_loader::streaming::IoExecutor* executor_;
+  std::atomic<int32_t> fail_expert_{-1};
+  std::atomic<LiteRtStatus> fail_status_{kLiteRtStatusOk};
+  std::atomic<uint64_t> reads_{0};
+  std::atomic<uint64_t> bytes_read_{0};
+  std::atomic<uint64_t> read_errors_{0};
+};
+
+// Packs the six expert pieces from a resident model file written by WriteModel
+// into expert-major "odml.moe_expert_records.v1" records (input order 3..8,
+// each field 16-byte padded, record_stride multiple of 4096).
+bool BuildMoeExpertRecordsBankFromResident(const MoeExpertSource& resident,
+                                           int32_t experts, int32_t model_dim,
+                                           int32_t hidden_dim,
+                                           std::vector<uint8_t>* bank_out,
+                                           uint32_t* record_stride_out) {
+  std::FILE* f = std::fopen(resident.model_path.c_str(), "rb");
+  if (f == nullptr) return false;
+  std::vector<uint8_t> pieces[6];
+  for (int i = 0; i < 6; ++i) {
+    pieces[i].resize(static_cast<size_t>(resident.sizes[i]));
+    if (std::fseek(f, static_cast<long>(resident.offsets[i]), SEEK_SET) != 0 ||
+        std::fread(pieces[i].data(), 1, pieces[i].size(), f) !=
+            pieces[i].size()) {
+      std::fclose(f);
+      return false;
+    }
+  }
+  std::fclose(f);
+
+  // Input order 3..8 = [gate_w(0), gate_s(3), up_w(1), up_s(4), down_w(2),
+  // down_s(5)].
+  const int piece_idx[6] = {0, 3, 1, 4, 2, 5};
+  const size_t channels[6] = {
+      static_cast<size_t>(hidden_dim), static_cast<size_t>(hidden_dim),
+      static_cast<size_t>(hidden_dim), static_cast<size_t>(hidden_dim),
+      static_cast<size_t>(model_dim),  static_cast<size_t>(model_dim),
+  };
+  size_t row_bytes[6] = {};
+  size_t field_off[6] = {};
+  size_t cursor = 0;
+  for (int k = 0; k < 6; ++k) {
+    const size_t rows = channels[k] * static_cast<size_t>(experts);
+    row_bytes[k] = pieces[piece_idx[k]].size() / rows;
+    cursor = (cursor + 15u) / 16u * 16u;
+    field_off[k] = cursor;
+    cursor += channels[k] * row_bytes[k];
+  }
+  const size_t stride = ((cursor + 15u) / 16u * 16u + 4095u) / 4096u * 4096u;
+  bank_out->assign(static_cast<size_t>(experts) * stride, 0);
+  for (int32_t e = 0; e < experts; ++e) {
+    uint8_t* rec = bank_out->data() + static_cast<size_t>(e) * stride;
+    for (int k = 0; k < 6; ++k) {
+      const uint8_t* src = pieces[piece_idx[k]].data();
+      uint8_t* dst = rec + field_off[k];
+      for (size_t c = 0; c < channels[k]; ++c) {
+        const size_t model_row =
+            c * static_cast<size_t>(experts) + static_cast<size_t>(e);
+        std::memcpy(dst + c * row_bytes[k], src + model_row * row_bytes[k],
+                    row_bytes[k]);
+      }
+    }
+  }
+  *record_stride_out = static_cast<uint32_t>(stride);
+  return true;
+}
+
+class SessionPoolBinder final : public MoePoolBinder {
+ public:
+  SessionPoolBinder(std::shared_ptr<MoeStreamSession> session,
+                    int32_t pool_slots, int32_t stage_slots)
+      : session_(std::move(session)),
+        pool_slots_(pool_slots),
+        stage_slots_(stage_slots) {}
+
+  bool BindPool(const MoePoolBindSpec& spec,
+                MoePoolBinding* out) noexcept override {
+    if (session_ == nullptr || out == nullptr) return false;
+    MoeStreamSession::PoolGroupSpec s;
+    s.external_buffer_id = spec.external_buffer_id;
+    s.bank_length = spec.bank_length;
+    s.experts = spec.experts;
+    s.top_k = spec.top_k;
+    s.model_dim = spec.model_dim;
+    s.hidden_dim = spec.hidden_dim;
+    s.scale_type = spec.scale_type;
+    s.weight_encoding = spec.weight_encoding;
+    for (int i = 0; i < 3; ++i) s.scale_repeat[i] = spec.scale_repeat[i];
+    s.record_stride = spec.record_stride;
+    s.record_alignment = 4096;
+    s.pool_slots = pool_slots_;
+    auto handle_or = session_->AttachPoolGroup(s);
+    if (!handle_or) return false;
+    last_handle_ = *handle_or;
+    out->device_mailbox = handle_or->device_mailbox();
+    out->device_pool_slot = handle_or->device_pool_slot();
+    out->device_pool_records = handle_or->device_pool_records();
+    out->pool_slots = handle_or->pool_slots();
+    out->pool_slot_stride = handle_or->pool_slot_stride();
+    for (int p = 0; p < 9; ++p) out->piece_offsets[p] = handle_or->piece_offset(p);
+    out->compact_scales = handle_or->compact_scales();
+    out->weight_bits = handle_or->weight_bits();
+    out->centered = handle_or->centered();
+    out->stage_slots = stage_slots_;
+    out->owner = handle_or->owner();
+    return true;
+  }
+
+  const MoeStreamSession::PoolGroupHandle& last_handle() const {
+    return last_handle_;
+  }
+
+ private:
+  std::shared_ptr<MoeStreamSession> session_;
+  int32_t pool_slots_;
+  int32_t stage_slots_;
+  MoeStreamSession::PoolGroupHandle last_handle_;
+};
+
+std::string StreamingTestPath(const char* name) {
+  const char* dir = std::getenv("TEST_TMPDIR");
+  return std::string(dir != nullptr ? dir : "/tmp") + "/moe_stream_" + name +
+         ".bin";
+}
+
+uint16_t FloatToBf16Bits(float v) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  bits += 0x7fffu + ((bits >> 16) & 1u);
+  return static_cast<uint16_t>(bits >> 16);
+}
+
+std::vector<uint16_t> RunPlainMoePlugin(nvinfer1::IPluginV3* proto_for_ws,
+                                        nvinfer1::IPluginV3* attached,
+                                        int32_t rows, int32_t experts,
+                                        int32_t top_k, int32_t model_dim,
+                                        const std::vector<uint16_t>& x,
+                                        const std::vector<float>& top_w,
+                                        const std::vector<int32_t>& top_idx,
+                                        const std::vector<float>& expert_scale,
+                                        cudaStream_t stream,
+                                        int32_t* enqueue_rc_out = nullptr) {
+  auto* build = static_cast<nvinfer1::IPluginV3OneBuild*>(
+      proto_for_ws->getCapabilityInterface(nvinfer1::PluginCapabilityType::kBUILD));
+  auto* rt = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+      attached->getCapabilityInterface(nvinfer1::PluginCapabilityType::kRUNTIME));
+  const size_t y_bytes = static_cast<size_t>(rows) * model_dim * 2;
+  const DeviceBytes d_x = ToDevice(x.data(), y_bytes);
+  const DeviceBytes d_w = ToDevice(top_w.data(), top_w.size() * sizeof(float));
+  const DeviceBytes d_idx =
+      ToDevice(top_idx.data(), top_idx.size() * sizeof(int32_t));
+  const DeviceBytes d_scale =
+      ToDevice(expert_scale.data(), expert_scale.size() * sizeof(float));
+  const DeviceBytes d_y = ToDevice(nullptr, y_bytes);
+  EXPECT_TRUE(d_x && d_w && d_idx && d_scale && d_y);
+
+  nvinfer1::DynamicPluginTensorDesc dyn_in[4] = {};
+  dyn_in[0].desc.dims = nvinfer1::Dims3{1, rows, model_dim};
+  dyn_in[0].desc.type = nvinfer1::DataType::kBF16;
+  dyn_in[1].desc.dims = nvinfer1::Dims3{1, rows, top_k};
+  dyn_in[1].desc.type = nvinfer1::DataType::kFLOAT;
+  dyn_in[2].desc.dims = nvinfer1::Dims3{1, rows, top_k};
+  dyn_in[2].desc.type = nvinfer1::DataType::kINT32;
+  dyn_in[3].desc.dims = nvinfer1::Dims{1, {experts}};
+  dyn_in[3].desc.type = nvinfer1::DataType::kFLOAT;
+  for (auto& d : dyn_in) d.min = d.opt = d.max = d.desc.dims;
+  nvinfer1::DynamicPluginTensorDesc dyn_out = dyn_in[0];
+  const size_t ws_bytes = build->getWorkspaceSize(dyn_in, 4, &dyn_out, 1);
+  EXPECT_GT(ws_bytes, 0u);
+  const DeviceBytes d_ws = ToDevice(nullptr, ws_bytes);
+  EXPECT_TRUE(d_ws);
+
+  nvinfer1::PluginTensorDesc descs[4] = {dyn_in[0].desc, dyn_in[1].desc,
+                                         dyn_in[2].desc, dyn_in[3].desc};
+  nvinfer1::PluginTensorDesc out_desc = descs[0];
+  const void* in[4] = {d_x.get(), d_w.get(), d_idx.get(), d_scale.get()};
+  void* out[1] = {d_y.get()};
+  const int32_t rc =
+      rt->enqueue(descs, &out_desc, in, out, d_ws.get(), stream);
+  if (enqueue_rc_out != nullptr) *enqueue_rc_out = rc;
+  EXPECT_EQ(rc, 0);
+  EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  std::vector<uint16_t> got(static_cast<size_t>(rows) * model_dim, 0);
+  EXPECT_EQ(cudaMemcpy(got.data(), d_y.get(), y_bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  return got;
+}
+
+TEST(MoePluginStreamingTest, StreamedExpertsMatchResidentBitExact) {
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 4;
+  constexpr int32_t kDim = 128;
+  constexpr int32_t kHidden = 64;
+
+  const std::string path = StreamingTestPath("bit_exact");
+  const std::vector<Layer> layers = WriteModel(
+      path, {kExperts, kDim, kHidden, /*dense_hidden=*/64, /*scale_type=*/0}, 1,
+      101, /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  MoeExpertSource resident = layers[0].source;
+  resident.router_scale_type = -1;
+  resident.dense_scale_type = -1;
+  resident.dense_hidden = 0;
+  for (int i = 6; i < 14; ++i) {
+    resident.offsets[i] = 0;
+    resident.sizes[i] = 0;
+  }
+
+  std::vector<uint8_t> bank;
+  uint32_t record_stride = 0;
+  ASSERT_TRUE(BuildMoeExpertRecordsBankFromResident(
+      resident, kExperts, kDim, kHidden, &bank, &record_stride));
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+
+  // Resident reference plugin via runtime-local creator.
+  auto res_creator = NewMoePluginCreator(/*loading_enabled=*/true);
+  const std::unique_ptr<nvinfer1::IPluginV3> res_built(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, resident));
+  ASSERT_NE(res_built, nullptr);
+  auto* res_rt_fields =
+      static_cast<nvinfer1::IPluginV3OneRuntime*>(
+          res_built->getCapabilityInterface(
+              nvinfer1::PluginCapabilityType::kRUNTIME))
+          ->getFieldsToSerialize();
+  const std::unique_ptr<nvinfer1::IPluginV3> res_runtime(
+      res_creator->createPlugin("moe", res_rt_fields,
+                                nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(res_runtime, nullptr);
+  const auto res_attached = Attach(res_runtime.get());
+  ASSERT_NE(res_attached, nullptr);
+
+  std::vector<float> expert_scale(kExperts);
+  for (int e = 0; e < kExperts; ++e) expert_scale[e] = 0.5f + 0.03f * e;
+
+  // Test two pool sizes including the minimum (pool_slots == top_k).
+  for (const int32_t pool_slots : {kTopK, kExperts / 2}) {
+    SCOPED_TRACE(::testing::Message() << "pool_slots=" << pool_slots);
+    auto factory = [&](uint32_t,
+                       const weight_loader::streaming::ExpertRecordLayout& l,
+                       uint64_t, weight_loader::streaming::IoExecutor* exec)
+        -> Expected<
+            std::unique_ptr<weight_loader::streaming::ExpertRecordSource>> {
+      return std::unique_ptr<weight_loader::streaming::ExpertRecordSource>(
+          std::make_unique<InMemoryPoolBankSource>(l, bank, exec));
+    };
+    MoeStreamSessionConfig cfg;
+    cfg.heartbeat_period_us = 1000;
+    cfg.watchdog_timeout_ms = 5000;
+    auto session_or = MoeStreamSession::Create(
+        cfg, factory, CreateCudaMoeStreamDeviceBackend());
+    ASSERT_TRUE(session_or.HasValue()) << session_or.Error().Message();
+    auto session = *session_or;
+    SessionPoolBinder binder(session, pool_slots, /*stage_slots=*/kTopK);
+
+    MoeExpertSource streamed;
+    streamed.scale_type = resident.scale_type;
+    for (int i = 0; i < 6; ++i) streamed.sizes[i] = resident.sizes[i];
+    streamed.stream_external_buffer_id = 11;
+    streamed.stream_record_stride = record_stride;
+
+    const std::unique_ptr<nvinfer1::IPluginV3> str_built(
+        CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, streamed));
+    ASSERT_NE(str_built, nullptr);
+    auto* str_fields =
+        static_cast<nvinfer1::IPluginV3OneRuntime*>(
+            str_built->getCapabilityInterface(
+                nvinfer1::PluginCapabilityType::kRUNTIME))
+            ->getFieldsToSerialize();
+    auto str_creator = NewMoePluginCreator(/*loading_enabled=*/true, &binder);
+    const std::unique_ptr<nvinfer1::IPluginV3> str_runtime(
+        str_creator->createPlugin("moe", str_fields,
+                                  nvinfer1::TensorRTPhase::kRUNTIME));
+    ASSERT_NE(str_runtime, nullptr);
+    const auto str_attached = Attach(str_runtime.get());
+    ASSERT_NE(str_attached, nullptr);
+
+    // Decode (1), verify (4), and prefill waves (32).
+    for (const int32_t rows : {1, 4, 32}) {
+      SCOPED_TRACE(::testing::Message() << "rows=" << rows);
+      std::vector<uint16_t> x(static_cast<size_t>(rows) * kDim);
+      for (size_t i = 0; i < x.size(); ++i) {
+        const int v = static_cast<int>((i * 13 + rows * 7) % 61) - 30;
+        x[i] = FloatToBf16Bits(static_cast<float>(v) * 0.08f);
+      }
+      std::vector<int32_t> top_idx(static_cast<size_t>(rows) * kTopK);
+      std::vector<float> top_w(static_cast<size_t>(rows) * kTopK);
+      for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < kTopK; ++j) {
+          top_idx[static_cast<size_t>(r) * kTopK + j] =
+              (r * 3 + j * 5) % kExperts;
+          top_w[static_cast<size_t>(r) * kTopK + j] = 0.2f + 0.05f * j;
+        }
+      }
+      const std::vector<uint16_t> expected =
+          RunPlainMoePlugin(res_runtime.get(), res_attached.get(), rows,
+                            kExperts, kTopK, kDim, x, top_w, top_idx,
+                            expert_scale, stream);
+      const std::vector<uint16_t> actual =
+          RunPlainMoePlugin(str_runtime.get(), str_attached.get(), rows,
+                            kExperts, kTopK, kDim, x, top_w, top_idx,
+                            expert_scale, stream);
+      EXPECT_EQ(actual, expected);
+      EXPECT_TRUE(session->CheckStatus().HasValue());
+    }
+    session->Stop();
+  }
+  cudaStreamDestroy(stream);
+  std::remove(path.c_str());
+}
+
+TEST(MoePluginStreamingTest, PureHitLaunchesRingNoDoorbell) {
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 4;
+  constexpr int32_t kDim = 128;
+  constexpr int32_t kHidden = 64;
+
+  const std::string path = StreamingTestPath("pure_hit");
+  const std::vector<Layer> layers = WriteModel(
+      path, {kExperts, kDim, kHidden, /*dense_hidden=*/64, /*scale_type=*/0}, 1,
+      103, /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  MoeExpertSource resident = layers[0].source;
+  resident.router_scale_type = -1;
+  resident.dense_scale_type = -1;
+  resident.dense_hidden = 0;
+  for (int i = 6; i < 14; ++i) {
+    resident.offsets[i] = 0;
+    resident.sizes[i] = 0;
+  }
+
+  std::vector<uint8_t> bank;
+  uint32_t record_stride = 0;
+  ASSERT_TRUE(BuildMoeExpertRecordsBankFromResident(
+      resident, kExperts, kDim, kHidden, &bank, &record_stride));
+
+  auto factory = [&](uint32_t,
+                     const weight_loader::streaming::ExpertRecordLayout& l,
+                     uint64_t, weight_loader::streaming::IoExecutor* exec)
+      -> Expected<
+          std::unique_ptr<weight_loader::streaming::ExpertRecordSource>> {
+    return std::unique_ptr<weight_loader::streaming::ExpertRecordSource>(
+        std::make_unique<InMemoryPoolBankSource>(l, bank, exec));
+  };
+  MoeStreamSessionConfig cfg;
+  auto session_or = MoeStreamSession::Create(
+      cfg, factory, CreateCudaMoeStreamDeviceBackend());
+  ASSERT_TRUE(session_or.HasValue()) << session_or.Error().Message();
+  auto session = *session_or;
+  // Pool holds 8 experts while stage holds 4 so we exercise BOTH T0 stage hits
+  // AND T1 host-pool hits without ringing any doorbell.
+  SessionPoolBinder binder(session, /*pool_slots=*/8, /*stage_slots=*/4);
+
+  MoeExpertSource streamed;
+  streamed.scale_type = resident.scale_type;
+  for (int i = 0; i < 6; ++i) streamed.sizes[i] = resident.sizes[i];
+  streamed.stream_external_buffer_id = 12;
+  streamed.stream_record_stride = record_stride;
+
+  const std::unique_ptr<nvinfer1::IPluginV3> built(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, streamed));
+  ASSERT_NE(built, nullptr);
+  auto* fields = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+                     built->getCapabilityInterface(
+                         nvinfer1::PluginCapabilityType::kRUNTIME))
+                     ->getFieldsToSerialize();
+  auto creator = NewMoePluginCreator(/*loading_enabled=*/true, &binder);
+  const std::unique_ptr<nvinfer1::IPluginV3> runtime(creator->createPlugin(
+      "moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(runtime, nullptr);
+  const auto attached = Attach(runtime.get());
+  ASSERT_NE(attached, nullptr);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  std::vector<uint16_t> x(kDim, FloatToBf16Bits(0.25f));
+  std::vector<float> top_w(kTopK, 0.25f);
+  std::vector<float> expert_scale(kExperts, 1.0f);
+
+  // Warm up pool with {0,1,2,3} then {4,5,6,7}.
+  const std::vector<int32_t> set_a = {0, 1, 2, 3};
+  const std::vector<int32_t> set_b = {4, 5, 6, 7};
+  RunPlainMoePlugin(runtime.get(), attached.get(), 1, kExperts, kTopK, kDim, x,
+                    top_w, set_a, expert_scale, stream);
+  RunPlainMoePlugin(runtime.get(), attached.get(), 1, kExperts, kTopK, kDim, x,
+                    top_w, set_b, expert_scale, stream);
+
+  const MoeStreamMetricsSnapshot after_warmup = session->SnapshotMetrics();
+  ASSERT_GT(after_warmup.doorbells, 0);
+
+  // Hit-only sequence: repeat T0 stage hits (set_b) and T1 pool hits
+  // (alternating set_a / set_b — every stage miss is in the 8-slot host pool).
+  for (int step = 0; step < 6; ++step) {
+    RunPlainMoePlugin(runtime.get(), attached.get(), 1, kExperts, kTopK, kDim,
+                      x, top_w, (step % 2 == 0) ? set_b : set_a, expert_scale,
+                      stream);
+  }
+  const MoeStreamMetricsSnapshot after_hits = session->SnapshotMetrics();
+  EXPECT_EQ(after_hits.doorbells, after_warmup.doorbells);
+  EXPECT_GT(after_hits.bypassed_doorbells, after_warmup.bypassed_doorbells);
+  EXPECT_EQ(after_hits.reads, after_warmup.reads);
+  EXPECT_TRUE(session->CheckStatus().HasValue());
+
+  session->Stop();
+  cudaStreamDestroy(stream);
+  std::remove(path.c_str());
+}
+
+TEST(MoePluginStreamingTest, ReadErrorFailsTheLaunchWithoutGarbage) {
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 4;
+  constexpr int32_t kDim = 128;
+  constexpr int32_t kHidden = 64;
+
+  const std::string path = StreamingTestPath("read_error");
+  const std::vector<Layer> layers = WriteModel(
+      path, {kExperts, kDim, kHidden, /*dense_hidden=*/64, /*scale_type=*/0}, 1,
+      107, /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  MoeExpertSource resident = layers[0].source;
+  resident.router_scale_type = -1;
+  resident.dense_scale_type = -1;
+  resident.dense_hidden = 0;
+  for (int i = 6; i < 14; ++i) {
+    resident.offsets[i] = 0;
+    resident.sizes[i] = 0;
+  }
+
+  std::vector<uint8_t> bank;
+  uint32_t record_stride = 0;
+  ASSERT_TRUE(BuildMoeExpertRecordsBankFromResident(
+      resident, kExperts, kDim, kHidden, &bank, &record_stride));
+
+  InMemoryPoolBankSource* raw_source = nullptr;
+  auto factory = [&](uint32_t,
+                     const weight_loader::streaming::ExpertRecordLayout& l,
+                     uint64_t, weight_loader::streaming::IoExecutor* exec)
+      -> Expected<
+          std::unique_ptr<weight_loader::streaming::ExpertRecordSource>> {
+    auto src = std::make_unique<InMemoryPoolBankSource>(l, bank, exec);
+    raw_source = src.get();
+    return std::unique_ptr<weight_loader::streaming::ExpertRecordSource>(
+        std::move(src));
+  };
+  MoeStreamSessionConfig cfg;
+  auto session_or = MoeStreamSession::Create(
+      cfg, factory, CreateCudaMoeStreamDeviceBackend());
+  ASSERT_TRUE(session_or.HasValue()) << session_or.Error().Message();
+  auto session = *session_or;
+  SessionPoolBinder binder(session, /*pool_slots=*/kTopK,
+                           /*stage_slots=*/kTopK);
+
+  MoeExpertSource streamed;
+  streamed.scale_type = resident.scale_type;
+  for (int i = 0; i < 6; ++i) streamed.sizes[i] = resident.sizes[i];
+  streamed.stream_external_buffer_id = 13;
+  streamed.stream_record_stride = record_stride;
+
+  const std::unique_ptr<nvinfer1::IPluginV3> built(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, streamed));
+  ASSERT_NE(built, nullptr);
+  auto* fields = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+                     built->getCapabilityInterface(
+                         nvinfer1::PluginCapabilityType::kRUNTIME))
+                     ->getFieldsToSerialize();
+  auto creator = NewMoePluginCreator(/*loading_enabled=*/true, &binder);
+  const std::unique_ptr<nvinfer1::IPluginV3> runtime(creator->createPlugin(
+      "moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(runtime, nullptr);
+  const auto attached = Attach(runtime.get());
+  ASSERT_NE(attached, nullptr);
+  ASSERT_NE(raw_source, nullptr);
+
+  // Fail expert 9 on read: all routed experts in this launch are {9, 9, 9, 9}
+  // so the output must be exact zeros (no slot-0 fallback garbage) and
+  // device_status + CheckStatus() must fail.
+  raw_source->FailExpert(9, kLiteRtStatusErrorFileIO);
+
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+            cudaSuccess);
+  std::vector<uint16_t> x(kDim, FloatToBf16Bits(1.0f));
+  std::vector<float> top_w(kTopK, 1.0f);
+  std::vector<int32_t> top_idx(kTopK, 9);
+  std::vector<float> expert_scale(kExperts, 1.0f);
+
+  const std::vector<uint16_t> out = RunPlainMoePlugin(
+      runtime.get(), attached.get(), 1, kExperts, kTopK, kDim, x, top_w,
+      top_idx, expert_scale, stream);
+  for (size_t i = 0; i < out.size(); ++i) {
+    EXPECT_EQ(out[i], 0u) << "expected exact zero at col=" << i;
+  }
+  const auto* mb = binder.last_handle().host_mailbox();
+  ASSERT_NE(mb, nullptr);
+  EXPECT_NE(MoePoolHostLoadDeviceStatus(mb), 0u);
+  auto st = session->CheckStatus();
+  ASSERT_FALSE(st.HasValue());
+  EXPECT_EQ(st.Error().Status(), kLiteRtStatusErrorFileIO);
+
+  session->Stop();
+  cudaStreamDestroy(stream);
+  std::remove(path.c_str());
+}
+
+TEST(MoePluginStreamingTest, ArenasAreFreedWithTheLastEngine) {
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 4;
+  constexpr int32_t kDim = 256;
+  constexpr int32_t kHidden = 128;
+
+  ClearAnnouncedMoeArenasForTest();
+  size_t dev0 = 0;
+  size_t host0 = 0;
+  MoeArenaBytes(&dev0, &host0);
+  size_t free0 = 0;
+  size_t total0 = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free0, &total0), cudaSuccess);
+
+  const std::string path = StreamingTestPath("arena_lifetime");
+  const std::vector<Layer> layers = WriteModel(
+      path, {kExperts, kDim, kHidden, /*dense_hidden=*/64, /*scale_type=*/0}, 1,
+      109, /*odd_rows=*/false);
+  ASSERT_EQ(layers.size(), 1u);
+  MoeExpertSource src = layers[0].source;
+  src.router_scale_type = -1;
+  src.dense_scale_type = -1;
+  src.dense_hidden = 0;
+  for (int i = 6; i < 14; ++i) {
+    src.offsets[i] = 0;
+    src.sizes[i] = 0;
+  }
+
+  const std::unique_ptr<nvinfer1::IPluginV3> proto(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, src));
+  ASSERT_NE(proto, nullptr);
+  auto* fields = static_cast<nvinfer1::IPluginV3OneRuntime*>(
+                     proto->getCapabilityInterface(
+                         nvinfer1::PluginCapabilityType::kRUNTIME))
+                     ->getFieldsToSerialize();
+
+  auto creator = NewMoePluginCreator(/*loading_enabled=*/true);
+  // Two runtime engines sharing one resident arena.
+  std::unique_ptr<nvinfer1::IPluginV3> engine1(
+      creator->createPlugin("moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  std::unique_ptr<nvinfer1::IPluginV3> engine2(
+      creator->createPlugin("moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(engine1, nullptr);
+  ASSERT_NE(engine2, nullptr);
+  std::unique_ptr<nvinfer1::IPluginV3> ctx1 = Attach(engine1.get());
+  std::unique_ptr<nvinfer1::IPluginV3> ctx2 = Attach(engine2.get());
+  ASSERT_NE(ctx1, nullptr);
+  ASSERT_NE(ctx2, nullptr);
+
+  size_t dev1 = 0;
+  size_t host1 = 0;
+  MoeArenaBytes(&dev1, &host1);
+  EXPECT_GT(dev1 + host1, dev0 + host0);
+
+  // Destroy the first engine and its context: the shared arena stays alive for
+  // the second engine.
+  ctx1.reset();
+  engine1.reset();
+  size_t dev2 = 0;
+  size_t host2 = 0;
+  MoeArenaBytes(&dev2, &host2);
+  EXPECT_EQ(dev2, dev1);
+  EXPECT_EQ(host2, host1);
+
+  // Destroy the last engine and its context: the arena is freed automatically
+  // with zero lingering bytes in the non-owning registry.
+  ctx2.reset();
+  engine2.reset();
+  size_t dev3 = 0;
+  size_t host3 = 0;
+  MoeArenaBytes(&dev3, &host3);
+  EXPECT_EQ(dev3, dev0);
+  EXPECT_EQ(host3, host0);
+
+  size_t free1 = 0;
+  size_t total1 = 0;
+  ASSERT_EQ(cudaMemGetInfo(&free1, &total1), cudaSuccess);
+  const size_t diff = free0 > free1 ? (free0 - free1) : (free1 - free0);
+  EXPECT_LE(diff, size_t{32} << 20);
+  std::remove(path.c_str());
 }
 
 }  // namespace

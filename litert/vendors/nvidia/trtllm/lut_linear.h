@@ -19,13 +19,13 @@
 #include <cstdint>
 
 #include "cuda_runtime_api.h"  // from @local_cuda
+#include "litert/vendors/nvidia/trtllm/lut_linear_formats.h"  // IWYU pragma: export
 
 // Products over weights whose values are codes into a lookup table, the
-// TFLite blockwise quantization V3 form (BlockwiseQuantization.aux LUTs) of
-// NVIDIA Model Optimizer checkpoints:
-//   NVFP4: 4-bit E2M1 codes, one 8-bit E4M3 scale code per block of 16 input
-//          dims, and one float32 scale per tensor;
-//   FP8:   8-bit E4M3 codes and one float32 scale per tensor.
+// TFLite blockwise quantization V3 form (BlockwiseQuantization.aux LUTs):
+//   NVFP4: E2M1 codes, E4M3 scales per 16 inputs, FP32 tensor scale;
+//   MXFP4: E2M1 codes, UE8M0 scales per 32 inputs;
+//   FP8: E4M3 codes, UE8M0 scales per 32 inputs or an FP32 tensor scale.
 // The weight of output channel n and input dim k is
 //   w[n][k] = tensor_scale * scale_lut[scales[n][k / block]] * code_lut[c]
 // with c = codes[n][k] (block 0: no block scales, the factor is 1). The codes
@@ -34,13 +34,9 @@
 // codes row-major [output_size, input_size / block] bytes.
 //
 // The kernels convert a weight to a float as code_lut[c] * scale_lut[s] and
-// multiply the sums by tensor_scale once: for NVFP4 and FP8 that product is
-// exact in BF16 (at most 6 significant bits, 2^-10 to 2688), so the tensor
-// core path multiplies the exact weights.
-struct LiteRtNvidiaLutTables {
-  float code[256];   // 16 entries for 4-bit codes, 256 for 8-bit ones
-  float scale[256];  // the block scale codes' table
-};
+// multiply the sums by tensor_scale once. For finite weight codes and block
+// scales accepted by LutScaleCodeIsValid, the product is exact in BF16, so
+// the tensor core path multiplies the exact weights.
 
 struct LiteRtNvidiaLutWeights {
   const uint8_t* codes;
@@ -75,6 +71,8 @@ struct LiteRtNvidiaLutLinearArgs {
   int32_t output_size;
   int32_t activation_fn;  // LiteRtNvidiaLutActivation
   LiteRtNvidiaLutWeights weights;
+  // Positive: apply limit * tanh(y / limit) before squared ReLU only.
+  float activation_limit = 0.0f;
 };
 
 // Whether the launches take these weights: 4-bit codes with blocks of 16 or

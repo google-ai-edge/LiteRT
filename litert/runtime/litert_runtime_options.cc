@@ -54,6 +54,9 @@ LiteRtStatus ParseLiteRtRuntimeOptions(const void* data, size_t size,
           LITERT_ASSIGN_OR_RETURN(
               options->selected_signature_keys,
               litert::internal::ParseTomlStringArray(value));
+        } else if (key == "fail_on_compiler_plugin_error") {
+          LITERT_ASSIGN_OR_RETURN(options->fail_on_compiler_plugin_error,
+                                  litert::internal::ParseTomlBool(value));
         }
         return kLiteRtStatusOk;
       });

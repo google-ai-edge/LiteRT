@@ -52,6 +52,7 @@
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/cuda_vmm.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::nvidia {
@@ -180,6 +181,27 @@ class EngineWeightMemoryTest : public ::testing::Test {
                       file_.begin() + piece.source_offset);
   }
 
+  // The memory holds what the store of Store() describes: the pieces of the
+  // file in its segments, and its runs in the stretches between them.
+  void ExpectHoldsTheStore(const EngineWeightMemory& memory,
+                           const TensorRtWeightStore& store) {
+    const auto& ranges = memory.ranges();
+    ASSERT_EQ(ranges.size(), 5u);
+    std::vector<uint8_t> expected(granule_, 0);
+    std::fill_n(expected.begin() + 4096, 8192, 0x11);
+    EXPECT_EQ(Read(ranges[0]), expected);
+    const std::vector<uint8_t> common = Read(ranges[1]);
+    EXPECT_TRUE(HoldsFile(common, store.segments[0].pieces[0]));
+    EXPECT_TRUE(HoldsFile(common, store.segments[0].pieces[1]));
+    expected.assign(granule_, 0);
+    std::fill_n(expected.begin() + 8192, 4096, 0x22);
+    EXPECT_EQ(Read(ranges[2]), expected);
+    EXPECT_TRUE(HoldsFile(Read(ranges[3]), store.segments[1].pieces[0]));
+    expected.assign(granule_, 0);
+    std::fill_n(expected.begin(), 4096, 0x33);
+    EXPECT_EQ(Read(ranges[4]), expected);
+  }
+
   size_t FreeDeviceBytes() {
     size_t free_bytes = 0;
     size_t total = 0;
@@ -280,6 +302,188 @@ TEST_F(EngineWeightMemoryTest, EveryEngineGetsItsOwnCopyWhenSharingIsOff) {
       static_cast<int64_t>(kCommonBytes / 2));
   EXPECT_TRUE(
       HoldsFile(Read((*second)->ranges()[1]), store.segments[0].pieces[0]));
+}
+
+// Upload buffers in pageable host memory, as they are where the driver gives
+// out no page-locked memory for them: the device holds the weights it holds
+// when they are page-locked, the segments read from the file and the runs
+// copied from memory alike.
+TEST_F(EngineWeightMemoryTest, PageableUploadBuffersFillTheSameWeights) {
+  // Every engine its own blocks, so that the second one uploads its segments
+  // too instead of finding the first one's.
+  ScopedEnvironment off("LITERT_NVIDIA_DISPATCH_SHARED_WEIGHT_SEGMENTS", "0");
+  const TensorRtWeightStore store = Store();
+  auto locked = EngineWeightMemory::Create(store, stream_);
+  ASSERT_TRUE(locked.HasValue()) << locked.Error().Message();
+  ScopedEnvironment pageable("LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS", "0");
+  auto unlocked = EngineWeightMemory::Create(store, stream_);
+  ASSERT_TRUE(unlocked.HasValue()) << unlocked.Error().Message();
+
+  EXPECT_EQ((*unlocked)->shared_segment_bytes(), 0);
+  const auto& locked_ranges = (*locked)->ranges();
+  const auto& unlocked_ranges = (*unlocked)->ranges();
+  ASSERT_EQ(unlocked_ranges.size(), locked_ranges.size());
+  size_t next_segment = 0;
+  for (size_t i = 0; i < locked_ranges.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_NE(unlocked_ranges[i].block, locked_ranges[i].block);
+    EXPECT_EQ(unlocked_ranges[i].offset, locked_ranges[i].offset);
+    EXPECT_EQ(unlocked_ranges[i].size, locked_ranges[i].size);
+    const std::vector<uint8_t> locked_bytes = Read(locked_ranges[i]);
+    const std::vector<uint8_t> unlocked_bytes = Read(unlocked_ranges[i]);
+    const bool is_segment =
+        next_segment < store.segments.size() &&
+        locked_ranges[i].offset == store.segments[next_segment].payload_offset;
+    if (!is_segment) {
+      EXPECT_EQ(unlocked_bytes, locked_bytes);
+      continue;
+    }
+    for (const TensorRtWeightPiece& piece :
+         store.segments[next_segment].pieces) {
+      EXPECT_TRUE(std::equal(
+          unlocked_bytes.begin() + piece.segment_offset,
+          unlocked_bytes.begin() + piece.segment_offset + piece.size,
+          locked_bytes.begin() + piece.segment_offset));
+      EXPECT_TRUE(HoldsFile(unlocked_bytes, piece));
+    }
+    ++next_segment;
+  }
+  EXPECT_EQ(next_segment, store.segments.size());
+}
+
+// The copies of host memory go through pageable upload buffers as well.
+TEST_F(EngineWeightMemoryTest, CopiesToTheDeviceThroughPageableUploadBuffers) {
+  ScopedEnvironment pageable("LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS", "0");
+  const uint64_t bytes = (70 << 20) + 12345;
+  void* device = nullptr;
+  ASSERT_EQ(cudaMalloc(&device, bytes), cudaSuccess);
+  const std::vector<HostToDeviceCopy> copies = {
+      {file_.data() + 4096, bytes, device}};
+  auto copied = CopyToDevice(copies, stream_);
+  ASSERT_TRUE(copied.HasValue()) << copied.Error().Message();
+  std::vector<uint8_t> read(bytes);
+  ASSERT_EQ(cudaMemcpy(read.data(), device, bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_TRUE(std::equal(read.begin(), read.end(), file_.begin() + 4096));
+  EXPECT_EQ(cudaFree(device), cudaSuccess);
+}
+
+// What the tests below have answer the weight store's requests for
+// page-locked memory in the driver's place (CudaPageLockCallForTest): the
+// status it answers with, how often it was asked, how often the driver's own
+// call failed, and whether the call that fails left its error behind.
+std::atomic<int> g_page_lock_answer{0};
+std::atomic<int> g_page_lock_calls{0};
+std::atomic<int> g_page_lock_failures{0};
+std::atomic<bool> g_page_lock_left_error{false};
+
+// Answers g_page_lock_answer and gives no memory, after a cudaMallocHost
+// that fails: a failed call leaves its error behind for cudaGetLastError,
+// and so does this one.
+int AnswerPageLock(void** data, size_t bytes) {
+  static_cast<void>(bytes);
+  g_page_lock_calls.fetch_add(1);
+  *data = nullptr;
+  // More than any host has: the driver refuses at once.
+  void* unused = nullptr;
+  if (cudaMallocHost(&unused, size_t{1} << 60) == cudaSuccess) {
+    cudaFreeHost(unused);
+  }
+  g_page_lock_left_error.store(cudaPeekAtLastError() != cudaSuccess);
+  return g_page_lock_answer.load();
+}
+
+// The driver's own call, counted.
+int CountPageLock(void** data, size_t bytes) {
+  g_page_lock_calls.fetch_add(1);
+  const cudaError_t status = cudaMallocHost(data, bytes);
+  if (status != cudaSuccess) g_page_lock_failures.fetch_add(1);
+  return static_cast<int>(status);
+}
+
+// Has `call` answer in the driver's place, whatever the driver refused
+// before. Puts back, when it goes, the refusal that was remembered, the
+// driver's call and a CUDA with no error left behind.
+class ScopedPageLockCall {
+ public:
+  ScopedPageLockCall(CudaPageLockCall call, int answer)
+      : refused_(PinnedUploadBuffersRefused().exchange(false)) {
+    static_cast<void>(cudaGetLastError());
+    Use(call, answer);
+  }
+  ~ScopedPageLockCall() {
+    CudaPageLockCallForTest().store(nullptr);
+    PinnedUploadBuffersRefused().store(refused_);
+    static_cast<void>(cudaGetLastError());
+  }
+
+  // `call` from here on, with `answer` and the counts starting over.
+  void Use(CudaPageLockCall call, int answer) {
+    g_page_lock_answer.store(answer);
+    g_page_lock_calls.store(0);
+    g_page_lock_failures.store(0);
+    g_page_lock_left_error.store(false);
+    CudaPageLockCallForTest().store(call);
+  }
+
+ private:
+  const bool refused_;
+};
+
+// A driver that refuses page-locked memory for an upload buffer, with either
+// status a refusal comes with: the weights are uploaded through pageable
+// buffers, the error of the refusal is not left behind, and the driver is
+// not asked again.
+TEST_F(EngineWeightMemoryTest, PageLockRefusalLeavesTheUploadBuffersPageable) {
+  // Every engine uploads blocks of its own, through buffers it asks for as
+  // page-locked memory whatever the environment of the run says.
+  ScopedEnvironment off("LITERT_NVIDIA_DISPATCH_SHARED_WEIGHT_SEGMENTS", "0");
+  ScopedEnvironment pinned(kPinnedUploadBuffersEnv, "1");
+  const TensorRtWeightStore store = Store();
+  for (const int status :
+       {kCudaErrorMemoryAllocation, kCudaErrorAlreadyMapped}) {
+    SCOPED_TRACE(status);
+    ScopedPageLockCall call(AnswerPageLock, status);
+    auto memory = EngineWeightMemory::Create(store, stream_);
+    ASSERT_TRUE(memory.HasValue()) << memory.Error().Message();
+    // The refusal left its error behind, and the weight store took it away.
+    EXPECT_TRUE(g_page_lock_left_error.load());
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    // Asked once, for the first buffer: the other is pageable unasked.
+    EXPECT_EQ(g_page_lock_calls.load(), 1);
+    EXPECT_TRUE(PinnedUploadBuffersRefused().load());
+    ExpectHoldsTheStore(**memory, store);
+  }
+}
+
+// Any other error of cudaMallocHost fails the upload and is not taken for a
+// refusal: nothing is remembered, and the upload after it asks the driver, is
+// given page-locked buffers and succeeds.
+TEST_F(EngineWeightMemoryTest,
+       AnotherPageLockErrorFailsTheUploadAndIsNotRemembered) {
+  ScopedEnvironment off("LITERT_NVIDIA_DISPATCH_SHARED_WEIGHT_SEGMENTS", "0");
+  ScopedEnvironment pinned(kPinnedUploadBuffersEnv, "1");
+  const TensorRtWeightStore store = Store();
+  ScopedPageLockCall call(AnswerPageLock,
+                          static_cast<int>(cudaErrorInvalidValue));
+  auto failed = EngineWeightMemory::Create(store, stream_);
+  ASSERT_FALSE(failed.HasValue());
+  EXPECT_EQ(failed.Error().Status(), kLiteRtStatusErrorRuntimeFailure);
+  EXPECT_NE(failed.Error().Message().find("cudaMallocHost failed"),
+            std::string::npos)
+      << failed.Error().Message();
+  EXPECT_EQ(g_page_lock_calls.load(), 1);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  // The error the failing call left behind is this test's to take away.
+  static_cast<void>(cudaGetLastError());
+
+  call.Use(CountPageLock, 0);
+  auto memory = EngineWeightMemory::Create(store, stream_);
+  ASSERT_TRUE(memory.HasValue()) << memory.Error().Message();
+  EXPECT_GT(g_page_lock_calls.load(), 0);
+  EXPECT_EQ(g_page_lock_failures.load(), 0);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  ExpectHoldsTheStore(**memory, store);
 }
 
 TEST_F(EngineWeightMemoryTest, RejectsAModelFileThatChanged) {
