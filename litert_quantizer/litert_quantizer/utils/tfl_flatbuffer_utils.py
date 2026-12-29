@@ -86,6 +86,7 @@ TFL_OP_NAME_TO_CODE = immutabledict.immutabledict({
     _TFLOpName.MIRROR_PAD: qtyping.BuiltinOperator.MIRROR_PAD,
     _TFLOpName.SPACE_TO_DEPTH: qtyping.BuiltinOperator.SPACE_TO_DEPTH,
     _TFLOpName.RELU: qtyping.BuiltinOperator.RELU,
+    _TFLOpName.EXP: qtyping.BuiltinOperator.EXP,
 })
 
 TFL_OP_CODE_TO_NAME = immutabledict.immutabledict(

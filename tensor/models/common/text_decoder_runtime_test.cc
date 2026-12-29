@@ -25,9 +25,11 @@ limitations under the License.
 #include <cstdlib>
 #include <deque>
 #include <filesystem>  // NOLINT(build/c++17)
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <system_error>  // NOLINT(build/c++11)
 #include <utility>
@@ -72,6 +74,8 @@ limitations under the License.
 #endif
 
 ABSL_DECLARE_FLAG(bool, benchmark);
+ABSL_DECLARE_FLAG(bool, benchmark_pair_sample);
+ABSL_DECLARE_FLAG(int, benchmark_runs);
 ABSL_DECLARE_FLAG(bool, low_memory);
 ABSL_DECLARE_FLAG(int, max_new_tokens);
 ABSL_DECLARE_FLAG(std::string, performance_report);
@@ -1007,6 +1011,71 @@ TEST(PerformanceReportTest, BenchmarkIncludesReleasedPrefillAndDecode) {
   EXPECT_THAT(warm_json, HasSubstr(R"("warmup":true)"));
 }
 
+TEST(PerformanceReportTest, PairedSampleRequiresOneReportedBenchmark) {
+  // Upstream OSS gtest_main without `--define=absl=1` does not save Abseil
+  // flags between tests, and `absl::FlagSaver` inside TEST() triggers
+  // ClangTidy.
+  const bool saved_pair_sample = absl::GetFlag(FLAGS_benchmark_pair_sample);
+  const int saved_runs = absl::GetFlag(FLAGS_benchmark_runs);
+  absl::Cleanup restore_flags = [=] {
+    absl::SetFlag(&FLAGS_benchmark_pair_sample, saved_pair_sample);
+    absl::SetFlag(&FLAGS_benchmark_runs, saved_runs);
+  };
+  FakeDeferredControl ctrl;
+  absl::SetFlag(&FLAGS_benchmark_pair_sample, true);
+  const std::string dir = MakeReportDir("perf_pair");
+  const std::string path = testing::JoinPath(dir, "pair.json");
+  EXPECT_EQ(RunSyntheticCli(&ctrl, path).code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(RunSyntheticCli(&ctrl, "", true).code(),
+            absl::StatusCode::kInvalidArgument);
+  absl::SetFlag(&FLAGS_benchmark_runs, 2);
+  EXPECT_EQ(RunSyntheticCli(&ctrl, path, true).code(),
+            absl::StatusCode::kInvalidArgument);
+  absl::SetFlag(&FLAGS_benchmark_runs, 1);
+
+  std::ostringstream captured;
+  std::streambuf* saved_cout = std::cout.rdbuf(captured.rdbuf());
+  absl::Cleanup restore_cout = [&] { std::cout.rdbuf(saved_cout); };
+
+  ASSERT_OK(RunSyntheticCli(&ctrl, path, true));
+  const std::string stdout_text = captured.str();
+  EXPECT_THAT(stdout_text, Not(HasSubstr("BENCHMARK_JSONL:")));
+  EXPECT_THAT(stdout_text, Not(HasSubstr("[GENERATED TEXT]")));
+  const char* cursor = stdout_text.c_str();
+  minijson::value root;
+  ASSERT_EQ(minijson::parse(cursor, root), minijson::no_error);
+  const auto* object = root.as<minijson::object>();
+  ASSERT_NE(object, nullptr);
+  minijson::value field;
+  EXPECT_TRUE(object->at("vocab_size", &field));
+  EXPECT_TRUE(object->at("weights_mode", &field));
+  EXPECT_TRUE(object->at("prefill_compiled_decode", &field));
+  EXPECT_TRUE(object->at("input", &field));
+  EXPECT_TRUE(object->at("output", &field));
+
+  ASSERT_OK_AND_ASSIGN(const std::string json, testing::ReadFileContents(path));
+  EXPECT_THAT(json, Not(HasSubstr(R"("input":)")));
+  EXPECT_THAT(json, Not(HasSubstr(R"("output":)")));
+  EXPECT_THAT(json, Not(HasSubstr("private-")));
+
+  // Existing report path fails before emitting token IDs.
+  captured.str("");
+  captured.clear();
+  EXPECT_THAT(RunSyntheticCli(&ctrl, path, true),
+              ::absl_testing::StatusIs(absl::StatusCode::kAlreadyExists));
+  EXPECT_THAT(captured.str(), ::testing::IsEmpty());
+
+  // Malformed backend report fails in WritePerformanceReport before stdout.
+  captured.str("");
+  captured.clear();
+  ctrl.report_json = "{}{}";
+  EXPECT_THAT(RunSyntheticCli(&ctrl, testing::JoinPath(dir, "pair_bad.json"),
+                              true),
+              ::absl_testing::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(captured.str(), ::testing::IsEmpty());
+}
+
 TEST(PerformanceReportTest, ReportsOpenAndMalformedBackendErrors) {
   FakeDeferredControl ctrl;
   const std::string dir = MakeReportDir("perf_errors");
@@ -1409,6 +1478,23 @@ TEST(PipelinedDecodeTest, NonPipelinedSingleStepsReportDecodeCompileTime) {
   ASSERT_OK_AND_ASSIGN(const int first3, top_k_rt->PrefillNextToken({1, 2}));
   ASSERT_OK(top_k_rt->AppendTopK({first3}, /*top_k=*/4).status());
   EXPECT_GE(top_k_rt->last_prefill_compile_duration(), absl::Milliseconds(1));
+}
+
+TEST(PipelinedDecodeTest, BenchmarkIdentifiesDecodeCompiledDuringPrefill) {
+  using Runtime = TextDecoderRuntime<FakePipelinedTraits>;
+  FakeDeferredControl ctrl;
+  ctrl.compile_delay = absl::Milliseconds(1);
+  ASSERT_OK_AND_ASSIGN(
+      auto runtime,
+      Runtime::CreateSynthetic({}, {.max_seq_len = 16, .prefill_chunk_size = 2},
+                               std::make_unique<FakeDeferredBackend>(&ctrl)));
+  // The third prompt token uses the decode pass, not another full chunk.
+  ASSERT_OK_AND_ASSIGN(
+      const auto metrics,
+      runtime->Benchmark({.prefill_tokens = 3, .decode_steps = 1}));
+  EXPECT_TRUE(metrics.prefill_compiled_decode);
+  EXPECT_GT(metrics.decode_compile_ms, 0);
+  EXPECT_GE(metrics.prefill_compile_ms, metrics.decode_compile_ms);
 }
 
 TEST(PipelinedDecodeTest, BenchmarkValidatesSamplingOptions) {
