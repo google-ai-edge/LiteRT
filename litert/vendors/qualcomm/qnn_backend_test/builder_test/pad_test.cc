@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include "litert/vendors/qualcomm/core/builders/pad_op_builder.h"
 #include "litert/vendors/qualcomm/core/tensor_pool.h"
+#include "litert/vendors/qualcomm/core/utils/qnn_validation_test_utils.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
 #include "litert/vendors/qualcomm/qnn_backend_test/test_utils.h"
@@ -178,8 +179,13 @@ void ExpectQuantizedPadV2ConstantValue(Qnn_DataType_t data_type, T pad_value) {
 }
 
 TEST_P(PadOpBuilderQnnModelTest, FloatPadValidatesWithQnn) {
-  EXPECT_TRUE(ValidateQnnPadModel(qnn_model_,
-                                  BuildFloatPadOp(tensor_pool_)));
+  const auto validation = CaptureQnnValidation([&] {
+    return ValidateQnnPadModel(qnn_model_, BuildFloatPadOp(tensor_pool_));
+  });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
 }
 
 TEST_P(PadOpBuilderQnnModelTest,
