@@ -41,7 +41,6 @@ limitations under the License.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -86,7 +85,6 @@ limitations under the License.
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
-#include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
@@ -3130,16 +3128,16 @@ class MlDriftLayoutForwardPass : public ForwardPass {
     } else {
       LRT_TENSOR_RETURN_IF_ERROR(state_->env.queue()->WaitForCompletion());
     }
-    if (!profiled_ && std::getenv("LRT_PROFILE") != nullptr &&
-        (std::string_view(std::getenv("LRT_PROFILE")) == "1" ||
-         std::string_view(std::getenv("LRT_PROFILE")) == "2")) {
+    const internal::ProfileMode profile_mode =
+        profiled_ ? internal::ProfileMode::kOff
+                  : internal::GetProfileModeFromEnv();
+    if (profile_mode != internal::ProfileMode::kOff) {
       profiled_ = true;
       // Wait for `env.queue()` and re-upload `in_head_` / `in_kv_write_pos_`
       // before `Profile()` runs on `profiling_queue()`, because ML Drift's
       // memory manager may reuse input buffers for later internal tensors
-      // during `Enqueue()`. Note: `Profile()` re-runs against already-mutated
-      // in-place state, which can affect subsequent steps when profiling
-      // stateful models.
+      // during `Enqueue()`. Snapshot and restore all mutable externally-bound
+      // state tensors so replay cannot corrupt subsequent steps.
       LRT_TENSOR_RETURN_IF_ERROR(state_->env.queue()->WaitForCompletion());
       for (size_t i = 0; i < in_head_.size(); ++i) {
         if (in_head_[i] == nullptr) continue;
@@ -3152,20 +3150,78 @@ class MlDriftLayoutForwardPass : public ForwardPass {
             kv_write_pos_host_.data(), state_->env.queue(), /*async=*/false));
       }
       LRT_TENSOR_RETURN_IF_ERROR(state_->env.queue()->WaitForCompletion());
-      auto prof = runner_->Profile();
-      if (prof.ok()) {
-        if (std::string_view(std::getenv("LRT_PROFILE")) == "2") {
-          internal::LogCompactProfile(*prof, graph_.seq_len, graph_.cache_len);
-        } else {
-          const std::string report = prof->GetDetailedReport();
-          std::cerr << "\n=== ML Drift Profile (seq_len=" << graph_.seq_len
-                    << ", cache_len=" << graph_.cache_len << ") ===\n"
-                    << report << "\n";
-          ABSL_LOG(INFO) << "=== ML Drift Profile (seq_len=" << graph_.seq_len
-                         << ", cache_len=" << graph_.cache_len << ") ===\n"
-                         << report;
+      std::vector<ml_drift::cl::Tensor*> mutable_tensors;
+      if (has_bound_device_state_) {
+        const internal::MutableProfileStates targets =
+            internal::CollectMutableProfileStates(layout_, graph_.cache_len,
+                                                  in_graph_kv_writes_);
+        const auto add_if_allocated = [&](ml_drift::cl::Tensor* tensor) {
+          if (tensor != nullptr &&
+              tensor->GetMemoryPtrForWriting() != nullptr) {
+            mutable_tensors.push_back(tensor);
+          }
+        };
+        for (int l : targets.kv_layers) {
+          if (l < static_cast<int>(state_->key_caches.size())) {
+            add_if_allocated(&state_->key_caches[l]);
+          }
+          if (l < static_cast<int>(state_->value_caches.size())) {
+            add_if_allocated(&state_->value_caches[l]);
+          }
+        }
+        for (int l : targets.conv_layers) {
+          if (l < static_cast<int>(state_->conv_states.size())) {
+            add_if_allocated(&state_->conv_states[l]);
+          }
+        }
+        for (int l : targets.recurrent_layers) {
+          if (l < static_cast<int>(state_->recurrent_states.size())) {
+            add_if_allocated(&state_->recurrent_states[l]);
+          }
         }
       }
+      std::vector<ml_drift::cl::Tensor> backups;
+      LRT_TENSOR_RETURN_IF_ERROR(internal::RunProfileWithStateRestore(
+          profile_mode, "ML Drift", graph_.seq_len, graph_.cache_len,
+          [&]() -> absl::Status {
+            if (mutable_tensors.empty()) return absl::OkStatus();
+            backups.resize(mutable_tensors.size());
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              LRT_TENSOR_RETURN_IF_ERROR(ml_drift::cl::CreateTensor(
+                  state_->env.context(), mutable_tensors[i]->GetDescriptor(),
+                  &backups[i]));
+            }
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              if (absl::Status status = CopyGpuTensorFull(
+                      state_->env, *mutable_tensors[i], backups[i]);
+                  !status.ok()) {
+                if (i > 0) {
+                  state_->env.queue()->WaitForCompletion().IgnoreError();
+                }
+                return status;
+              }
+            }
+            return state_->env.queue()->WaitForCompletion();
+          },
+          [&]() -> absl::Status {
+            if (mutable_tensors.empty()) return absl::OkStatus();
+            if (state_->env.profiling_queue() != nullptr) {
+              LRT_TENSOR_RETURN_IF_ERROR(
+                  state_->env.profiling_queue()->WaitForCompletion());
+            }
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              if (absl::Status status = CopyGpuTensorFull(
+                      state_->env, backups[i], *mutable_tensors[i]);
+                  !status.ok()) {
+                if (i > 0) {
+                  state_->env.queue()->WaitForCompletion().IgnoreError();
+                }
+                return status;
+              }
+            }
+            return state_->env.queue()->WaitForCompletion();
+          },
+          [&]() { return runner_->Profile(); }));
     }
     if (timing && !inputs.skip_logits) {
       LogDecodeTiming(t_start, t_enqueue, t_enqueued, handled_on_device);

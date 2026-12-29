@@ -548,13 +548,34 @@ cc_library(
     hdrs = ["ml_drift_profile.h"],
     visibility = ["//visibility:private"],
     deps = [
+        ":decoder_forward_pass",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
         "@ml_drift//ml_drift/common:shape",
         "@ml_drift//ml_drift/common:types",
+        "@ml_drift//ml_drift/common/task:profiling_info",
+    ],
+)
+
+cc_test(
+    name = "ml_drift_profile_test",
+    srcs = ["ml_drift_profile_test.cc"],
+    deps = [
+        ":decoder_forward_pass",
+        ":ml_drift_profile",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/log:scoped_mock_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
         "@ml_drift//ml_drift/common/task:profiling_info",
     ],
 )

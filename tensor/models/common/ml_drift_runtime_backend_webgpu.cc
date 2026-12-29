@@ -36,7 +36,6 @@ limitations under the License.
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -65,7 +64,6 @@ limitations under the License.
 #include "ml_drift/common/model.h"  // from @ml_drift
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
-#include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
@@ -1027,11 +1025,6 @@ std::optional<bool> GetEnvBool(const char* name) {
   const char* value = std::getenv(name);
   if (value == nullptr || value[0] == '\0') return std::nullopt;
   return absl::string_view(value) != "0";
-}
-
-std::string ProfileMode() {
-  const char* prof = std::getenv("LRT_PROFILE");
-  return prof != nullptr ? std::string(prof) : std::string();
 }
 
 bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t* out) {
@@ -2782,26 +2775,101 @@ class MlDriftWebGpuLayoutForwardPass : public ForwardPass {
       }
     }
 
-    const std::string prof = ProfileMode();
-    if (!profiled_ && (prof == "1" || prof == "2")) {
+    const internal::ProfileMode profile_mode =
+        profiled_ ? internal::ProfileMode::kOff
+                  : internal::GetProfileModeFromEnv();
+    if (profile_mode != internal::ProfileMode::kOff) {
       profiled_ = true;
-      // Profiling re-executes the model against the already updated state.
+      // Snapshot and restore mutable externally-bound state so repeated
+      // profiling dispatches cannot corrupt subsequent steps.
       LRT_TENSOR_RETURN_IF_ERROR(upload_inputs());
       LRT_TENSOR_RETURN_IF_ERROR(env.WaitForCompletion());
-      absl::StatusOr<ml_drift::ProfilingInfo> info = runner_->Profile();
-      if (info.ok()) {
-        if (prof == "2") {
-          internal::LogCompactProfile(*info, graph_.seq_len, graph_.cache_len);
-        } else {
-          const std::string report = info->GetDetailedReport();
-          std::cerr << "\n=== ML Drift WebGPU Profile (seq_len="
-                    << graph_.seq_len << ", cache_len=" << graph_.cache_len
-                    << ") ===\n"
-                    << report << "\n";
+      std::vector<WebGpuTensor*> mutable_tensors;
+      if (has_bound_device_state_) {
+        const internal::MutableProfileStates targets =
+            internal::CollectMutableProfileStates(layout_, graph_.cache_len,
+                                                  in_graph_kv_writes_);
+        const auto add_if_allocated = [&](WebGpuTensor* tensor) {
+          if (tensor != nullptr && tensor->IsValidMemory()) {
+            mutable_tensors.push_back(tensor);
+          }
+        };
+        for (int l : targets.kv_layers) {
+          if (l < static_cast<int>(state_->key_caches.size())) {
+            add_if_allocated(&state_->key_caches[l]);
+          }
+          if (l < static_cast<int>(state_->value_caches.size())) {
+            add_if_allocated(&state_->value_caches[l]);
+          }
         }
-      } else {
-        ABSL_LOG(WARNING) << "WebGPU profiling failed: " << info.status();
+        for (int l : targets.conv_layers) {
+          if (l < static_cast<int>(state_->conv_states.size())) {
+            add_if_allocated(&state_->conv_states[l]);
+          }
+        }
+        for (int l : targets.recurrent_layers) {
+          if (l < static_cast<int>(state_->recurrent_states.size())) {
+            add_if_allocated(&state_->recurrent_states[l]);
+          }
+        }
       }
+      std::vector<WebGpuTensor> backups;
+      const auto check_errors = [&](int errors_before, int oom_before,
+                                    absl::string_view what) -> absl::Status {
+        const int errors =
+            env.GetDeviceUnhandledErrorsTotalCount() - errors_before;
+        if (errors <= 0) return absl::OkStatus();
+        const int ooms =
+            env.GetDeviceUnhandledErrorsOutOfMemoryCount() - oom_before;
+        const std::string message =
+            absl::StrCat("WebGPU reported ", errors, " error(s) (", ooms,
+                         " out of memory) while ", what);
+        return ooms > 0 ? absl::ResourceExhaustedError(message)
+                        : absl::InternalError(message);
+      };
+      LRT_TENSOR_RETURN_IF_ERROR(internal::RunProfileWithStateRestore(
+          profile_mode, "ML Drift WebGPU", graph_.seq_len, graph_.cache_len,
+          [&]() -> absl::Status {
+            if (mutable_tensors.empty()) return absl::OkStatus();
+            const int errors_before = env.GetDeviceUnhandledErrorsTotalCount();
+            const int oom_before =
+                env.GetDeviceUnhandledErrorsOutOfMemoryCount();
+            backups.resize(mutable_tensors.size());
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              LRT_TENSOR_RETURN_IF_ERROR(::ml_drift::webgpu::CreateTensor(
+                  env.device(), mutable_tensors[i]->GetDescriptor(),
+                  &backups[i]));
+            }
+            // Under native Dawn, `CreateTensor` may return OK with an error
+            // buffer on OOM; check before encoding so OOM skips `Submit`.
+            LRT_TENSOR_RETURN_IF_ERROR(env.WaitForCompletion());
+            LRT_TENSOR_RETURN_IF_ERROR(check_errors(
+                errors_before, oom_before, "allocating profile backups"));
+            wgpu::CommandEncoder encoder = env.device().CreateCommandEncoder();
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              LRT_TENSOR_RETURN_IF_ERROR(
+                  CopyGpuTensorFull(encoder, *mutable_tensors[i], backups[i]));
+            }
+            LRT_TENSOR_RETURN_IF_ERROR(state_->Submit(encoder));
+            return check_errors(errors_before, oom_before,
+                                "submitting profile backups");
+          },
+          [&]() -> absl::Status {
+            if (mutable_tensors.empty()) return absl::OkStatus();
+            LRT_TENSOR_RETURN_IF_ERROR(env.WaitForCompletion());
+            const int errors_before = env.GetDeviceUnhandledErrorsTotalCount();
+            const int oom_before =
+                env.GetDeviceUnhandledErrorsOutOfMemoryCount();
+            wgpu::CommandEncoder encoder = env.device().CreateCommandEncoder();
+            for (size_t i = 0; i < mutable_tensors.size(); ++i) {
+              LRT_TENSOR_RETURN_IF_ERROR(
+                  CopyGpuTensorFull(encoder, backups[i], *mutable_tensors[i]));
+            }
+            LRT_TENSOR_RETURN_IF_ERROR(state_->Submit(encoder));
+            return check_errors(errors_before, oom_before,
+                                "restoring profile backups");
+          },
+          [&]() { return runner_->Profile(); }));
     }
     return outputs;
   }

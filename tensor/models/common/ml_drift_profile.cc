@@ -18,20 +18,67 @@ limitations under the License.
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdlib>
+#include <iostream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/functional/function_ref.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
+#include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_format.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/profiling_info.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
+#include "tensor/models/common/decoder_forward_pass.h"
 
 namespace litert::tensor::models::common::internal {
+
+ProfileMode ParseProfileMode(const char* env_value) {
+  if (env_value == nullptr) return ProfileMode::kOff;
+  const absl::string_view value(env_value);
+  if (value == "1") return ProfileMode::kDetailed;
+  if (value == "2") return ProfileMode::kCompact;
+  return ProfileMode::kOff;
+}
+
+ProfileMode GetProfileModeFromEnv() {
+  return ParseProfileMode(std::getenv("LRT_PROFILE"));
+}
+
+MutableProfileStates CollectMutableProfileStates(
+    const DecoderLayout& layout, int cache_len,
+    const std::vector<bool>& in_graph_kv_writes) {
+  MutableProfileStates targets;
+  for (int l = 0; l < layout.num_layers(); ++l) {
+    const LayerStateSpec& spec = layout.layers[l];
+    if (spec.IsNone()) continue;
+    if (spec.kind == LayerStateKind::kKvCache) {
+      if (cache_len > 0 && l < static_cast<int>(in_graph_kv_writes.size()) &&
+          in_graph_kv_writes[l]) {
+        targets.kv_layers.push_back(l);
+      }
+      continue;
+    }
+    // Non-KV passes write conv_state directly only when cache_len == 0; all
+    // three backends leave conv_state_<l> on an internal output tensor when
+    // cache_len > 0 (even for seq_len == 1). Recurrent state aliases in-place
+    // for all sequence lengths.
+    if (cache_len == 0) {
+      targets.conv_layers.push_back(l);
+    }
+    if (spec.kind == LayerStateKind::kConvRecurrent) {
+      targets.recurrent_layers.push_back(l);
+    }
+  }
+  return targets;
+}
 
 void LogCompactProfile(const ml_drift::ProfilingInfo& prof, int seq_len,
                        int cache_len) {
@@ -87,6 +134,54 @@ void LogCompactProfile(const ml_drift::ProfilingInfo& prof, int seq_len,
         d.work_group_size.y, d.work_group_size.z, out_shape,
         d.label.substr(0, 120));
   }
+}
+
+void LogProfileResult(ProfileMode mode, absl::string_view backend_label,
+                      const ml_drift::ProfilingInfo& prof, int seq_len,
+                      int cache_len) {
+  if (mode == ProfileMode::kCompact) {
+    LogCompactProfile(prof, seq_len, cache_len);
+    return;
+  }
+  if (mode != ProfileMode::kDetailed) return;
+  const std::string report = prof.GetDetailedReport();
+  std::cerr << "\n=== " << backend_label << " Profile (seq_len=" << seq_len
+            << ", cache_len=" << cache_len << ") ===\n"
+            << report << "\n";
+  ABSL_LOG(INFO) << "=== " << backend_label << " Profile (seq_len=" << seq_len
+                 << ", cache_len=" << cache_len << ") ===\n"
+                 << report;
+}
+
+void LogProfileSkipped(absl::string_view backend_label, int seq_len,
+                       int cache_len, absl::string_view reason) {
+  ABSL_LOG(WARNING) << absl::StrFormat(
+      "LRT_PROF_SKIPPED backend=%s seq_len=%d cache_len=%d reason=%s",
+      backend_label, seq_len, cache_len, reason);
+}
+
+absl::Status RunProfileWithStateRestore(
+    ProfileMode mode, absl::string_view backend_label, int seq_len,
+    int cache_len, absl::FunctionRef<absl::Status()> snapshot,
+    absl::FunctionRef<absl::Status()> restore,
+    absl::FunctionRef<absl::StatusOr<ml_drift::ProfilingInfo>()> profile) {
+  if (mode == ProfileMode::kOff) return absl::OkStatus();
+  const absl::Status snapshot_status = snapshot();
+  if (!snapshot_status.ok()) {
+    LogProfileSkipped(backend_label, seq_len, cache_len,
+                      snapshot_status.message());
+    return absl::OkStatus();
+  }
+  const absl::StatusOr<ml_drift::ProfilingInfo> prof = profile();
+  const absl::Status restore_status = restore();
+  if (!prof.ok()) {
+    ABSL_LOG(WARNING) << backend_label
+                      << " profiling failed: " << prof.status();
+  }
+  if (!restore_status.ok()) return restore_status;
+  if (!prof.ok()) return absl::OkStatus();
+  LogProfileResult(mode, backend_label, *prof, seq_len, cache_len);
+  return absl::OkStatus();
 }
 
 }  // namespace litert::tensor::models::common::internal
