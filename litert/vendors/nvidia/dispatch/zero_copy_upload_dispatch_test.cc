@@ -46,14 +46,29 @@
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
+#include "litert/vendors/nvidia/dispatch/page_lock_test_answers.h"
 #include "litert/vendors/nvidia/dispatch/topk_candidates_c_api.h"
 #include "NvInfer.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
 namespace {
 
 constexpr char kZeroCopyUpload[] = "LITERT_NVIDIA_DISPATCH_ZEROCOPY_UPLOAD";
+// "0" makes the small host buffers of the dispatch pageable memory, as they
+// are where the driver gives out no page-locked memory for them, memory the
+// device maps included.
+constexpr char kPinnedUploadBuffers[] = "LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS";
+// What a failed invocation says when it waited for its stream: for the
+// uploads of its kernel, for work on a sampler's buffers, for the copy of a
+// mask's bounds.
+constexpr char kWaitedForItsStream[] =
+    "a failed invocation waited for its stream";
+// What an invocation context says of bounds slots in pageable memory when it
+// lets go of them.
+constexpr char kPageableBoundsSlots[] =
+    "bounds mask slots held their bounds in pageable host memory";
 
 // An environment variable set to `value`, or unset for a null one, while this
 // lives.
@@ -516,6 +531,33 @@ class ZeroCopyUploadDispatchTest : public ::testing::Test {
     model->bytecode = std::move(*bytecode);
   }
 
+  // A bounds model ready to step: its mask of one row of `cols` keys is in a
+  // host buffer, its output on the device.
+  void PrepareBounds(Model* model, int32_t cols) {
+    model->inputs.push_back(AddHostBuffer(
+        TensorType(kLiteRtElementTypeBool, {1, 1, 1, cols}), cols));
+    model->outputs.push_back(AddDeviceBuffer(
+        TensorType(kLiteRtElementTypeInt32, {2, 2}), 4 * sizeof(int32_t)));
+    ASSERT_NE(model->inputs[0]->handle, 0u);
+    ASSERT_NE(model->outputs[0]->device_ptr, nullptr);
+    ASSERT_NE(model->outputs[0]->handle, 0u);
+    ASSERT_NO_FATAL_FAILURE(CreateContext(model));
+  }
+
+  // Makes the keys [lo, hi) of a bounds model's mask readable, and no other.
+  void SetBoundsMask(Model* model, int32_t lo, int32_t hi) {
+    std::vector<uint8_t>& mask = model->inputs[0]->host;
+    std::fill(mask.begin(), mask.end(), 0);
+    std::fill(mask.begin() + lo, mask.begin() + hi, 1);
+  }
+
+  // Whether the engine of a bounds model read the bounds [lo, hi) last.
+  bool ReadBounds(const Model& model, int32_t lo, int32_t hi) {
+    return Same(Download<int32_t>(model.outputs[0]->device_ptr,
+                                  4 * sizeof(int32_t)),
+                std::vector<int32_t>{lo, hi, 0, 0});
+  }
+
   // The samplers take the runtime the dispatch was initialized with:
   // TearDown takes it back.
   void InitializeForSamplers() {
@@ -866,6 +908,8 @@ class ZeroCopyUploadDispatchTest : public ::testing::Test {
                                  ""};
   ScopedEnvironment profile_{"LITERT_NVIDIA_DISPATCH_PROFILE", "1"};
   ScopedEnvironment zero_copy_{kZeroCopyUpload, nullptr};
+  // The host memory the device maps for it is page-locked: not turned off.
+  ScopedEnvironment upload_buffers_{kPinnedUploadBuffers, nullptr};
   // And for the results that go back: outputs the host has read are
   // prefetched, and an invocation runs the argmax its sampler reads.
   ScopedEnvironment prefetch_{"LITERT_NVIDIA_DISPATCH_PREFETCH_OUTPUTS", "1"};
@@ -1139,6 +1183,122 @@ TEST_F(ZeroCopyUploadDispatchTest, MaskBoundsAndTheirFallbackGoByTheKernel) {
   }
 }
 
+// D5 (b): the host's side of a bounds slot in pageable memory, as it is where
+// the driver gives out no page-locked memory for it, memory the device maps
+// included. No kernel reads pageable memory, so the bounds are copied with
+// the switch on as off, and the engine reads the bounds that the host's mask
+// has. The context says so when it lets go of the slot.
+TEST_F(ZeroCopyUploadDispatchTest, APageableBoundsSlotIsCopied) {
+  constexpr int32_t kCols = 4096;
+  constexpr int32_t kBounds[][2] = {{100, 1000}, {5, 4000}, {1, 2}, {0, 0}};
+  Model* built = NewModel();
+  ASSERT_NO_FATAL_FAILURE(BuildBounds(built, "pageable_bounds", kCols));
+  ScopedEnvironment pageable(kPinnedUploadBuffers, "0");
+  for (const bool on : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "switch " << (on ? "on" : "off"));
+    ScopedEnvironment zero_copy(kZeroCopyUpload, on ? "1" : "0");
+    Model* model = NewModelLike(*built);
+    ASSERT_NO_FATAL_FAILURE(PrepareBounds(model, kCols));
+    for (const auto& bounds : kBounds) {
+      SCOPED_TRACE(::testing::Message() << bounds[0] << " to " << bounds[1]);
+      Uploads uploads;
+      SetBoundsMask(model, bounds[0], bounds[1]);
+      ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+      EXPECT_TRUE(ReadBounds(*model, bounds[0], bounds[1]));
+      ExpectUploads(uploads, 16, 1, 0, 0, 0);
+    }
+    StderrCapture capture;
+    DestroyContext(model);
+    const std::string log = capture.Take();
+    EXPECT_NE(log.find(kPageableBoundsSlots), std::string::npos) << log;
+    Release(model->inputs[0]);
+    Release(model->outputs[0]);
+  }
+}
+
+// D5 (c): a driver that refuses page-locked memory for the host's side of a
+// bounds slot, with either status a refusal comes with. The slot is pageable
+// memory, the engine reads the right bounds, the error of the refusal is not
+// left behind, and the driver is not asked again.
+TEST_F(ZeroCopyUploadDispatchTest, APageLockRefusalLeavesABoundsSlotPageable) {
+  constexpr int32_t kCols = 4096;
+  constexpr int32_t kBounds[][2] = {{100, 1000}, {5, 4000}};
+  // With the switch off the slot is page-locked memory that the device does
+  // not map: the driver is asked for it through the call this test answers.
+  ScopedEnvironment zero_copy(kZeroCopyUpload, "0");
+  ScopedEnvironment page_locked(kPinnedUploadBuffers, "1");
+  Model* built = NewModel();
+  ASSERT_NO_FATAL_FAILURE(BuildBounds(built, "refused_bounds", kCols));
+  for (const int status :
+       {kCudaErrorMemoryAllocation, kCudaErrorAlreadyMapped}) {
+    SCOPED_TRACE(::testing::Message() << "status=" << status);
+    Model* model = NewModelLike(*built);
+    ASSERT_NO_FATAL_FAILURE(PrepareBounds(model, kCols));
+    ScopedPageLockAnswers driver(status);
+    for (const auto& bounds : kBounds) {
+      SCOPED_TRACE(::testing::Message() << bounds[0] << " to " << bounds[1]);
+      Uploads uploads;
+      SetBoundsMask(model, bounds[0], bounds[1]);
+      ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+      EXPECT_TRUE(ReadBounds(*model, bounds[0], bounds[1]));
+      ExpectUploads(uploads, 16, 1, 0, 0, 0);
+    }
+    // The refusal left its error behind, and the invocation took it away.
+    EXPECT_TRUE(driver.left_error());
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    // Asked once: the slot is the invocations' only host buffer of the kind.
+    EXPECT_EQ(driver.requests(), 1);
+    EXPECT_TRUE(PinnedUploadBuffersRefused().load());
+    StderrCapture capture;
+    DestroyContext(model);
+    const std::string log = capture.Take();
+    EXPECT_NE(log.find(kPageableBoundsSlots), std::string::npos) << log;
+    Release(model->inputs[0]);
+    Release(model->outputs[0]);
+  }
+}
+
+// D5 (d): any other error of cudaMallocHost for a bounds slot fails the
+// invocation and is not taken for a refusal: nothing is remembered, and the
+// invocation after it asks the driver, is given page-locked memory and
+// succeeds.
+TEST_F(ZeroCopyUploadDispatchTest,
+       AnotherPageLockErrorFailsTheInvocationAndIsNotRemembered) {
+  constexpr int32_t kCols = 4096;
+  ScopedEnvironment zero_copy(kZeroCopyUpload, "0");
+  ScopedEnvironment page_locked(kPinnedUploadBuffers, "1");
+  Model* model = NewModel();
+  ASSERT_NO_FATAL_FAILURE(BuildBounds(model, "failed_bounds", kCols));
+  ASSERT_NO_FATAL_FAILURE(PrepareBounds(model, kCols));
+  ScopedPageLockAnswers driver(static_cast<int>(cudaErrorInvalidValue));
+  SetBoundsMask(model, 100, 1000);
+  {
+    StderrCapture capture;
+    EXPECT_EQ(interface_->invoke(model->context),
+              kLiteRtStatusErrorRuntimeFailure);
+    // Nothing was on the stream yet: there was nothing to wait for.
+    const std::string log = capture.Take();
+    EXPECT_EQ(log.find(kWaitedForItsStream), std::string::npos) << log;
+  }
+  EXPECT_EQ(driver.requests(), 1);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  // The error the failing call left behind is this test's to take away.
+  static_cast<void>(cudaGetLastError());
+
+  driver.AskTheDriver();
+  Uploads uploads;
+  ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+  EXPECT_TRUE(ReadBounds(*model, 100, 1000));
+  ExpectUploads(uploads, 16, 1, 0, 0, 0);
+  EXPECT_EQ(driver.requests(), 1);
+  EXPECT_EQ(driver.driver_failures(), 0);
+  EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+  StderrCapture capture;
+  DestroyContext(model);
+  const std::string log = capture.Take();
+  EXPECT_EQ(log.find(kPageableBoundsSlots), std::string::npos) << log;
+}
+
 // D6: a buffer and a view into it, both written by the host. Their uploads
 // write the same device bytes, so they go in two launches, in the order of
 // the copies they replace: what the device, the engine and the host then see
@@ -1268,6 +1428,56 @@ TEST_F(ZeroCopyUploadDispatchTest, AFailedInvocationLeavesNoUploadBehind) {
     SCOPED_TRACE("a fresh context");
     ASSERT_NO_FATAL_FAILURE(StepAll(fresh, 3, &uploads));
     ExpectUploads(uploads, 73760, 0, 73760, 4, 1);
+  }
+}
+
+// D8 (b): an invocation that fails after it queued the copy of a mask's
+// bounds has waited for that copy when it returns: the host's side of the
+// slot is the next invocation's to write. The slot is pageable memory with
+// the switch on, and page-locked memory that the device does not map with
+// the switch off. Nothing else is on the stream, no upload by the kernel and
+// no work for a sampler, so the wait is the copy's.
+TEST_F(ZeroCopyUploadDispatchTest, AFailedInvocationWaitsForItsBoundsCopy) {
+  constexpr int32_t kCols = 4096;
+  const std::string waited = std::string(kWaitedForItsStream) +
+                             " (uploads 0, sampler buffers 0, bounds mask "
+                             "copy 1): the stream is idle";
+  Model* built = NewModel();
+  ASSERT_NO_FATAL_FAILURE(BuildBounds(built, "failing_bounds", kCols));
+  for (const bool on : {true, false}) {
+    SCOPED_TRACE(::testing::Message() << "switch " << (on ? "on" : "off"));
+    ScopedEnvironment zero_copy(kZeroCopyUpload, on ? "1" : "0");
+    ScopedEnvironment buffers(kPinnedUploadBuffers, on ? "0" : "1");
+    Model* model = NewModelLike(*built);
+    ASSERT_NO_FATAL_FAILURE(PrepareBounds(model, kCols));
+    Uploads uploads;
+    SetBoundsMask(model, 100, 1000);
+    ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+    EXPECT_TRUE(ReadBounds(*model, 100, 1000));
+    ExpectUploads(uploads, 16, 1, 0, 0, 0);
+
+    // With no output to bind, the invocation fails after its input queued
+    // the copy and before the engine is enqueued.
+    ASSERT_EQ(interface_->detach_output(model->context, 0,
+                                        model->outputs[0]->handle),
+              kLiteRtStatusOk);
+    SetBoundsMask(model, 7, 77);
+    {
+      StderrCapture capture;
+      EXPECT_NE(interface_->invoke(model->context), kLiteRtStatusOk);
+      const std::string log = capture.Take();
+      EXPECT_NE(log.find(waited), std::string::npos) << log;
+    }
+    ASSERT_EQ(interface_->attach_output(model->context, 0,
+                                        model->outputs[0]->handle),
+              kLiteRtStatusOk);
+    SetBoundsMask(model, 5, 4000);
+    ASSERT_NO_FATAL_FAILURE(Invoke(model, &uploads));
+    EXPECT_TRUE(ReadBounds(*model, 5, 4000));
+    ExpectUploads(uploads, 16, 1, 0, 0, 0);
+    DestroyContext(model);
+    Release(model->inputs[0]);
+    Release(model->outputs[0]);
   }
 }
 
@@ -1455,17 +1665,14 @@ TEST_F(ZeroCopyUploadDispatchTest, AGreedyStepNeedsNoCopy) {
   }
 }
 
-// D13: a selector's candidates. Of several rows, the invocation that writes
-// the logits selects them from the selector's second call on: the kernel
-// writes the selector's host buffers in place, where three copies brought
-// them. Of one row, a decode step's, the selector always selects itself,
-// into its host buffers in place as well.
+// D13: a selector's candidates. The invocation that writes the logits selects
+// them from the selector's second call on, of several rows as of a decode
+// step's one: the kernel writes the selector's host buffers in place, where
+// three copies brought them.
 TEST_F(ZeroCopyUploadDispatchTest, TopKCandidatesReachTheHostInPlace) {
   constexpr int32_t kK = 8;
   ASSERT_NO_FATAL_FAILURE(InitializeForSamplers());
   for (const int32_t rows : {5, 1}) {
-    // Several rows are selected by the invocation, one row never is.
-    const bool fused = rows > 1;
     Model* built = NewModel();
     ASSERT_NO_FATAL_FAILURE(
         BuildLogits(built, "topk" + std::to_string(rows), rows, kVocab));
@@ -1494,7 +1701,7 @@ TEST_F(ZeroCopyUploadDispatchTest, TopKCandidatesReachTheHostInPlace) {
         // The selector's first call registers the logits: the invocations
         // after it select, and copy the three results when no kernel writes
         // them in place.
-        EXPECT_EQ(uploads.d2h_copies, fused && step > 1 && !on ? 3 : 0);
+        EXPECT_EQ(uploads.d2h_copies, step > 1 && !on ? 3 : 0);
         const size_t slots = static_cast<size_t>(rows) * kK;
         std::vector<int32_t> ids(slots, -1);
         std::vector<float> values(slots, -1.0f);
@@ -1515,10 +1722,197 @@ TEST_F(ZeroCopyUploadDispatchTest, TopKCandidatesReachTheHostInPlace) {
       LiteRtDispatchNvidiaTopKCandidatesDestroy(selector);
       const std::string log = capture.Take();
       EXPECT_NE(log.find(std::string("NVIDIA CUDA top-k candidate selection "
-                                     "completed 4 calls (fused top-k: ") +
-                         (fused ? "3" : "0") + " taken, 0 fallbacks), " +
+                                     "completed 4 calls (fused top-k: 3 taken, "
+                                     "0 fallbacks), ") +
                          (on ? "4" : "0") + " zero-copy"),
                 std::string::npos);
+      DestroyContext(model);
+      Release(model->inputs[0]);
+      Release(model->outputs[0]);
+    }
+  }
+}
+
+// D13 (b): the same with host results in pageable memory
+// (LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS=0), with the zero-copy upload on: no
+// kernel writes pageable memory in place, so an invocation that selects the
+// candidates copies the three results on its stream, and the selector takes
+// them with no fallback. Which rows an invocation selects is the fused
+// selection's rule (ShouldRegisterFusedTopK), not this test's: several rows
+// always, and one row where it selects a decode step's too. The test reads
+// what the invocation did from its copies, and the candidates are right
+// either way.
+TEST_F(ZeroCopyUploadDispatchTest,
+       FusedTopKCandidatesCopyToPageableHostResults) {
+  constexpr int32_t kK = 8;
+  ASSERT_NO_FATAL_FAILURE(InitializeForSamplers());
+  ScopedEnvironment pageable(kPinnedUploadBuffers, "0");
+  ScopedEnvironment zero_copy(kZeroCopyUpload, "1");
+  for (const int32_t rows : {5, 1}) {
+    SCOPED_TRACE(::testing::Message() << rows << " rows");
+    Model* built = NewModel();
+    ASSERT_NO_FATAL_FAILURE(BuildLogits(
+        built, "topk_pageable_" + std::to_string(rows), rows, kVocab));
+    const long long input_bytes = static_cast<long long>(built->input_bytes[0]);
+    Model* model = NewModelLike(*built);
+    ASSERT_NO_FATAL_FAILURE(PrepareLogits(model, rows, kVocab));
+    LiteRtDispatchNvidiaTopKCandidates selector = nullptr;
+    {
+      ScopedEnvironment fused_topk("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "1");
+      ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&selector),
+                kLiteRtStatusOk);
+    }
+    int taken = 0;
+    for (uint32_t step = 1; step <= 4; ++step) {
+      SCOPED_TRACE(::testing::Message() << "step " << step);
+      Uploads uploads;
+      ASSERT_NO_FATAL_FAILURE(Step(model, {0}, 250 * rows + step, &uploads));
+      ExpectUploads(uploads, input_bytes, 0, input_bytes, 1, 1);
+      // The selector's first call registers the logits. An invocation after
+      // it that selects the candidates copies ids, values and flags.
+      const bool selected = uploads.d2h_copies == 3;
+      if (!selected) EXPECT_EQ(uploads.d2h_copies, 0);
+      if (step == 1) EXPECT_FALSE(selected);
+      if (rows > 1) EXPECT_EQ(selected, step > 1);
+      if (selected) ++taken;
+      const size_t slots = static_cast<size_t>(rows) * kK;
+      std::vector<int32_t> ids(slots, -1);
+      std::vector<float> values(slots, -1.0f);
+      std::vector<int32_t> flags(rows, -1);
+      ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
+                    selector, model->outputs[0]->buffer(), rows, kVocab, kK,
+                    ids.data(), values.data(), flags.data()),
+                kLiteRtStatusOk);
+      std::vector<int32_t> expected_ids;
+      std::vector<float> expected_values;
+      TopKRows(Logits(*model), rows, kVocab, kK, &expected_ids,
+               &expected_values);
+      EXPECT_TRUE(Same(ids, expected_ids));
+      EXPECT_TRUE(Same(values, expected_values));
+      EXPECT_TRUE(Same(flags, std::vector<int32_t>(rows, 0)));
+    }
+    // An invocation selects from the second step on, or never.
+    EXPECT_TRUE(taken == 3 || (rows == 1 && taken == 0)) << taken;
+    StderrCapture capture;
+    LiteRtDispatchNvidiaTopKCandidatesDestroy(selector);
+    const std::string log = capture.Take();
+    EXPECT_NE(log.find("NVIDIA CUDA top-k candidate selection completed 4 "
+                       "calls (fused top-k: " +
+                       std::to_string(taken) +
+                       " taken, 0 fallbacks), 0 zero-copy; the host results "
+                       "are pageable memory"),
+              std::string::npos)
+        << log;
+    DestroyContext(model);
+    Release(model->inputs[0]);
+    Release(model->outputs[0]);
+  }
+}
+
+// D13 (c): an invocation whose selection or argmax for a sampler fails has
+// waited for its stream when it returns. The launch reports the error that
+// is pending on the thread after it put its first kernel on the stream, so
+// no result was copied yet. With the zero-copy upload off nothing else makes
+// the invocation wait: no upload goes by the kernel, and no result is
+// written in place. The sampler's own call right after it, on a stream of
+// the sampler's, uses the same workspace and result buffers.
+TEST_F(ZeroCopyUploadDispatchTest, AFailedFusedLaunchWaitsForTheStream) {
+  constexpr int32_t kRows = 5;
+  constexpr int32_t kK = 8;
+  const std::string waited = std::string(kWaitedForItsStream) +
+                             " (uploads 0, sampler buffers 1, bounds mask "
+                             "copy 0): the stream is idle";
+  ASSERT_NO_FATAL_FAILURE(InitializeForSamplers());
+  ScopedEnvironment zero_copy(kZeroCopyUpload, "0");
+  Model* built = NewModel();
+  ASSERT_NO_FATAL_FAILURE(BuildLogits(built, "failed_fused", kRows, kVocab));
+  // Host results in pageable and in page-locked memory, of a selector and of
+  // a greedy sampler.
+  for (const char* pinned : {"0", "1"}) {
+    for (const bool topk : {true, false}) {
+      SCOPED_TRACE(::testing::Message()
+                   << "pinned=" << pinned << (topk ? " top-k" : " greedy"));
+      ScopedEnvironment buffers(kPinnedUploadBuffers, pinned);
+      Model* model = NewModelLike(*built);
+      ASSERT_NO_FATAL_FAILURE(PrepareLogits(model, kRows, kVocab));
+      LiteRtDispatchNvidiaTopKCandidates selector = nullptr;
+      LiteRtDispatchNvidiaGreedySampler sampler = nullptr;
+      if (topk) {
+        ScopedEnvironment fused_topk("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "1");
+        ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&selector),
+                  kLiteRtStatusOk);
+      } else {
+        ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerCreate(&sampler),
+                  kLiteRtStatusOk);
+      }
+      // The sampler's call on the logits of the last step: it succeeds, and
+      // its results are those of the logits.
+      const auto sample = [&] {
+        const std::vector<float> logits = Logits(*model);
+        if (!topk) {
+          std::vector<int32_t> ids(kRows, -1);
+          ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerSampleBatched(
+                        sampler, model->outputs[0]->buffer(), kRows, kVocab,
+                        ids.data()),
+                    kLiteRtStatusOk);
+          EXPECT_TRUE(Same(ids, ArgMaxRows(logits, kRows, kVocab)));
+          return;
+        }
+        const size_t slots = static_cast<size_t>(kRows) * kK;
+        std::vector<int32_t> ids(slots, -1);
+        std::vector<float> values(slots, -1.0f);
+        std::vector<int32_t> flags(kRows, -1);
+        ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
+                      selector, model->outputs[0]->buffer(), kRows, kVocab, kK,
+                      ids.data(), values.data(), flags.data()),
+                  kLiteRtStatusOk);
+        std::vector<int32_t> expected_ids;
+        std::vector<float> expected_values;
+        TopKRows(logits, kRows, kVocab, kK, &expected_ids, &expected_values);
+        EXPECT_TRUE(Same(ids, expected_ids));
+        EXPECT_TRUE(Same(values, expected_values));
+        EXPECT_TRUE(Same(flags, std::vector<int32_t>(kRows, 0)));
+      };
+      // What an invocation copies when it selects for the sampler.
+      const long long copies = topk ? 3 : 1;
+      Uploads uploads;
+      {
+        SCOPED_TRACE("the sampler's first call registers the logits");
+        ASSERT_NO_FATAL_FAILURE(Step(model, {0}, 301, &uploads));
+        EXPECT_EQ(uploads.d2h_copies, 0);
+        ASSERT_NO_FATAL_FAILURE(sample());
+      }
+      {
+        SCOPED_TRACE("the invocation selects");
+        ASSERT_NO_FATAL_FAILURE(Step(model, {0}, 302, &uploads));
+        EXPECT_EQ(uploads.d2h_copies, copies);
+        ASSERT_NO_FATAL_FAILURE(sample());
+      }
+      {
+        SCOPED_TRACE("the invocation's launch fails");
+        ASSERT_NO_FATAL_FAILURE(Write(model, 0, 303));
+        ASSERT_NO_FATAL_FAILURE(LeaveAnErrorPending());
+        StderrCapture capture;
+        const LiteRtStatus status = interface_->invoke(model->context);
+        const std::string log = capture.Take();
+        EXPECT_EQ(status, kLiteRtStatusErrorRuntimeFailure);
+        EXPECT_NE(log.find(waited), std::string::npos) << log;
+        // The pending error is the caller's to take away.
+        EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidValue);
+        ASSERT_NO_FATAL_FAILURE(sample());
+      }
+      {
+        SCOPED_TRACE("the invocation selects again");
+        ASSERT_NO_FATAL_FAILURE(Step(model, {0}, 304, &uploads));
+        EXPECT_EQ(uploads.d2h_copies, copies);
+        ASSERT_NO_FATAL_FAILURE(sample());
+      }
+      if (topk) {
+        LiteRtDispatchNvidiaTopKCandidatesDestroy(selector);
+      } else {
+        LiteRtDispatchNvidiaGreedySamplerDestroy(sampler);
+      }
+      EXPECT_EQ(cudaGetLastError(), cudaSuccess);
       DestroyContext(model);
       Release(model->inputs[0]);
       Release(model->outputs[0]);

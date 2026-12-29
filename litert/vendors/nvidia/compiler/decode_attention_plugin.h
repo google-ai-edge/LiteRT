@@ -61,6 +61,13 @@ namespace litert::nvidia {
 // kernel for the KV heads, which reads each cache once
 // (LiteRtNvidiaLaunchGlobalAttentionHeads in trtllm/global_attention.h). Its
 // workspace is that of the 16-row launches such tokens used to take.
+// `row_tokens` != 0 also takes `int8_cache` caches of depth 512 as the model
+// stores them (k [1, H, S, D], v [1, H, D, S]; not value rows, `window` or
+// `new_keys`), for at most 16 tokens and S a multiple of 16: the same launch
+// with the cache bytes as its tensor-core operands, which reads each
+// quantized cache once (LiteRtNvidiaLaunchGlobalAttentionHeadsInt8), in the
+// workspace of the FP16 launch. A row that sees no key gets the average of
+// all values there, as from the FP16 launch.
 // With `has_rel_bias`, `has_sink`, or `has_pos` (FP16 caches only, mutually
 // exclusive with `new_keys`, `int8_cache`, and `row_tokens`) the plugin
 // accepts optional trailing inputs in fixed order after `mask`:

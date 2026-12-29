@@ -1335,7 +1335,7 @@ class ElementwiseTest(op_test_harness.OpTestCase, parameterized.TestCase):
     out = builder.add_output("out", (4,), ElementType.BOOL)
     builder.add_operator("GREATER", [lhs_real, rhs_real], [out])
     outputs = self.compile_and_run(builder.to_bytes(), _REGISTRY, [lhs, rhs])
-    self.assert_outputs_close(outputs, {"out": lhs * 0.5 > rhs * 0.25})
+    self.assert_outputs_close(outputs, {"out": lhs * 0.5 > rhs * 0.25})  # pyrefly: ignore[unsupported-operation]
 
   def test_comparison_requires_boolean_output(self):
     model = _binary_model("EQUAL", (2,), (2,), (2,))
