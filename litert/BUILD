@@ -290,8 +290,8 @@ package_group(
         "//third_party/odml/infra/northbound/...",
         "//third_party/odml/infra/southbound/...",
         "//third_party/odml/litert/support/...",
-        "//third_party/odml/litert/weight_loader/...",
         "//third_party/odml/litert_lm/...",
+        "//weight_loader/...",
     ] + litert_friends(),
 )
 

@@ -219,7 +219,6 @@ build:macos_wheel --config=macos
 # Settings for MacOS on ARM CPUs.
 build:macos_arm64 --config=macos
 build:macos_arm64 --cpu=darwin_arm64
-build:macos_arm64 --cxxopt=-std=gnu++17
 build:macos_arm64 --macos_minimum_os=11.0
 build:macos_arm64 --platforms=@build_bazel_apple_support//platforms:macos_arm64
 
@@ -475,10 +474,8 @@ build:ios --cxxopt=-std=c++17
 build:ios --host_cxxopt=-std=c++17
 build:linux --cxxopt=-std=c++17
 build:linux --host_cxxopt=-std=c++17
-build:macos --cxxopt=-std=c++17
-build:macos --host_cxxopt=-std=c++17
-build:macos_arm64 --cxxopt=-std=c++17
-build:macos_arm64 --host_cxxopt=-std=c++17
+build:macos --cxxopt=-std=c++20
+build:macos --host_cxxopt=-std=c++20
 build:windows --cxxopt=/std:c++20
 build:windows --host_cxxopt=/std:c++20
 # Protobuf v6.31.1 uses incomplete (forward-declared) types as value types in

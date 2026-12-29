@@ -20,7 +20,7 @@ JOBS.json: {"engine": {"model": FILE, "dispatch_lib_dir": DIR, "cache_dir": DIR,
             "jobs": [{"name": ID, "prompt_file": FILE, "max_output_tokens": N,
                       "sampler": {"top_k": K, "top_p": P, "temperature": T, "seed": S} | null,
                       "stdout": FILE, "stderr": FILE, "time": FILE}, ...],
-            "summary": FILE, "engines": N}
+            "summary": FILE, "engines": N, "slots": N}
 A job whose stdout and stderr name the same file gets both there, as `> cli.log 2>&1` does.
 "engines" (default 1) loads that many engines of the model, each decoding its own job on a
 thread of its own: the weights are held once (the dispatch shares them between the engines of a
@@ -32,6 +32,22 @@ tokens of one engine (3 engines), E4B 1.6x (3), 26B-A4B 1.25x (2) at a context o
 that fills the card (Qwen 3.8 27B on 16 GB) has room for one. The engines must fit in the GPU's
 memory: past it, Windows and WSL move device memory to the host without an error, and decoding
 slows several times (two 26B engines at a context of 32,768: 34 and 86 tokens/s).
+"slots" (1 to 8) decodes that many jobs side by side as the sequences of one loaded model:
+LiteRT-LM's continuous batching on the NVIDIA executor. The runner still makes "engines"
+engines (by default as many as slots, never more), each on a thread of its own; with
+LITERT_NVIDIA_EXECUTOR_SLOTS set, which the runner does here, they are handles of one model
+load, each holding one slot, and the decode steps of the slots that are ready run as one
+batched launch (2 slots and more need the batched decode engines, so the runner sets
+LITERT_NVIDIA_DISPATCH_SLOTS to the slots unless the environment holds it at slots to 8, to
+reuse a pool compiled for more; 1 slot runs without that variable). LITERT_NVIDIA_EXECUTOR_SLOTS
+held with another value, LITERT_NVIDIA_DISPATCH_SLOTS outside slots to 8 (or set for 1 slot), or
+speculative decoding, is an error. The jobs' files are those of "engines": N. A sequence's steps
+run in the decode engine or in the batched engine of however many slots step with it: an answer
+matches one engine on the same build only where TensorRT-RTX picks the same kernels across slot
+counts (on an RTX 4090 at context 10,240, 26b at N=4 is byte-equal to one engine on the slots
+build, while e2b and e4b at N=8 round differently in native TensorRT/Myelin subgraphs cloned per
+slot and diverge after the first tokens); compare a run's answers with one engine before relying
+on exact-answer parity.
 The sampler entry follows the CLI's flags: null keeps the model's own sampler; otherwise
 missing fields take the CLI's defaults (top-k 40, top-p 1, temperature 1, no seed).
 The summary records the engine's load time, every job's wall time and exit status.
@@ -46,6 +62,51 @@ import queue
 import sys
 import threading
 import time
+
+
+def use_slots(spec):
+  """The process's environment for a job list with "slots": that many sequences of one loaded
+  model. Nothing for a job list without it."""
+  if not isinstance(spec, dict) or spec.get('slots') is None:
+    return
+  slots, engine = spec['slots'], spec.get('engine')
+  count = spec.get('engines', slots)
+  # JSON's numbers as they are: true is not 1 slot, 2.5 not 2.
+  if type(slots) is not int or not 1 <= slots <= 8:
+    raise SystemExit('"slots" is a whole number from 1 to 8')
+  if type(count) is not int or not 1 <= count <= slots:
+    raise SystemExit(f'"engines" is a whole number from 1 to "slots" ({slots}): an engine holds '
+                     'a slot')
+  if not isinstance(engine, dict):
+    raise SystemExit('"engine" must be a JSON object')
+  if engine.get('speculative_decoding'):
+    raise SystemExit('"slots" does not go with speculative decoding')
+  executor = os.environ.get('LITERT_NVIDIA_EXECUTOR_SLOTS')
+  if executor is not None and executor != str(slots):
+    raise SystemExit(f'LITERT_NVIDIA_EXECUTOR_SLOTS={executor} in the environment, "slots": '
+                     f'{slots} in the job list')
+  dispatch = os.environ.get('LITERT_NVIDIA_DISPATCH_SLOTS')
+  if slots == 1:
+    if dispatch:
+      raise SystemExit(f'LITERT_NVIDIA_DISPATCH_SLOTS={dispatch} in the environment, "slots": 1 '
+                       'in the job list (which runs without it)')
+  else:
+    if dispatch is not None and dispatch not in {str(n) for n in range(slots, 9)}:
+      raise SystemExit(f'LITERT_NVIDIA_DISPATCH_SLOTS={dispatch} in the environment, "slots": '
+                       f'{slots} in the job list (needs {slots} to 8)')
+  os.environ['LITERT_NVIDIA_EXECUTOR_SLOTS'] = str(slots)
+  if slots >= 2 and dispatch is None:
+    os.environ['LITERT_NVIDIA_DISPATCH_SLOTS'] = str(slots)
+
+
+# Before LiteRT-LM's library is loaded: it reads the executor's variable once, when it is. A
+# job list that cannot be read is main()'s to report.
+if len(sys.argv) == 2:
+  try:
+    _job_list = json.loads(open(sys.argv[1]).read())
+  except (OSError, ValueError):
+    _job_list = None
+  use_slots(_job_list)
 
 if os.environ.get('LITERT_LM_PYTHON'):
   sys.path.insert(0, os.environ['LITERT_LM_PYTHON'])
@@ -395,8 +456,11 @@ def main():
   if len(sys.argv) != 2:
     raise SystemExit(__doc__)
   spec = json.loads(open(sys.argv[1]).read())
-  count = int(spec.get('engines', 1))
+  slots = spec.get('slots')
+  count = int(spec.get('engines', 1 if slots is None else slots))
   summary = {'engine': spec['engine'], 'engines': count, 'jobs': []}
+  if slots is not None:
+    summary['slots'] = int(slots)
   started = time.monotonic()
   lock = threading.Lock()
 
