@@ -77,6 +77,7 @@ struct TextDecoderCliFlags {
   bool benchmark = false;
   int benchmark_runs = 1;
   bool benchmark_pair_sample = false;
+  bool benchmark_pair_worker = false;
   std::string benchmark_json_output;
   std::string performance_report;
   bool benchmark_natural_prompt = false;

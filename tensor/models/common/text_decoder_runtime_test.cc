@@ -75,6 +75,7 @@ limitations under the License.
 
 ABSL_DECLARE_FLAG(bool, benchmark);
 ABSL_DECLARE_FLAG(bool, benchmark_pair_sample);
+ABSL_DECLARE_FLAG(bool, benchmark_pair_worker);
 ABSL_DECLARE_FLAG(int, benchmark_runs);
 ABSL_DECLARE_FLAG(bool, low_memory);
 ABSL_DECLARE_FLAG(int, max_new_tokens);
@@ -1262,6 +1263,78 @@ TEST(PerformanceReportTest, HostRowIoIsOptInAndExcludesWarmup) {
   EXPECT_THAT(json, HasSubstr(R"("rows":10)"));
   EXPECT_THAT(json, HasSubstr(R"("per_layer":{"calls":0)"));
   EXPECT_THAT(json, Not(HasSubstr("token")));
+}
+
+TEST(PerformanceReportTest, PairWorkerValidatesFlagsAndRunsStdioLoop) {
+  const bool prev_sample = absl::GetFlag(FLAGS_benchmark_pair_sample);
+  const bool prev_worker = absl::GetFlag(FLAGS_benchmark_pair_worker);
+  const bool prev_bench = absl::GetFlag(FLAGS_benchmark);
+  const bool prev_low = absl::GetFlag(FLAGS_low_memory);
+  const std::string prev_syn = absl::GetFlag(FLAGS_synthetic);
+  const int prev_new = absl::GetFlag(FLAGS_max_new_tokens);
+  const std::string prev_rep = absl::GetFlag(FLAGS_performance_report);
+  const int prev_runs = absl::GetFlag(FLAGS_benchmark_runs);
+  absl::Cleanup restore_flags = [&] {
+    absl::SetFlag(&FLAGS_benchmark_pair_sample, prev_sample);
+    absl::SetFlag(&FLAGS_benchmark_pair_worker, prev_worker);
+    absl::SetFlag(&FLAGS_benchmark, prev_bench);
+    absl::SetFlag(&FLAGS_low_memory, prev_low);
+    absl::SetFlag(&FLAGS_synthetic, prev_syn);
+    absl::SetFlag(&FLAGS_max_new_tokens, prev_new);
+    absl::SetFlag(&FLAGS_performance_report, prev_rep);
+    absl::SetFlag(&FLAGS_benchmark_runs, prev_runs);
+  };
+  FakeDeferredControl ctrl;
+  const std::string report_dir = MakeReportDir("pair_worker");
+  const std::string bad_path = testing::JoinPath(report_dir, "worker_bad.json");
+  absl::SetFlag(&FLAGS_benchmark_pair_worker, true);
+  // Missing --benchmark_pair_sample (and --low_memory is set by helper).
+  EXPECT_EQ(RunSyntheticCli(&ctrl, bad_path, /*benchmark=*/true).code(),
+            absl::StatusCode::kInvalidArgument);
+
+  absl::SetFlag(&FLAGS_benchmark_pair_sample, true);
+  // Helper sets --low_memory=true when benchmark=true; rejected by worker.
+  EXPECT_EQ(RunSyntheticCli(&ctrl, bad_path, /*benchmark=*/true).code(),
+            absl::StatusCode::kInvalidArgument);
+
+  // Valid worker run without --low_memory.
+  const std::string ok_path = testing::JoinPath(report_dir, "worker_ok.json");
+  absl::SetFlag(&FLAGS_benchmark, true);
+  absl::SetFlag(&FLAGS_low_memory, false);
+  absl::SetFlag(&FLAGS_synthetic, "tiny");
+  absl::SetFlag(&FLAGS_max_new_tokens, 2);
+  absl::SetFlag(&FLAGS_performance_report, ok_path);
+  absl::SetFlag(&FLAGS_benchmark_runs, 1);
+
+  std::istringstream fake_in("run\nrun\nquit\n");
+  std::ostringstream fake_out;
+  std::streambuf* orig_in = std::cin.rdbuf(fake_in.rdbuf());
+  std::streambuf* orig_out = std::cout.rdbuf(fake_out.rdbuf());
+  const absl::Status status =
+      RunTextDecoderCli<TextDecoderRuntime<FakePipelinedTraits>>(
+          [&ctrl](const TextDecoderCliFlags&)
+              -> absl::StatusOr<
+                  std::unique_ptr<RuntimeBackend<FakePipelinedConfig>>> {
+            return std::make_unique<FakeDeferredBackend>(&ctrl);
+          },
+          [](absl::string_view) { return FakePipelinedConfig{}; });
+  std::cin.rdbuf(orig_in);
+  std::cout.rdbuf(orig_out);
+  ASSERT_OK(status);
+
+  std::vector<std::string> lines;
+  std::istringstream out_stream(fake_out.str());
+  std::string line;
+  while (std::getline(out_stream, line)) lines.push_back(line);
+  ASSERT_EQ(lines.size(), 3u);
+  EXPECT_EQ(lines[0], R"({"ready":true})");
+  EXPECT_THAT(lines[1], HasSubstr(R"("prefill_tok_per_s":)"));
+  EXPECT_THAT(lines[1], HasSubstr(R"("decode_tok_per_s":)"));
+  EXPECT_THAT(lines[1], HasSubstr(R"("output":[)"));
+  EXPECT_THAT(lines[2], HasSubstr(R"("decode_tok_per_s":)"));
+  ASSERT_OK_AND_ASSIGN(const std::string report,
+                       testing::ReadFileContents(ok_path));
+  EXPECT_THAT(report, HasSubstr(R"("schema_version":1)"));
 }
 
 TEST(ExtractTopKLogitsTest, OrdersByLogitThenTokenAndSkipsNaN) {
