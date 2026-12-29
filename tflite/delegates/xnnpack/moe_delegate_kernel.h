@@ -19,17 +19,18 @@ limitations under the License.
 
 #include "pthreadpool.h"  // from @pthreadpool
 #include "tflite/core/c/common.h"
+#include "tflite/delegates/xnnpack/runtime_delegate_kernel_util.h"
 
 namespace tflite {
 namespace xnnpack {
 
-// Executor for the opt-in custom "moe" XNNPACK delegate path.
+// Factory for the opt-in custom "moe" XNNPACK delegate path.
 //
-// This class handles only singleton MoE delegate partitions. Ordinary XNNPACK
-// nodes are still lowered through the regular XNNPACK subgraph path.
+// Handles only singleton MoE delegate partitions. Ordinary XNNPACK nodes are
+// still lowered through the regular XNNPACK subgraph path.
 class MoeExpertsDelegateKernel {
  public:
-  ~MoeExpertsDelegateKernel();
+  MoeExpertsDelegateKernel() = delete;
 
   static bool IsMoeExpertsNode(const TfLiteRegistration* registration,
                                const TfLiteNode* node);
@@ -39,19 +40,9 @@ class MoeExpertsDelegateKernel {
                                   const TfLiteRegistration* registration,
                                   int node_index);
 
-  static std::unique_ptr<MoeExpertsDelegateKernel> Create(
+  static std::unique_ptr<RuntimeDelegateKernel> Create(
       TfLiteContext* context, const TfLiteDelegateParams* params,
       pthreadpool_t threadpool);
-
-  TfLiteStatus Prepare(TfLiteContext* context);
-  TfLiteStatus Invoke(TfLiteContext* context);
-
- private:
-  class Impl;
-
-  explicit MoeExpertsDelegateKernel(std::unique_ptr<Impl> impl);
-
-  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace xnnpack
