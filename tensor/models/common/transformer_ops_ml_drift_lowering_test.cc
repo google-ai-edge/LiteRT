@@ -793,7 +793,8 @@ TEST(GemmPrefillSdpaLoweringTest, CachedGemmPrefillOnlyOnAppleM5) {
                                     {.sdpa_stats = &fp32_stats}));
   EXPECT_THAT(fp32_stats.counts,
               UnorderedElementsAre(Pair("gemm_skip_cache_precision", 1),
-                                   Pair("prefill_flash", 1)));
+                                   Pair("prefill_flash", 1),
+                                   Pair("prefill_tile_128x8x8x1", 1)));
   EXPECT_FALSE(m5_fp32.contains("gqa_sdpa_pack_kv"));
   ml_drift::GpuInfo m5_no_coop = Apple10Metal();
   m5_no_coop.metal_info.supports_mpp_cooperative_tensor_inputs = false;
@@ -809,6 +810,71 @@ TEST(GemmPrefillSdpaLoweringTest, CachedGemmPrefillOnlyOnAppleM5) {
   EXPECT_FALSE(apple9.contains("gqa_sdpa_pack_kv"));
 }
 
+TEST(DecodeSdpaLoweringTest, ReportsSelectedDesktopParameters) {
+  ScopedEnv splits("LRT_SDPA_DECODE_SPLITS", "8");
+  ScopedEnv group("LRT_SDPA_DECODE_GROUP", "1");
+  MlDriftSdpaStats stats;
+  ASSERT_OK_AND_ASSIGN(
+      auto code, SdpaNodeCode(WithWorkGroupLimits(OpenClInfo()), 1, 1024, 256,
+                              {.sdpa_stats = &stats}));
+  EXPECT_THAT(code.at("gqa_sdpa_split_kv_d128"), HasSubstr("b_idx += 8"));
+  EXPECT_THAT(stats.counts,
+              UnorderedElementsAre(Pair("decode_d128", 1),
+                                   Pair("decode_splits_8", 1),
+                                   Pair("decode_heads_1", 1),
+                                   Pair("decode_threads_32", 1)));
+}
+
+TEST(FlashPrefillSdpaLoweringTest, ReportsOnlyEffectiveTile) {
+  ScopedEnv flash("LRT_SDPA_PREFILL", "flash");
+  ScopedEnv tile("LRT_SDPA_FLASH_CFG", "128x8x8x1");
+  MlDriftSdpaStats stats;
+  ASSERT_OK_AND_ASSIGN(
+      auto code, SdpaNodeCode(WithWorkGroupLimits(OpenClInfo()), 64, 0, 256,
+                              {.sdpa_stats = &stats}));
+  EXPECT_TRUE(code.contains("gqa_sdpa_flash_prefill"));
+  EXPECT_THAT(stats.counts,
+              UnorderedElementsAre(Pair("gemm_skip_override", 1),
+                                   Pair("prefill_flash", 1),
+                                   Pair("prefill_tile_128x8x8x1", 1)));
+}
+
+TEST(DecodeSdpaLoweringTest, AdrenoWideUsesResolvedGroupAndSplitCount) {
+  ml_drift::GpuInfo adreno = Wave32OpenCl();
+  adreno.vendor = ml_drift::GpuVendor::kQualcomm;
+  ScopedEnv heads("LRT_SDPA_DECODE_HEADS", "3");
+  ScopedEnv splits("LRT_SDPA_DECODE_SPLITS", "8");
+  MlDriftSdpaStats stats;
+  ASSERT_OK_AND_ASSIGN(
+      auto code, SdpaNodeCode(adreno, /*seq_len=*/1, /*cache_len=*/256,
+                              /*head_dim=*/256,
+                              {.fp16 = true, .num_heads = 8, .num_kv_heads = 2,
+                               .sdpa_stats = &stats}));
+  // Three does not divide the four query heads per KV head. The kernel
+  // falls back to two heads, not the requested cap of three.
+  EXPECT_TRUE(code.contains("gqa_sdpa_split_kv_wg_wide"));
+  EXPECT_THAT(stats.counts,
+              UnorderedElementsAre(Pair("decode_wg_wide", 1),
+                                   Pair("decode_splits_8", 1),
+                                   Pair("decode_heads_2", 1),
+                                   Pair("decode_threads_64", 1)));
+}
+
+TEST(DecodeSdpaLoweringTest, MetalClampsSplitsToAvailableBlocks) {
+  ScopedEnv splits("LRT_SDPA_DECODE_SPLITS", "32");
+  MlDriftSdpaStats stats;
+  ASSERT_OK_AND_ASSIGN(
+      auto code, SdpaNodeCode(Apple9Metal(), /*seq_len=*/1, /*cache_len=*/256,
+                              /*head_dim=*/256, {.sdpa_stats = &stats}));
+  // 257 keys occupy nine 32-key blocks. No extra empty splits are launched.
+  EXPECT_TRUE(code.contains("gqa_sdpa_split_kv_metal_coalesced"));
+  EXPECT_THAT(stats.counts,
+              UnorderedElementsAre(Pair("decode_metal_coalesced", 1),
+                                   Pair("decode_splits_9", 1),
+                                   Pair("decode_heads_2", 1),
+                                   Pair("decode_threads_256", 1)));
+}
+
 TEST(DecodeSdpaLoweringTest, MetalCoalescedDecodeRequiresExactWave32) {
   MlDriftSdpaStats stats;
   ASSERT_OK_AND_ASSIGN(auto apple,
@@ -816,7 +882,10 @@ TEST(DecodeSdpaLoweringTest, MetalCoalescedDecodeRequiresExactWave32) {
                                     /*cache_len=*/128, /*head_dim=*/128,
                                     {.sdpa_stats = &stats}));
   EXPECT_THAT(stats.counts,
-              UnorderedElementsAre(Pair("decode_metal_coalesced", 1)));
+              UnorderedElementsAre(Pair("decode_metal_coalesced", 1),
+                                   Pair("decode_splits_2", 1),
+                                   Pair("decode_heads_2", 1),
+                                   Pair("decode_threads_128", 1)));
   bool apple_coalesced = false;
   for (const auto& [name, code] : apple) {
     if (absl::StrContains(name, "metal_coalesced")) apple_coalesced = true;
