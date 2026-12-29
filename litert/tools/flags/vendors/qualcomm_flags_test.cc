@@ -919,5 +919,16 @@ TEST(QualcommOptionsFromFlagsTest, HtpContextInitAcceleration) {
   absl::SetFlag(&FLAGS_qualcomm_htp_context_init_acceleration, false);
 }
 
+TEST(QualcommOptionsFromFlagsTest, GraphNameBase) {
+  absl::SetFlag(&FLAGS_qualcomm_graph_name_base, "my_model");
+
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetGraphNameBase(), "my_model");
+
+  absl::SetFlag(&FLAGS_qualcomm_graph_name_base, "");
+}
+
 }  // namespace
 }  // namespace litert::qualcomm
