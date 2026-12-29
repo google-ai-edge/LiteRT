@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <utility>
@@ -252,6 +253,234 @@ TEST_F(BoundInPlaceTest, ClassifiesSharedOutputAndFormatsStagingWarning) {
             std::string::npos);
   EXPECT_NE(warning.find("staging"), std::string::npos);
   EXPECT_NE(warning.find(std::to_string(size_t{16} << 20)), std::string::npos);
+}
+
+// One output of a step, as SharedOutputMemo::Classify() is asked about it.
+struct OutputQuery {
+  int in_place_input;
+  const void* output;
+  size_t bytes;
+};
+
+// The memo's answers for `outputs`, asked in index order.
+std::vector<SharedOutputDisposition> ClassifyAll(
+    SharedOutputMemo& memo, const std::vector<OutputQuery>& outputs) {
+  std::vector<SharedOutputDisposition> dispositions;
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    dispositions.push_back(memo.Classify(i, outputs[i].in_place_input,
+                                         outputs[i].output, outputs[i].bytes));
+  }
+  return dispositions;
+}
+
+// ClassifySharedOutput()'s own answers for `outputs`.
+std::vector<SharedOutputDisposition> ClassifyAllDirectly(
+    const Ranges& inputs, const std::vector<OutputQuery>& outputs) {
+  std::vector<SharedOutputDisposition> dispositions;
+  for (const OutputQuery& query : outputs) {
+    dispositions.push_back(ClassifySharedOutput(inputs, query.in_place_input,
+                                                query.output, query.bytes));
+  }
+  return dispositions;
+}
+
+class SharedOutputMemoTest : public BoundInPlaceTest {
+ protected:
+  // The outputs of ClassifiesSharedOutputAndFormatsStagingWarning that share
+  // `inputs_`.
+  std::vector<OutputQuery> outputs_ = {
+      {-1, memory_ + 600, 128},  // Not shared: a buffer of its own.
+      {0, memory_, 0},           // Not shared: no bytes.
+      {1, memory_ + 64, 128},    // In place of input 1.
+      {-1, memory_ + 64, 128},   // Staged: no mark.
+      {0, memory_ + 64, 128},    // Staged: marked for another input.
+      {2, memory_ + 256, 128},   // Staged: part of the input's buffer.
+  };
+};
+
+TEST_F(SharedOutputMemoTest, RepeatedStepAnswersWithoutRecomputing) {
+  const std::vector<SharedOutputDisposition> expected = {
+      SharedOutputDisposition::kNotShared,
+      SharedOutputDisposition::kNotShared,
+      SharedOutputDisposition::kInPlace,
+      SharedOutputDisposition::kStagedFallback,
+      SharedOutputDisposition::kStagedFallback,
+      SharedOutputDisposition::kStagedFallback,
+  };
+  SharedOutputMemo memo;
+  EXPECT_EQ(memo.computed(), 0u);
+
+  memo.BeginStep(inputs_);
+  EXPECT_EQ(ClassifyAll(memo, outputs_), expected);
+  EXPECT_EQ(memo.computed(), outputs_.size());
+
+  // The same ranges again, from another vector of them.
+  const Ranges same = inputs_;
+  for (int step = 0; step < 3; ++step) {
+    memo.BeginStep(same);
+    EXPECT_EQ(ClassifyAll(memo, outputs_), expected);
+  }
+  EXPECT_EQ(memo.computed(), outputs_.size());
+
+  // A second input in the buffer of input 1 takes the output out of place.
+  Ranges overlapped = inputs_;
+  overlapped.push_back(inputs_[1]);
+  SharedOutputMemo overlapped_memo;
+  for (int step = 0; step < 2; ++step) {
+    overlapped_memo.BeginStep(overlapped);
+    EXPECT_EQ(overlapped_memo.Classify(0, 1, memory_ + 64, 128),
+              SharedOutputDisposition::kStagedFallback);
+  }
+  EXPECT_EQ(overlapped_memo.computed(), 1u);
+}
+
+TEST_F(SharedOutputMemoTest, ChangedInputRangeRecomputesEveryOutput) {
+  SharedOutputMemo memo;
+  memo.BeginStep(inputs_);
+  ClassifyAll(memo, outputs_);
+  uint64_t computed = outputs_.size();
+  ASSERT_EQ(memo.computed(), computed);
+
+  // An input at another address: the output marked as its update is no longer
+  // in its buffer, and shares no input's.
+  Ranges moved = inputs_;
+  moved[1].first = memory_ + 700;
+  // An input of another size: the output in its buffer covers only part.
+  Ranges resized = inputs_;
+  resized[1].second = 192;
+  // One more input, in the buffer of input 1.
+  Ranges extended = inputs_;
+  extended.push_back(inputs_[1]);
+  // One input fewer.
+  Ranges shortened = inputs_;
+  shortened.pop_back();
+
+  for (const Ranges& inputs : {moved, resized, extended, shortened, inputs_}) {
+    memo.BeginStep(inputs);
+    EXPECT_EQ(ClassifyAll(memo, outputs_),
+              ClassifyAllDirectly(inputs, outputs_));
+    computed += outputs_.size();
+    EXPECT_EQ(memo.computed(), computed);
+    // And the new ranges' answers are remembered in turn.
+    memo.BeginStep(inputs);
+    EXPECT_EQ(ClassifyAll(memo, outputs_),
+              ClassifyAllDirectly(inputs, outputs_));
+    EXPECT_EQ(memo.computed(), computed);
+  }
+
+  // The output in place of input 1 is what each change above moves.
+  memo.BeginStep(moved);
+  EXPECT_EQ(memo.Classify(2, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kNotShared);
+  memo.BeginStep(resized);
+  EXPECT_EQ(memo.Classify(2, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kStagedFallback);
+  memo.BeginStep(extended);
+  EXPECT_EQ(memo.Classify(2, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kStagedFallback);
+  memo.BeginStep(inputs_);
+  EXPECT_EQ(memo.Classify(2, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kInPlace);
+}
+
+TEST_F(SharedOutputMemoTest, ChangedOutputRecomputesThatOutputOnly) {
+  SharedOutputMemo memo;
+  memo.BeginStep(inputs_);
+  ClassifyAll(memo, outputs_);
+  uint64_t computed = outputs_.size();
+  ASSERT_EQ(memo.computed(), computed);
+
+  // Output 2 is in place of input 1. Each change is to one of its arguments,
+  // and the last restores them.
+  const OutputQuery changes[] = {
+      {1, memory_ + 600, 128},  // Another address: a buffer of its own.
+      {1, memory_ + 64, 64},    // Another size: part of the input's buffer.
+      {0, memory_ + 64, 128},   // Another mark: not the input it is bound to.
+      {-1, memory_ + 64, 128},  // No mark.
+      {1, memory_ + 64, 128},
+  };
+  const SharedOutputDisposition expected[] = {
+      SharedOutputDisposition::kNotShared,
+      SharedOutputDisposition::kStagedFallback,
+      SharedOutputDisposition::kStagedFallback,
+      SharedOutputDisposition::kStagedFallback,
+      SharedOutputDisposition::kInPlace,
+  };
+  for (size_t change = 0; change < std::size(changes); ++change) {
+    std::vector<OutputQuery> outputs = outputs_;
+    outputs[2] = changes[change];
+    for (int step = 0; step < 2; ++step) {
+      memo.BeginStep(inputs_);
+      const std::vector<SharedOutputDisposition> dispositions =
+          ClassifyAll(memo, outputs);
+      EXPECT_EQ(dispositions, ClassifyAllDirectly(inputs_, outputs));
+      EXPECT_EQ(dispositions[2], expected[change]);
+      // Only output 2 is computed, and only at the step that changes it.
+      if (step == 0) {
+        ++computed;
+      }
+      EXPECT_EQ(memo.computed(), computed);
+    }
+  }
+}
+
+TEST_F(SharedOutputMemoTest, IndicesOutOfOrderAndBeyondTheCurrentSize) {
+  SharedOutputMemo memo;
+  memo.BeginStep(inputs_);
+
+  // The last index first, then one far beyond it, then the ones below.
+  EXPECT_EQ(memo.Classify(5, 2, memory_ + 256, 256),
+            SharedOutputDisposition::kInPlace);
+  EXPECT_EQ(memo.Classify(40, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kInPlace);
+  EXPECT_EQ(memo.Classify(3, -1, memory_ + 64, 128),
+            SharedOutputDisposition::kStagedFallback);
+  EXPECT_EQ(memo.Classify(0, -1, memory_ + 600, 128),
+            SharedOutputDisposition::kNotShared);
+  EXPECT_EQ(memo.computed(), 4u);
+
+  // An index the step never asked about has no answer to return: a null
+  // output of no bytes with no mark is computed like any other.
+  EXPECT_EQ(memo.Classify(4, -1, nullptr, 0),
+            SharedOutputDisposition::kNotShared);
+  EXPECT_EQ(memo.computed(), 5u);
+  EXPECT_EQ(memo.Classify(4, -1, nullptr, 0),
+            SharedOutputDisposition::kNotShared);
+  EXPECT_EQ(memo.computed(), 5u);
+
+  // The same outputs in another order are all remembered.
+  memo.BeginStep(inputs_);
+  EXPECT_EQ(memo.Classify(0, -1, memory_ + 600, 128),
+            SharedOutputDisposition::kNotShared);
+  EXPECT_EQ(memo.Classify(40, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kInPlace);
+  EXPECT_EQ(memo.Classify(3, -1, memory_ + 64, 128),
+            SharedOutputDisposition::kStagedFallback);
+  EXPECT_EQ(memo.Classify(5, 2, memory_ + 256, 256),
+            SharedOutputDisposition::kInPlace);
+  EXPECT_EQ(memo.computed(), 5u);
+
+  // An answer is an index's own: the same output at another index is
+  // computed there.
+  EXPECT_EQ(memo.Classify(41, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kInPlace);
+  EXPECT_EQ(memo.computed(), 6u);
+}
+
+// A step that asks before any BeginStep() has no inputs to share.
+TEST_F(SharedOutputMemoTest, NoInputsShareNothing) {
+  SharedOutputMemo memo;
+  EXPECT_EQ(memo.Classify(0, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kNotShared);
+  memo.BeginStep({});
+  EXPECT_EQ(memo.Classify(0, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kNotShared);
+  EXPECT_EQ(memo.computed(), 1u);
+
+  memo.BeginStep(inputs_);
+  EXPECT_EQ(memo.Classify(0, 1, memory_ + 64, 128),
+            SharedOutputDisposition::kInPlace);
+  EXPECT_EQ(memo.computed(), 2u);
 }
 
 TEST(MaskBoundsNameTest, EncodesParsesAndComputesLogicalBytes) {

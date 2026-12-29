@@ -21,9 +21,18 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "litert/c/internal/litert_compiler_context.h"
+#include "litert/c/litert_model_types.h"
+#include "litert/c/litert_op_code.h"
+#include "litert/cc/litert_buffer_ref.h"
+#include "litert/compiler/cc/litert_model.h"
+#include "litert/core/model/model.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
+#include "litert/vendors/nvidia/compiler/windowed_moe_op.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
+#include "weight_loader/streaming/stream_packing.h"
+#include "tflite/schema/schema_generated.h"
 
 namespace {
 
@@ -312,7 +321,7 @@ TEST(MoePluginSerializationTest, SerializationCompatibilityAndRoundTrip) {
   ASSERT_NE(creator, nullptr);
   const auto* creator_fields = creator->getFieldNames();
   ASSERT_NE(creator_fields, nullptr);
-  EXPECT_EQ(creator_fields->nbFields, 33);
+  EXPECT_EQ(creator_fields->nbFields, 34);
   EXPECT_TRUE(FindFloatField(creator_fields, "gate_softcap", nullptr));
   EXPECT_TRUE(FindFloatField(creator_fields, "up_softcap", nullptr));
 
@@ -527,6 +536,306 @@ TEST(MoePluginSerializationTest,
   EXPECT_EQ(announced[order[0]].file_offset, kCoreOff);
   EXPECT_EQ(announced[order[1]].file_offset, kPreludeOff);
   EXPECT_EQ(announced[order[2]].file_offset, kCodaOff);
+}
+
+TEST(MoePluginSerializationTest, RuntimeLocalCreatorFlagControlsAnnouncement) {
+  constexpr int32_t kExperts = 8;
+  constexpr int32_t kTopK = 4;
+  constexpr int32_t kDim = 128;
+  constexpr int32_t kHidden = 64;
+  constexpr uint64_t kOff = 1024;
+  MoeExpertSource src = MakeSource(kExperts, kDim, kHidden);
+  for (int i = 0; i < 14; ++i) src.offsets[i] += kOff;
+  src.model_size += kOff;
+  const std::unique_ptr<nvinfer1::IPluginV3> proto(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/3, src));
+  ASSERT_NE(proto, nullptr);
+  const auto* fields = RuntimeOf(proto.get())->getFieldsToSerialize();
+
+  struct Guard {
+    bool prev = MoeArenaLoadingEnabled();
+    Guard() {
+      ClearAnnouncedMoeArenasForTest();
+      SetMoeArenaLoadingEnabled(false);
+    }
+    ~Guard() {
+      ClearAnnouncedMoeArenasForTest();
+      SetMoeArenaLoadingEnabled(prev);
+    }
+  } guard;
+
+  // Unloaded creator does not announce when process flag is false.
+  auto disabled_creator = NewMoePluginCreator(/*loading_enabled=*/false);
+  ASSERT_NE(disabled_creator, nullptr);
+  std::unique_ptr<nvinfer1::IPluginV3> p_off(disabled_creator->createPlugin(
+      "moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(p_off, nullptr);
+  EXPECT_TRUE(AnnouncedMoeArenasForTest().empty());
+
+  // Loading-enabled runtime-local creator announces without mutating any
+  // process-wide flag or environment variable.
+  auto enabled_creator = NewMoePluginCreator(/*loading_enabled=*/true);
+  ASSERT_NE(enabled_creator, nullptr);
+  std::unique_ptr<nvinfer1::IPluginV3> p_on(enabled_creator->createPlugin(
+      "moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(p_on, nullptr);
+  EXPECT_FALSE(MoeArenaLoadingEnabled());
+  const auto announced = AnnouncedMoeArenasForTest();
+  ASSERT_EQ(announced.size(), 1u);
+  EXPECT_EQ(announced[0].file_offset, kOff);
+  EXPECT_EQ(announced[0].use_count, 1u);
+}
+
+size_t FieldElementBytes(nvinfer1::PluginFieldType type) {
+  switch (type) {
+    case nvinfer1::PluginFieldType::kCHAR:
+      return 1;
+    case nvinfer1::PluginFieldType::kINT32:
+    case nvinfer1::PluginFieldType::kFLOAT32:
+      return 4;
+    case nvinfer1::PluginFieldType::kINT64:
+      return 8;
+    default:
+      return 1;
+  }
+}
+
+TEST(MoePluginSerializationTest, ResidentModelSerializesAsBefore) {
+  constexpr int32_t kExperts = 16;
+  constexpr int32_t kTopK = 4;
+  constexpr int32_t kDim = 128;
+  constexpr int32_t kHidden = 64;
+  const MoeExpertSource resident = MakeSource(kExperts, kDim, kHidden);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> p(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/2, resident));
+  ASSERT_NE(p, nullptr);
+  const auto* fields = RuntimeOf(p.get())->getFieldsToSerialize();
+  ASSERT_NE(fields, nullptr);
+
+  // Exact 20 legacy field names, types, and lengths — no stream_block field.
+  static constexpr const char* kExpectedNames[20] = {
+      "experts",     "top_k",
+      "model_dim",   "hidden_dim",
+      "gate",        "scale_type",
+      "model_size",  "offsets",
+      "sizes",       "model_path",
+      "router_scale_type", "routed",
+      "norm_eps",    "router_multiplier",
+      "dense_scale_type",  "dense_hidden",
+      "block",       "dense_gate",
+      "residual_multiplier", "unique_rows",
+  };
+  ASSERT_EQ(fields->nbFields, 20);
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_STREQ(fields->fields[i].name, kExpectedNames[i]) << "field " << i;
+    EXPECT_NE(std::strcmp(fields->fields[i].name, "stream_block"), 0);
+  }
+
+  // Round-trip through the runtime creator produces byte-identical fields.
+  EnsureMoePluginRegistered();
+  auto* creator = static_cast<nvinfer1::IPluginCreatorV3One*>(
+      getPluginRegistry()->getCreator("LiteRtNvidiaMoe", "1", ""));
+  ASSERT_NE(creator, nullptr);
+  const std::unique_ptr<nvinfer1::IPluginV3> restored(
+      creator->createPlugin("moe", fields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(restored, nullptr);
+  const auto* rfields = RuntimeOf(restored.get())->getFieldsToSerialize();
+  ASSERT_EQ(rfields->nbFields, fields->nbFields);
+  for (int i = 0; i < fields->nbFields; ++i) {
+    EXPECT_STREQ(rfields->fields[i].name, fields->fields[i].name);
+    EXPECT_EQ(rfields->fields[i].type, fields->fields[i].type);
+    EXPECT_EQ(rfields->fields[i].length, fields->fields[i].length);
+    const size_t nbytes = static_cast<size_t>(fields->fields[i].length) *
+                          FieldElementBytes(fields->fields[i].type);
+    if (nbytes > 0) {
+      ASSERT_NE(fields->fields[i].data, nullptr);
+      ASSERT_NE(rfields->fields[i].data, nullptr);
+      EXPECT_EQ(
+          std::memcmp(fields->fields[i].data, rfields->fields[i].data, nbytes),
+          0)
+          << "field " << fields->fields[i].name;
+    }
+  }
+
+  // Streamed source appends the single optional trailing stream_block field
+  // and round-trips cleanly without path or offsets.
+  MoeExpertSource streamed;
+  streamed.scale_type = 0;
+  for (int i = 0; i < 6; ++i) streamed.sizes[i] = resident.sizes[i];
+  streamed.stream_external_buffer_id = 42;
+  streamed.stream_record_stride = 16384;
+  const std::unique_ptr<nvinfer1::IPluginV3> sp(
+      CreateMoePlugin(kExperts, kTopK, kDim, kHidden, /*gate=*/2, streamed));
+  ASSERT_NE(sp, nullptr);
+  const auto* sfields = RuntimeOf(sp.get())->getFieldsToSerialize();
+  ASSERT_EQ(sfields->nbFields, 21);
+  EXPECT_STREQ(sfields->fields[20].name, "stream_block");
+  EXPECT_EQ(sfields->fields[20].type, nvinfer1::PluginFieldType::kINT64);
+  EXPECT_EQ(sfields->fields[20].length, 2);
+  const auto* sb = static_cast<const int64_t*>(sfields->fields[20].data);
+  EXPECT_EQ(sb[0], 42);
+  EXPECT_EQ(sb[1], 16384);
+
+  const std::unique_ptr<nvinfer1::IPluginV3> sp_restored(
+      creator->createPlugin("moe", sfields, nvinfer1::TensorRTPhase::kRUNTIME));
+  ASSERT_NE(sp_restored, nullptr);
+  const auto* srfields = RuntimeOf(sp_restored.get())->getFieldsToSerialize();
+  ASSERT_EQ(srfields->nbFields, 21);
+  EXPECT_STREQ(srfields->fields[20].name, "stream_block");
+  const auto* srb = static_cast<const int64_t*>(srfields->fields[20].data);
+  EXPECT_EQ(srb[0], 42);
+  EXPECT_EQ(srb[1], 16384);
+}
+
+TEST(MoePluginSerializationTest, AllSixInputsMustNameOneBlock) {
+  constexpr int32_t kExperts = 8;
+  constexpr int32_t kTopK = 2;
+  constexpr int32_t kDim = 64;
+  constexpr int32_t kHidden = 32;
+  constexpr uint32_t kStride = 4096;
+  constexpr uint64_t kBankLen = static_cast<uint64_t>(kExperts) * kStride;
+
+  // Build a minimal 10-input CUSTOM "moe" op whose six expert inputs (3..8)
+  // are unmapped (empty bytes) constants with distinct model buffer ids.
+  LiteRtModelT model;
+  auto& sg = model.EmplaceSubgraph();
+  const auto add_tensor = [&](LiteRtElementType dtype,
+                              std::initializer_list<int32_t> dims,
+                              bool with_empty_weights) -> LiteRtTensorT* {
+    auto& t = sg.EmplaceTensor();
+    t.SetType(MakeRankedTensorType(dtype, dims));
+    if (with_empty_weights) {
+      t.Weights().SetBufferManager(model.Buffers());
+      t.Weights().SetBufferId(model.Buffers()->RegisterOwnedBuffer(
+          ::litert::OwningBufferRef<uint8_t>()));
+    }
+    return &t;
+  };
+
+  LiteRtTensorT* x = add_tensor(kLiteRtElementTypeFloat32, {1, 1, kDim}, false);
+  LiteRtTensorT* tw =
+      add_tensor(kLiteRtElementTypeFloat32, {1, 1, kTopK}, false);
+  LiteRtTensorT* ti = add_tensor(kLiteRtElementTypeInt32, {1, 1, kTopK}, false);
+  LiteRtTensorT* expert_inputs[6] = {
+      add_tensor(kLiteRtElementTypeInt4, {kHidden * kExperts, kDim}, true),
+      add_tensor(kLiteRtElementTypeFloat32, {kHidden * kExperts, kDim / 32},
+                 true),
+      add_tensor(kLiteRtElementTypeInt4, {kHidden * kExperts, kDim}, true),
+      add_tensor(kLiteRtElementTypeFloat32, {kHidden * kExperts, kDim / 32},
+                 true),
+      add_tensor(kLiteRtElementTypeInt4, {kDim * kExperts, kHidden}, true),
+      add_tensor(kLiteRtElementTypeFloat32, {kDim * kExperts, kHidden / 32},
+                 true),
+  };
+  LiteRtTensorT* per_scale = add_tensor(kLiteRtElementTypeFloat32, {kExperts},
+                                        true);
+  LiteRtTensorT* out =
+      add_tensor(kLiteRtElementTypeFloat32, {1, 1, kDim}, false);
+
+  auto& op_t = sg.EmplaceOp();
+  op_t.SetOpCode(kLiteRtOpCodeTflCustom);
+  op_t.SetCustomCode("moe");
+  ::litert::internal::AttachInput(x, op_t);
+  ::litert::internal::AttachInput(tw, op_t);
+  ::litert::internal::AttachInput(ti, op_t);
+  for (int i = 0; i < 6; ++i) {
+    ::litert::internal::AttachInput(expert_inputs[i], op_t);
+  }
+  ::litert::internal::AttachInput(per_scale, op_t);
+  ::litert::internal::AttachOutput(out, op_t);
+
+  const LiteRtCompilerContext* ctx = LrtGetCompilerContext();
+  const litert::compiler::Op op(ctx, &op_t);
+
+  auto make_all_same_sources = [&](uint32_t ext_id) {
+    WindowedMoeStreamSourceMap map;
+    for (int i = 0; i < 6; ++i) {
+      const int32_t buf_id = op.Inputs()[3 + i].Weights().BufferId();
+      EXPECT_GE(buf_id, 0);
+      WindowedMoeStreamSourceEntry entry;
+      entry.external_buffer_id = ext_id;
+      entry.model_buffer_id = buf_id;
+      entry.length = kBankLen;
+      entry.packing = weight_loader::streaming::kMoeExpertRecordsPackingV1;
+      map[buf_id] = entry;
+    }
+    return map;
+  };
+
+  // Valid: all 6 inputs point to the same external block with valid packing.
+  {
+    const auto sources = make_all_same_sources(/*ext_id=*/7);
+    ResolvedStreamedMoeBlock resolved;
+    const char* reject = nullptr;
+    EXPECT_EQ(ResolveStreamedMoeSixInputs(op, &sources, kExperts, kDim, kHidden,
+                                          kMoeWeightsInt4, &resolved, &reject),
+              StreamedMoeSixInputsStatus::kStreamedValid);
+    EXPECT_EQ(reject, nullptr);
+    EXPECT_EQ(resolved.external_buffer_id, 7u);
+    EXPECT_EQ(resolved.record_stride, kStride);
+    EXPECT_EQ(resolved.scale_type, 0);
+  }
+
+  // Reject: changing ANY single input among 3..8 to a different external block.
+  for (int mismatch = 0; mismatch < 6; ++mismatch) {
+    auto sources = make_all_same_sources(/*ext_id=*/7);
+    const int32_t buf_id = op.Inputs()[3 + mismatch].Weights().BufferId();
+    sources[buf_id].external_buffer_id = 8;
+    const char* reject = nullptr;
+    EXPECT_EQ(ResolveStreamedMoeSixInputs(op, &sources, kExperts, kDim, kHidden,
+                                          kMoeWeightsInt4, nullptr, &reject),
+              StreamedMoeSixInputsStatus::kStreamedInvalid)
+        << "mismatch input=" << (3 + mismatch);
+    EXPECT_STREQ(reject, "stream_block_mismatch");
+  }
+
+  // Reject: omitting ANY single input among 3..8 (only 5 of 6 streamed).
+  for (int missing = 0; missing < 6; ++missing) {
+    auto sources = make_all_same_sources(/*ext_id=*/7);
+    const int32_t buf_id = op.Inputs()[3 + missing].Weights().BufferId();
+    sources.erase(buf_id);
+    const char* reject = nullptr;
+    EXPECT_EQ(ResolveStreamedMoeSixInputs(op, &sources, kExperts, kDim, kHidden,
+                                          kMoeWeightsInt4, nullptr, &reject),
+              StreamedMoeSixInputsStatus::kStreamedInvalid)
+        << "missing input=" << (3 + missing);
+    EXPECT_STREQ(reject, "stream_block_mismatch");
+  }
+
+  // Reject: wrong packing on one input.
+  {
+    auto sources = make_all_same_sources(/*ext_id=*/7);
+    const int32_t buf_id = op.Inputs()[5].Weights().BufferId();
+    sources[buf_id].packing = weight_loader::streaming::kExpertRecordsPackingV1;
+    const char* reject = nullptr;
+    EXPECT_EQ(ResolveStreamedMoeSixInputs(op, &sources, kExperts, kDim, kHidden,
+                                          kMoeWeightsInt4, nullptr, &reject),
+              StreamedMoeSixInputsStatus::kStreamedInvalid);
+    EXPECT_STREQ(reject, "stream_packing_mismatch");
+  }
+
+  // Reject: weight tensor element count mismatch.
+  {
+    const auto sources = make_all_same_sources(/*ext_id=*/7);
+    expert_inputs[0]->SetType(
+        MakeRankedTensorType(kLiteRtElementTypeInt4, {kHidden * kExperts, 32}));
+    const char* reject = nullptr;
+    EXPECT_EQ(ResolveStreamedMoeSixInputs(op, &sources, kExperts, kDim, kHidden,
+                                          kMoeWeightsInt4, nullptr, &reject),
+              StreamedMoeSixInputsStatus::kStreamedInvalid);
+    EXPECT_STREQ(reject, "weight_tensor");
+    expert_inputs[0]->SetType(MakeRankedTensorType(
+        kLiteRtElementTypeInt4, {kHidden * kExperts, kDim}));
+  }
+
+  // Resident (none of the 6 inputs in stream_sources) -> kNotStreamed.
+  {
+    const WindowedMoeStreamSourceMap empty;
+    EXPECT_EQ(ResolveStreamedMoeSixInputs(op, &empty, kExperts, kDim, kHidden,
+                                          kMoeWeightsInt4, nullptr, nullptr),
+              StreamedMoeSixInputsStatus::kNotStreamed);
+  }
 }
 
 }  // namespace

@@ -97,6 +97,9 @@ ABSL_FLAG(bool, benchmark, false,
           "summary plus a JSONL RunRecord and the harness report.");
 ABSL_FLAG(int, benchmark_runs, 1,
           "Number of timed benchmark runs when --benchmark is set.");
+ABSL_FLAG(bool, benchmark_pair_sample, false,
+          "For the paired harness only: replace normal benchmark stdout with "
+          "prompt and generated token IDs. Pipe privately; do not log.");
 ABSL_FLAG(std::string, benchmark_json_output, "",
           "Optional file path to append the JSONL RunRecord when --benchmark "
           "is set.");
@@ -165,6 +168,14 @@ absl::StatusOr<TextDecoderCliFlags> ReadTextDecoderCliFlags() {
                          : absl::GetFlag(FLAGS_benchmark_runs);
   f.benchmark_json_output = absl::GetFlag(FLAGS_benchmark_json_output);
   f.performance_report = absl::GetFlag(FLAGS_performance_report);
+  f.benchmark_pair_sample = absl::GetFlag(FLAGS_benchmark_pair_sample);
+  if (f.benchmark_pair_sample &&
+      (!f.benchmark || f.benchmark_runs != 1 || f.performance_report.empty() ||
+       !f.benchmark_json_output.empty())) {
+    return absl::InvalidArgumentError(
+        "--benchmark_pair_sample requires --benchmark, one timed run, "
+        "--performance_report and no --benchmark_json_output");
+  }
   if (!f.performance_report.empty() &&
       (absl::StrContains(f.performance_report, '\0') ||
        f.performance_report == f.benchmark_json_output ||
@@ -301,34 +312,23 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
         (flags.benchmark_natural_prompt && !prompt_tokens.empty())
             ? static_cast<int>(prompt_tokens.size())
             : prefill_tokens;
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        BenchmarkMetrics metrics,
-        runtime.benchmark(
-            BenchmarkOptions{.prefill_tokens = effective_prefill,
+    BenchmarkOptions options{.prefill_tokens = effective_prefill,
                              .decode_steps = flags.max_new_tokens,
                              .num_runs = flags.benchmark_runs,
                              .warmup = flags.warmup || !flags.low_memory,
-                             .prompt_tokens = std::move(prompt_tokens)}));
-    if (!metrics.generated_tokens.empty()) {
-      LRT_TENSOR_ASSIGN_OR_RETURN(const std::string generated,
-                                  runtime.detokenize(metrics.generated_tokens));
-      std::cout << "[GENERATED TEXT]\n" << generated << "\n";
-    }
-    std::cout << metrics.ToSummaryString() << "\n"
-              << "BENCHMARK_JSONL: " << metrics.ToJsonLine() << "\n"
-              << metrics.ToHarnessReport() << "\n";
-    ABSL_LOG(INFO) << "BENCHMARK_JSONL: " << metrics.ToJsonLine();
-    if (!flags.benchmark_json_output.empty()) {
-      std::ofstream out(flags.benchmark_json_output, std::ios::app);
-      if (!out) {
-        return absl::PermissionDeniedError(
-            absl::StrCat("Failed to open --benchmark_json_output=",
-                         flags.benchmark_json_output));
-      }
-      out << metrics.ToJsonLine() << "\n";
+                             .prompt_tokens = std::move(prompt_tokens)};
+    LRT_TENSOR_ASSIGN_OR_RETURN(BenchmarkMetrics metrics,
+                                runtime.benchmark(options));
+    std::vector<int> pair_prompt;
+    if (flags.benchmark_pair_sample) {
+      // Reconstruct the exact padded prompt outside the timed region. IDs
+      // travel only over the harness pipe, never in either metrics format.
+      LRT_TENSOR_ASSIGN_OR_RETURN(
+          pair_prompt, runtime_internal::ValidateAndBuildBenchmarkPrompt(
+                           options, runtime.max_seq_len, runtime.vocab_size));
     }
     if (reporting) {
-      return WritePerformanceReport(
+      LRT_TENSOR_RETURN_IF_ERROR(WritePerformanceReport(
           flags, runtime,
           {.warmup = flags.warmup || !flags.low_memory,
            .num_runs = metrics.num_runs,
@@ -337,7 +337,35 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
            .compile = {metrics.prefill_compile_ms, metrics.decode_compile_ms},
            .prefill_ms = metrics.prefill_median_ms,
            .decode_ms_per_token = metrics.decode_median_ms_per_tok,
-           .peak_rss_bytes = metrics.peak_rss_bytes});
+           .peak_rss_bytes = metrics.peak_rss_bytes}));
+    }
+    if (flags.benchmark_pair_sample) {
+      std::cout << R"({"vocab_size":)" << runtime.vocab_size
+                << R"(,"weights_mode":")" << metrics.weights_mode << "\""
+                << R"(,"prefill_compiled_decode":)"
+                << (metrics.prefill_compiled_decode ? "true" : "false")
+                << R"(,"input":[)" << absl::StrJoin(pair_prompt, ",")
+                << R"(],"output":[)"
+                << absl::StrJoin(metrics.generated_tokens, ",") << "]}\n";
+    } else if (!metrics.generated_tokens.empty()) {
+      LRT_TENSOR_ASSIGN_OR_RETURN(const std::string generated,
+                                  runtime.detokenize(metrics.generated_tokens));
+      std::cout << "[GENERATED TEXT]\n" << generated << "\n";
+    }
+    if (!flags.benchmark_pair_sample) {
+      std::cout << metrics.ToSummaryString() << "\n"
+                << "BENCHMARK_JSONL: " << metrics.ToJsonLine() << "\n"
+                << metrics.ToHarnessReport() << "\n";
+      ABSL_LOG(INFO) << "BENCHMARK_JSONL: " << metrics.ToJsonLine();
+    }
+    if (!flags.benchmark_json_output.empty()) {
+      std::ofstream out(flags.benchmark_json_output, std::ios::app);
+      if (!out) {
+        return absl::PermissionDeniedError(
+            absl::StrCat("Failed to open --benchmark_json_output=",
+                         flags.benchmark_json_output));
+      }
+      out << metrics.ToJsonLine() << "\n";
     }
     return absl::OkStatus();
   }

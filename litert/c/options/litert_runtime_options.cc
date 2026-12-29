@@ -30,6 +30,7 @@ struct LrtRuntimeOptions {
   std::optional<bool> compress_quantization_zero_points;
   std::optional<bool> disable_delegate_clustering;
   std::vector<std::string> selected_signature_keys;
+  std::optional<bool> fail_on_compiler_plugin_error;
 };
 
 LiteRtStatus LrtCreateRuntimeOptions(LrtRuntimeOptions** options) {
@@ -80,6 +81,11 @@ LiteRtStatus LrtGetOpaqueRuntimeOptionsData(const LrtRuntimeOptions* options,
   if (!options->selected_signature_keys.empty()) {
     LITERT_RETURN_IF_ERROR(encoder.EncodeStringArray(
         "selected_signature_keys", options->selected_signature_keys));
+  }
+  if (options->fail_on_compiler_plugin_error.has_value()) {
+    LITERT_RETURN_IF_ERROR(
+        encoder.EncodeBool("fail_on_compiler_plugin_error",
+                           options->fail_on_compiler_plugin_error.value()));
   }
 
   *identifier = LrtGetRuntimeOptionsIdentifier();
@@ -161,6 +167,25 @@ LiteRtStatus LrtGetRuntimeOptionsDisableDelegateClustering(
     return kLiteRtStatusErrorNotFound;
   }
   *disable_delegate_clustering = options->disable_delegate_clustering.value();
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetRuntimeOptionsFailOnCompilerPluginError(
+    LrtRuntimeOptions* options, bool fail_on_compiler_plugin_error) {
+  if (!options) return kLiteRtStatusErrorInvalidArgument;
+  options->fail_on_compiler_plugin_error = fail_on_compiler_plugin_error;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetRuntimeOptionsFailOnCompilerPluginError(
+    const LrtRuntimeOptions* options, bool* fail_on_compiler_plugin_error) {
+  if (!options || !fail_on_compiler_plugin_error)
+    return kLiteRtStatusErrorInvalidArgument;
+  if (!options->fail_on_compiler_plugin_error.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *fail_on_compiler_plugin_error =
+      options->fail_on_compiler_plugin_error.value();
   return kLiteRtStatusOk;
 }
 
