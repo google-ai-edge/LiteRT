@@ -257,6 +257,30 @@ TEST_P(Qwen3_5MlDriftRuntimeTest, Fp16PrefillAndDecodeTrackXnnpack) {
   EXPECT_EQ(next2_fp16, ArgMax(decode_logits));
 }
 
+TEST(Qwen3_5SdpaTest, ReportsDecodeChoiceWithoutChangingState) {
+  if (absl::Status s = MlDriftRuntimeBackend::CheckAvailable(); !s.ok()) {
+    GTEST_SKIP() << s.message();
+  }
+  const TestModel model = RealSizeHybridModel();
+  // Use a cache large enough for the coalesced Metal and wide Adreno paths.
+  ASSERT_OK_AND_ASSIGN(
+      auto gpu,
+      CreateRuntime(model, {.max_seq_len = 256,
+                            .enable_performance_reporting = true},
+                    MlDrift()));
+  ASSERT_OK(gpu->Prefill({1, 3, 5}).status());
+  ASSERT_OK(gpu->Decode(2).status());
+  const auto passes = gpu->PerformancePasses();
+  ASSERT_THAT(passes, SizeIs(2));
+  EXPECT_THAT(passes.back().json, ::testing::HasSubstr(R"("decode_)"));
+  EXPECT_THAT(passes.back().json, ::testing::HasSubstr(R"("execution":null)"));
+  EXPECT_EQ(gpu->position(), 4);
+  ASSERT_OK_AND_ASSIGN(const auto next, gpu->Decode(4));
+  ASSERT_OK_AND_ASSIGN(const auto full, gpu->Prefill({1, 3, 5, 2, 4}));
+  ExpectAllClose(next, absl::MakeConstSpan(full).last(model.config.vocab_size),
+                 /*atol=*/2e-4f, /*rtol=*/2e-4f);
+}
+
 TEST(Qwen3_5MlDriftProgramCacheTest, SavesAndReloadsProgramCacheFromDisk) {
   if (absl::Status s = MlDriftRuntimeBackend::CheckAvailable(); !s.ok()) {
     GTEST_SKIP() << s.message();

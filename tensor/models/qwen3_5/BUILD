@@ -25,7 +25,11 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
-exports_files(["testdata/qwen3_5_0_8b_config.json"])
+exports_files([
+    "testdata/qwen3_5_0_8b_config.json",
+    "testdata/qwen3_5_0_8b_gguf_q4_0_text_goldens.json",
+    "testdata/real_size_hybrid_logits.txt",
+])
 
 cc_library(
     name = "qwen3_5_config",

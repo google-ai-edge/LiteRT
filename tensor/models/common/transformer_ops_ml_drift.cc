@@ -306,6 +306,16 @@ void RecordSdpaDecision(const MlDriftBuildContext& ctx, absl::string_view key) {
   if (ctx.sdpa_stats != nullptr) ctx.sdpa_stats->Record(key);
 }
 
+// Record resolved values, not overrides: the kernel may clamp a split count,
+// cap grouped heads, or fall back to a different implementation entirely.
+void RecordDecodeParameters(const MlDriftBuildContext& ctx, int splits,
+                            int heads, int threads) {
+  if (ctx.sdpa_stats == nullptr) return;
+  ctx.sdpa_stats->Record(absl::StrCat("decode_splits_", splits));
+  ctx.sdpa_stats->Record(absl::StrCat("decode_heads_", heads));
+  ctx.sdpa_stats->Record(absl::StrCat("decode_threads_", threads));
+}
+
 bool SkipSdpaPrefill(const MlDriftBuildContext& ctx, absl::string_view reason) {
   RecordSdpaDecision(ctx, reason);
   return false;
@@ -1562,6 +1572,11 @@ bool TryAddFlashPrefillSdpa(
   ctx.gpu_model_builder->AddGpuOperation(srcs, {out}, std::move(op),
                                          "gqa_sdpa_flash_prefill");
   RecordSdpaDecision(ctx, "prefill_flash");
+  if (ctx.sdpa_stats != nullptr) {
+    ctx.sdpa_stats->Record(absl::StrCat(
+        "prefill_tile_", config.threads, "x", config.threads_per_row, "x",
+        config.key_block, "x", config.q_per_thread));
+  }
   return true;
 }
 
@@ -3160,6 +3175,9 @@ absl::Status AddMetalCoalescedDecodeSdpa(
   op->code_ = GenerateMetalCoalescedDecodeSdpaCode(
       d_slices, heads, splits, data.has_gate && splits == 1,
       q.tensor_desc.GetDataType() == ml_drift::DataType::kFloat16, seq_len);
+  if (seq_len == 1) {
+    RecordDecodeParameters(ctx, splits, heads, 32 * slice_groups);
+  }
   RecordSdpaDecision(ctx, seq_len == 1 ? "decode_metal_coalesced"
                                        : "verify_metal_coalesced");
   if (splits == 1) {
@@ -3329,6 +3347,9 @@ absl::Status AddDecodeSdpaHead128(
       gpu_info, d_slices, heads, splits, wave, wave16, y_groups_per_wg,
       data.has_cache, data.has_gate && splits == 1, inline_q_prep,
       active_rot_slices, seq_len, mask_skip_thresh);
+  if (seq_len == 1) {
+    RecordDecodeParameters(ctx, splits, heads, 32 * y_groups_per_wg);
+  }
   RecordSdpaDecision(ctx, seq_len == 1 ? "decode_d128" : "verify_d128");
   if (splits == 1) {
     if (data.has_gate) {
@@ -3747,6 +3768,7 @@ absl::Status AddDecodeSdpaWgWide(
   op->args_.AddInt("num_blocks", num_blocks);
   op->args_.AddInt("gqa_ratio", gqa_ratio);
   op->args_.AddFloat("scale", data.scale);
+  RecordDecodeParameters(ctx, splits, heads, d_slices);
   op->code_ = GenerateDecodeSdpaWgWideCode(gpu_info, d_slices, heads, splits,
                                            use_q_local, data.has_cache,
                                            data.has_gate && splits == 1);

@@ -16,6 +16,7 @@
 #define ODML_LITERT_LITERT_RUNTIME_EXTERNAL_LITERT_BUFFER_CONTEXT_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -158,6 +159,14 @@ class LiteRtExternalLiteRtBufferContextT : public TfLiteExternalContext {
     return CreateBufferForTensor(
         reinterpret_cast<const TfLiteOpaqueTensor*>(tensor));
   }
+
+  // Counts the changes to what tensors are bound to: a buffer registered for a
+  // tensor that had none or another one, a tensor's buffer unregistered, and
+  // buffer requirements registered. Registering the buffer a tensor already
+  // has leaves it as it is. While it is unchanged, every tensor has the buffer
+  // and the requirements it had, and this context holds a reference to each of
+  // those buffers.
+  uint64_t registration_epoch() const { return registration_epoch_; }
 
   // Sets the async execution mode. It's set by CompiledModel and used by
   // DelegateKernel to decide whether to use async execution mode.
@@ -342,6 +351,8 @@ class LiteRtExternalLiteRtBufferContextT : public TfLiteExternalContext {
   absl::flat_hash_map<litert::internal::TfLiteTensorIdentifier,
                       LiteRtTensorBufferPtr>
       tensor_buffers_;
+  // See registration_epoch().
+  uint64_t registration_epoch_ = 0;
 
   LiteRtExternalLiteRtBufferContextT(
       const LiteRtExternalLiteRtBufferContextT&) = delete;

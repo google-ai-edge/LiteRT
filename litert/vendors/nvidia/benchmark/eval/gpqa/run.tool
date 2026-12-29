@@ -6,7 +6,7 @@ taken, zero-shot pass@1, temperature 0.6 (a reasoning model), the model's output
 
 usage: run.tool --model PROFILE|FILE --label LABEL [--count N | --question ID|INDEX ...]
                 [--max-output-tokens 32768] [--runs DIR] [--rescore] [--one-process]
-                [--env NAME=VALUE ...] [--selected-signatures NAME,NAME] [--engines N]
+                [--env NAME=VALUE ...] [--selected-signatures NAME,NAME] [--engines N] [--slots N]
 
 The data: GPQA's official release (fetch.sh: data/gpqa_diamond.csv). Each question is one CLI
 run through the platform's bench runner (bench.sh on Linux, windows/bench.tool on Windows),
@@ -20,7 +20,14 @@ the letters, tokens, rates, wall time) and RUNS/LABEL/<n>-<record>/ (the CLI run
 (../one_process.sh, ../engine_runner.tool): the model loads once and each question gets a fresh
 conversation configured as the CLI's, its cli.log and time.txt written as the CLI's run would
 have them; LITERT_LM_PYTHON names the directory of LiteRT-LM's Python package; --engines N
-decodes N questions side by side there (an engine each, the weights held once). --env sets a
+decodes N questions side by side there (an engine each, the weights held once). --slots N (1 to
+8) decodes N questions side by side there as the sequences of one loaded model, LiteRT-LM's
+continuous batching on the NVIDIA executor (it sets LITERT_NVIDIA_EXECUTOR_SLOTS=N, never in
+--env, and for 2 slots and more LITERT_NVIDIA_DISPATCH_SLOTS=N, accepted in --env only at N to 8
+to reuse a pool compiled for more; refused for 1 slot); --engines, N unless given (1 to N), is
+then the number of engine handles on that one load, a slot each. An answer is the one the model
+gives alone only as long as TensorRT-RTX picks the same kernels for the decode engine and each
+batched engine a sequence steps in: compare with a run without --slots. --env sets a
 runtime variable (a partition policy, say) in either mode; --selected-signatures the main
 model's signatures to load (default: bench.sh's rule, prefill_1024 and decode for 12b and 26b).
 """
@@ -148,6 +155,8 @@ def run_one_process(args, pending, out, context):
   command = ['bash', str(HERE.parent / 'one_process.sh'), args.model, str(out / 'jobs.json')]
   for assignment in args.env:
     command += ['--env', assignment]
+  if args.slots:
+    command += ['--slots', str(args.slots)]
   subprocess.run(command, stdin=subprocess.DEVNULL)
   timings = {}
   for _, label, *_ in pending:
@@ -175,8 +184,11 @@ def main():
                       help='a runtime environment variable (bench.sh --env; repeatable)')
   parser.add_argument('--selected-signatures', metavar='NAME,NAME',
                       help='the main model signatures to load (default: bench.sh\'s rule)')
-  parser.add_argument('--engines', type=int, default=1,
+  parser.add_argument('--engines', type=int, default=None,
                       help='with --one-process: questions decoded side by side, an engine each')
+  parser.add_argument('--slots', type=int, default=0,
+                      help='with --one-process: questions decoded side by side as the sequences of one '
+                           'loaded model (continuous batching), 1 to 8; --engines defaults to it')
   parser.add_argument('--order-from', action='append', default=[], metavar='LABEL_DIR',
                       help='with --one-process: earlier runs\' directories (repeatable); the questions '
                            'go longest answer first by their output tokens there (unknown first), so '
@@ -199,13 +211,31 @@ def main():
     picked = random.Random(0).sample(range(len(rows)), args.count)  # the fixed sample
   context = (args.max_output_tokens + 2048 + 1023) // 1024 * 1024
   out = pathlib.Path(args.runs) / args.label
-  out.mkdir(parents=True, exist_ok=True)
   results_path = out / 'results.json'
   results = json.loads(results_path.read_text()) if results_path.exists() else []
   if args.one_process and os.name == 'nt':
     raise SystemExit('--one-process runs on Linux (one_process.sh); on Windows, run the CLI per question')
+  if args.slots and (not 1 <= args.slots <= 8 or not args.one_process):
+    raise SystemExit('--slots is 1 to 8 and needs --one-process')
+  if args.engines is None:
+    args.engines = args.slots or 1
   if args.engines < 1 or (args.engines != 1 and not args.one_process):
     raise SystemExit('--engines is a positive number and needs --one-process')
+  if args.slots:
+    if args.engines > args.slots:
+      raise SystemExit('--engines is at most --slots: an engine holds a slot')
+    valid_dispatch = {str(n) for n in range(args.slots, 9)} if args.slots >= 2 else set()
+    for a in args.env:
+      name, sep, value = a.partition('=')
+      if name == 'LITERT_NVIDIA_EXECUTOR_SLOTS':
+        raise SystemExit('--slots sets LITERT_NVIDIA_EXECUTOR_SLOTS itself')
+      if name == 'LITERT_NVIDIA_DISPATCH_SLOTS':
+        if args.slots == 1:
+          raise SystemExit('--slots 1 runs without LITERT_NVIDIA_DISPATCH_SLOTS')
+        if not sep or value not in valid_dispatch:
+          raise SystemExit(
+              f'--slots {args.slots} needs LITERT_NVIDIA_DISPATCH_SLOTS from {args.slots} to 8')
+  out.mkdir(parents=True, exist_ok=True)
   config = {'model': args.model, 'max_output_tokens': args.max_output_tokens, 'context': context,
             'sampler': {'top_k': 20, 'top_p': 0.95, 'temperature': 0.6, 'seed': 'the question number'},
             'method': 'Artificial Analysis intelligence-benchmarking methodology (GPQA prompt, extraction, pass@1)',
@@ -218,6 +248,8 @@ def main():
     config['one_process'] = True
   if args.engines != 1:
     config['engines'] = args.engines
+  if args.slots:
+    config['slots'] = args.slots
   (out / 'run.json').write_text(json.dumps(config, indent=1) + '\n')
   if args.rescore:
     for entry in results:

@@ -40,6 +40,7 @@ class Queue;
 }  // namespace wgpu
 #endif  // defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
 #include "litert/cc/internal/scoped_weight_source.h"
+#include "weight_loader/weight_file_range.h"
 #include "tflite/schema/schema_generated.h"
 
 class LiteRtEnvironmentT;
@@ -171,6 +172,27 @@ class WeightLoader {
   // data returned by GetExternalWeightByBuffer().
   virtual LiteRtStatus ReleaseExternalWeightByBuffer(
       uint32_t external_buffer_id) = 0;
+
+  // Tells where the external buffer `external_buffer_id` is in a file, for
+  // consumers that read parts of it from storage instead of mapping all of it.
+  // Does not map or read, and may be called from any thread.
+  //   kLiteRtStatusOk                    `*range` is filled.
+  //   kLiteRtStatusErrorNotFound         unknown id.
+  //   kLiteRtStatusErrorUnsupported      the buffer is not in a file (host
+  //                                      memory, web).
+  //   kLiteRtStatusErrorInvalidArgument  null range, the slice exceeds its
+  //                                      section, or its end is not a 64-bit
+  //                                      offset.
+  // The descriptor, handle and path stay valid for the lifetime of the loader.
+  // A consumer must not close them or change their state (file position,
+  // caching mode); to read with direct I/O it opens its own.
+  //
+  // The last virtual method, with a default: the methods above keep their
+  // vtable slots for accelerators and loaders built before it was added.
+  virtual LiteRtStatus GetExternalWeightFileRange(uint32_t external_buffer_id,
+                                                  WeightFileRange* range) {
+    return kLiteRtStatusErrorUnsupported;
+  }
 };
 
 // Provides access to the data of an external weight tensor.
