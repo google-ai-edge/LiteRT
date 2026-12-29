@@ -951,6 +951,542 @@ __global__ void __launch_bounds__(kCombineThreads)
       PackOutput<T>(acc[0] * inv, acc[1] * inv);
 }
 
+// StreamingAttentionKernelWide's blocks over INT8 per-tensor quantized caches
+// as the model stores them: keys as rows k [heads][seq][depth] and values as
+// columns v [heads][depth][seq], real = (quantized - zero point) * scale.
+//
+// The cache bytes are the tensor-core operands: a byte goes into a product as
+// the FP16 value of quantized - zero point, which is exact (a magnitude of at
+// most 255), the key scale multiplies the FP32 scores and the value scale the
+// FP32 sums. No value is rounded to FP16 and no dequantized copy of a cache
+// exists.
+//
+// A 16-byte load is four words of four bytes, and a word is the B operand of
+// one product: bytes 0 and 1 are the lane's first operand word, bytes 2 and 3
+// its second. A lane reads half the bytes per key tile that the FP16 block
+// reads, in half the loads, and every byte of a key tile once.
+//
+// Scores: a key is a row of 512 bytes. Lane (g, t) of warp w reads the
+// vectors 4m + t (m < 8) of key 8w + g, so the four lanes of a group read 64
+// contiguous bytes per load and a warp eight keys, and word u of vector
+// 4m + t is k-slice 4m + u: the slice's k index 2t + e is dim
+// 64m + 16t + 4u + e and its k index 2t + 8 + e is dim 64m + 16t + 4u + 2 + e
+// (e < 2). The query words are staged to match (Int8QueryLane,
+// Int8QuerySlice).
+//
+// Values: a dim is a column of `seq` bytes. For each of its eight dims
+// 64w + 8g + ns, lane (g, t) reads the 16 keys 16t .. 16t + 15 of the key
+// tile, so the four lanes of a group read the 64 keys of a column and a warp
+// eight columns, and word e of the vector is one product whose k index
+// 2t + f is key 16t + 4e + f and whose k index 2t + 8 + f is key
+// 16t + 4e + 2 + f (f < 2): the probability pairs Int8ProbPair(t, e) and the
+// next one.
+constexpr int kInt8KeyVectors = kDepth / 64;  // 16-byte loads of a key, a lane
+
+// The lane t of a group that holds query vector `vector` (dims 8 * vector to
+// 8 * vector + 7 of a query row), and the k-slice of its words x and y; z and
+// w are the next slice's.
+__host__ __device__ constexpr int Int8QueryLane(int vector) {
+  return (vector >> 1) & 3;
+}
+__host__ __device__ constexpr int Int8QuerySlice(int vector) {
+  return 4 * (vector >> 3) + 2 * (vector & 1);
+}
+// The 16-byte vector of a key row that lane t reads at its load m.
+__host__ __device__ constexpr int Int8KeyVector(int m, int t) {
+  return 4 * m + t;
+}
+// The probability pair (two keys of the key tile) that goes with bytes 0 and
+// 1 of word `word` of lane t's value vector; bytes 2 and 3 go with the next.
+__host__ __device__ constexpr int Int8ProbPair(int t, int word) {
+  return 8 * t + 2 * word;
+}
+
+// Every query word meets the key bytes of its own four dims, and the 32
+// k-slices cover the 512 dims once.
+constexpr bool Int8ScoreLayoutIsExact() {
+  bool seen[kDepth] = {};
+  for (int vector = 0; vector < kVectorsPerRow; ++vector) {
+    for (int half = 0; half < 2; ++half) {  // {x, y}, then {z, w}
+      const int slice = Int8QuerySlice(vector) + half;
+      const int query_dim = 8 * vector + 4 * half;
+      const int key_dim = 16 * Int8KeyVector(slice / 4, Int8QueryLane(vector)) +
+                          4 * (slice % 4);
+      if (query_dim != key_dim) return false;
+      for (int e = 0; e < 4; ++e) {
+        if (seen[query_dim + e]) return false;
+        seen[query_dim + e] = true;
+      }
+    }
+  }
+  for (int d = 0; d < kDepth; ++d) {
+    if (!seen[d]) return false;
+  }
+  return true;
+}
+
+// Byte 4 * word + e of lane t's value vector is the key its probability word
+// holds, and the four lanes' sixteen operands cover the 64 keys once.
+constexpr bool Int8ValueLayoutIsExact() {
+  bool seen[kStreamTile] = {};
+  for (int t = 0; t < 4; ++t) {
+    for (int word = 0; word < 4; ++word) {
+      for (int e = 0; e < 4; ++e) {
+        const int key = 16 * t + 4 * word + e;
+        if (key != 2 * (Int8ProbPair(t, word) + e / 2) + e % 2 || seen[key]) {
+          return false;
+        }
+        seen[key] = true;
+      }
+    }
+  }
+  for (int j = 0; j < kStreamTile; ++j) {
+    if (!seen[j]) return false;
+  }
+  return true;
+}
+
+static_assert(Int8ScoreLayoutIsExact() && Int8ValueLayoutIsExact(),
+              "the INT8 operands pair every query dim with its key byte and "
+              "every probability with its value byte, each once");
+static_assert(kInt8KeyVectors * 4 == kSlices && kStreamTile == 64,
+              "four k-slices per key load; four 16-key value vectors per tile");
+
+// Bytes 2 * pair and 2 * pair + 1 of `word`, INT8 values, less `zero`, as two
+// FP16 values in one word. Exact: the magnitudes are at most 255.
+__device__ __forceinline__ uint32_t Int8PairToHalfWord(int word, int pair,
+                                                       int zero) {
+  const uint32_t bits = static_cast<uint32_t>(word) >> (16 * pair);
+  const int lo = static_cast<int8_t>(bits) - zero;
+  const int hi = static_cast<int8_t>(bits >> 8) - zero;
+  const __half2 packed = __halves2half2(__int2half_rn(lo), __int2half_rn(hi));
+  return *reinterpret_cast<const uint32_t*>(&packed);
+}
+
+// StreamingAttentionBlock for blocks of three padded row tiles over INT8
+// caches: block (split, y) of a KV head, its partial sums and its shared
+// arrays are that block's, and so are the rows' mask summaries, the staging
+// of the query rows by loads issued together, the key tiles a row tile
+// visits, the online softmax and the pad rows. The products differ: their
+// cache operands are the bytes described above, the scores are scaled by
+// `k_scale` on their way to the softmax, and the sums by `v_scale` on their
+// way out (to `out` with one split, to the workspace otherwise, so that the
+// merge of the splits is CombineWideKernel's as it is).
+//
+// `seq` is a multiple of 16. The keys of a last partial key tile past the
+// end of the cache are read as the last key (rows) and as the last 16 keys
+// (columns), which stay whole 16-byte vectors, and carry no weight.
+template <typename T, bool kHighPrecision>
+__device__ __forceinline__ void StreamingAttentionBlockInt8(
+    const T* __restrict__ q, const int8_t* __restrict__ k,
+    const int8_t* __restrict__ v, float k_scale, int k_zero, float v_scale,
+    int v_zero, const bool* __restrict__ mask, const int* __restrict__ summary,
+    int mask_rows, int segments, int seq, float fill, PaddedRowTiles layout,
+    int row_tiles, float* __restrict__ ws_acc, float* __restrict__ ws_m,
+    float* __restrict__ ws_l, T* __restrict__ out,
+    ScoreProbTile<kThreeTiles>* scratch, float (*max_s)[kStreamRows],
+    float (*sum_s)[kStreamRows], float (*scale_s)[kStreamRows],
+    int (*first_s)[kStreamRows], int (*end_s)[kStreamRows],
+    uint32_t (*query_s)[kQueryWords]) {
+  constexpr int kTiles = kThreeTiles;
+  constexpr int kWarpDims = kDepth / kStreamWarps;
+  constexpr int kNSlices = kWarpDims / 8;
+
+  const int splits = gridDim.x;
+  const int split = blockIdx.x;
+  const int tile0 = blockIdx.y * kTiles;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  float acc[kTiles][kNSlices][4];
+  // The row tiles the block owns (the last block of a head may own fewer),
+  // and the mask row of the row whose softmax the thread computes (tid / 16).
+  bool owns[kTiles];
+  const bool* mask_row[kTiles];
+#pragma unroll
+  for (int i = 0; i < kTiles; ++i) {
+#pragma unroll
+    for (int ns = 0; ns < kNSlices; ++ns) {
+      acc[i][ns][0] = acc[i][ns][1] = acc[i][ns][2] = acc[i][ns][3] = 0.0f;
+    }
+    owns[i] = tile0 + i < row_tiles;
+    mask_row[i] = nullptr;
+    if (!owns[i]) {
+      continue;
+    }
+    InitializeRows(tid, layout.Row(tile0 + i, tid >> 4) % mask_rows, mask,
+                   summary, segments, seq, first_s[i], end_s[i], max_s[i],
+                   sum_s[i]);
+    if (mask != nullptr) {
+      mask_row[i] = mask + static_cast<size_t>(layout.Row(tile0 + i, tid >> 4) %
+                                               mask_rows) *
+                               seq;
+    }
+    constexpr int kLoads = kStreamRows * kVectorsPerRow / kStreamThreads;
+    int4 loaded[kLoads];
+#pragma unroll
+    for (int n = 0; n < kLoads; ++n) {
+      const int j = tid + n * kStreamThreads;
+      loaded[n] = LoadQueryVector(
+          q + static_cast<size_t>(layout.Row(tile0 + i, j / kVectorsPerRow)) *
+                  kDepth,
+          j % kVectorsPerRow);
+    }
+#pragma unroll
+    for (int n = 0; n < kLoads; ++n) {
+      const int j = tid + n * kStreamThreads;
+      const int row = j / kVectorsPerRow;
+      const int vector = j % kVectorsPerRow;
+      const int owner = (row & 7) * 4 + Int8QueryLane(vector);
+      const int slice = Int8QuerySlice(vector);
+      const int high = row >> 3;
+      query_s[i][(slice * 4 + high) * 32 + owner] = loaded[n].x;
+      query_s[i][(slice * 4 + 2 + high) * 32 + owner] = loaded[n].y;
+      query_s[i][((slice + 1) * 4 + high) * 32 + owner] = loaded[n].z;
+      query_s[i][((slice + 1) * 4 + 2 + high) * 32 + owner] = loaded[n].w;
+    }
+  }
+  __syncthreads();
+  // Each row tile's key tiles are those its rows see, as in a block of its
+  // own; the block walks up to the last of them.
+  int full_end[kTiles];
+  int tile_end[kTiles];
+#pragma unroll
+  for (int i = 0; i < kTiles; ++i) {
+    full_end[i] = 0;
+    tile_end[i] = 0;
+    if (owns[i]) {
+      TileRange(first_s[i], end_s[i], kStreamRows, kStreamTile, seq,
+                &full_end[i], &tile_end[i]);
+    }
+  }
+  int last = tile_end[0];
+#pragma unroll
+  for (int i = 1; i < kTiles; ++i) {
+    last = max(last, tile_end[i]);
+  }
+
+  for (int c = split; c < last; c += splits) {
+    const int j0 = c * kStreamTile;
+    bool visits[kTiles];
+    float s[kTiles][4];
+    float u[kTiles][4];
+#pragma unroll
+    for (int i = 0; i < kTiles; ++i) {
+      visits[i] = c < tile_end[i];
+      s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.0f;
+      u[i][0] = u[i][1] = u[i][2] = u[i][3] = 0.0f;
+    }
+    // Scores for rows (g, g + 8) x keys (8 * warp + 2t, +1): the lane reads
+    // the bytes of key 8 * warp + g.
+    {
+      const int key = min(j0 + warp * 8 + g, seq - 1);
+      const int4* k_row =
+          reinterpret_cast<const int4*>(k + static_cast<size_t>(key) * kDepth);
+      constexpr int kBatch = 4;
+#pragma unroll
+      for (int m0 = 0; m0 < kInt8KeyVectors; m0 += kBatch) {
+        int4 kv[kBatch];
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          kv[b] = k_row[Int8KeyVector(m0 + b, t)];
+        }
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          const int words[4] = {kv[b].x, kv[b].y, kv[b].z, kv[b].w};
+#pragma unroll
+          for (int word = 0; word < 4; ++word) {
+            const int slice = 4 * (m0 + b) + word;
+            const uint32_t b0 = Int8PairToHalfWord(words[word], 0, k_zero);
+            const uint32_t b1 = Int8PairToHalfWord(words[word], 1, k_zero);
+#pragma unroll
+            for (int i = 0; i < kTiles; ++i) {
+              if (!visits[i]) {
+                continue;
+              }
+              const uint32_t* a = &query_s[i][slice * 4 * 32 + lane];
+              // Two chains of sums, as the FP16 block keeps.
+              if (word % 2 == 0) {
+                Mma(s[i][0], s[i][1], s[i][2], s[i][3], a[0], a[32], a[64],
+                    a[96], b0, b1);
+              } else {
+                Mma(u[i][0], u[i][1], u[i][2], u[i][3], a[0], a[32], a[64],
+                    a[96], b0, b1);
+              }
+            }
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kTiles; ++i) {
+      if (!visits[i]) {
+        continue;
+      }
+      *reinterpret_cast<float2*>(&scratch->scores[i][g][warp * 8 + 2 * t]) =
+          make_float2(k_scale * (s[i][0] + u[i][0]),
+                      k_scale * (s[i][1] + u[i][1]));
+      *reinterpret_cast<float2*>(&scratch->scores[i][g + 8][warp * 8 + 2 * t]) =
+          make_float2(k_scale * (s[i][2] + u[i][2]),
+                      k_scale * (s[i][3] + u[i][3]));
+    }
+    __syncthreads();
+
+    // Online softmax: thread handles row tid / 16, keys 4 * (tid % 16) .. +3.
+    // Overwrites its own 16 bytes of scratch->scores with two uint2 (p_hi,
+    // p_lo) pairs before the barrier.
+#pragma unroll
+    for (int i = 0; i < kTiles; ++i) {
+      if (!visits[i]) {
+        continue;
+      }
+      const int row = tid >> 4;
+      const int kq = (tid & 15) * 4;
+      const int kp = kq >> 1;
+      float sc[4];
+      *reinterpret_cast<float4*>(&sc[0]) =
+          *reinterpret_cast<const float4*>(&scratch->scores[i][row][kq]);
+      if (c >= full_end[i]) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          // Keys past the end of the cache do not exist: no weight, even for
+          // a row whose scores are all `fill`.
+          const int key = j0 + kq + e;
+          const bool visible =
+              mask_row[i] == nullptr || mask_row[i][min(key, seq - 1)];
+          sc[e] = key < seq ? (visible ? sc[e] : fill) : -INFINITY;
+        }
+      }
+      float tile_max = fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3]));
+#pragma unroll
+      for (int offset = 8; offset > 0; offset >>= 1) {
+        tile_max =
+            fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, offset));
+      }
+      const float old_max = max_s[i][row];
+      const float new_max = fmaxf(old_max, tile_max);
+      const bool finite = new_max > -INFINITY;
+      float tile_sum;
+      if constexpr (kHighPrecision) {
+        float p_val[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          p_val[e] = finite ? expf(sc[e] - new_max) * kProbScale : 0.0f;
+        }
+        const __half2 hi01 = __floats2half2_rn(p_val[0], p_val[1]);
+        const __half2 hi23 = __floats2half2_rn(p_val[2], p_val[3]);
+        const float2 fhi01 = __half22float2(hi01);
+        const float2 fhi23 = __half22float2(hi23);
+        const __half2 lo01 =
+            __floats2half2_rn(p_val[0] - fhi01.x, p_val[1] - fhi01.y);
+        const __half2 lo23 =
+            __floats2half2_rn(p_val[2] - fhi23.x, p_val[3] - fhi23.y);
+        tile_sum = (p_val[0] + p_val[1]) + (p_val[2] + p_val[3]);
+        scratch->pairs[i][row][kp] =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&hi01),
+                       *reinterpret_cast<const uint32_t*>(&lo01));
+        scratch->pairs[i][row][kp + 1] =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&hi23),
+                       *reinterpret_cast<const uint32_t*>(&lo23));
+      } else {
+        const __half2 p01 = __floats2half2_rn(
+            finite ? __expf(sc[0] - new_max) * kProbScale : 0.0f,
+            finite ? __expf(sc[1] - new_max) * kProbScale : 0.0f);
+        const __half2 p23 = __floats2half2_rn(
+            finite ? __expf(sc[2] - new_max) * kProbScale : 0.0f,
+            finite ? __expf(sc[3] - new_max) * kProbScale : 0.0f);
+        const float2 r01 = __half22float2(p01);
+        const float2 r23 = __half22float2(p23);
+        tile_sum = r01.x + r01.y + r23.x + r23.y;
+        scratch->pairs[i][row][kp].x = *reinterpret_cast<const uint32_t*>(&p01);
+        scratch->pairs[i][row][kp + 1].x =
+            *reinterpret_cast<const uint32_t*>(&p23);
+      }
+#pragma unroll
+      for (int offset = 8; offset > 0; offset >>= 1) {
+        tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, offset);
+      }
+      if ((tid & 15) == 0) {
+        const float scale = old_max > -INFINITY
+                                ? (kHighPrecision ? expf(old_max - new_max)
+                                                  : __expf(old_max - new_max))
+                                : 0.0f;
+        max_s[i][row] = new_max;
+        sum_s[i][row] = sum_s[i][row] * scale + tile_sum;
+        scale_s[i][row] = scale;
+      }
+    }
+    __syncthreads();
+
+    // Values: the warp owns dims [warp * kWarpDims, +kWarpDims); lane (g, t)
+    // reads keys 16t .. 16t + 15 of the key tile from each of the columns
+    // 8g .. 8g + 7 of them.
+    {
+#pragma unroll
+      for (int i = 0; i < kTiles; ++i) {
+        if (!visits[i]) {
+          continue;
+        }
+        const float scale_lo = scale_s[i][g];
+        const float scale_hi = scale_s[i][g + 8];
+        if (scale_lo != 1.0f || scale_hi != 1.0f) {
+#pragma unroll
+          for (int ns = 0; ns < kNSlices; ++ns) {
+            acc[i][ns][0] *= scale_lo;
+            acc[i][ns][1] *= scale_lo;
+            acc[i][ns][2] *= scale_hi;
+            acc[i][ns][3] *= scale_hi;
+          }
+        }
+      }
+      const int8_t* v_keys =
+          v + (static_cast<size_t>(warp) * kWarpDims + g * 8) * seq +
+          min(j0 + 16 * t, seq - 16);
+      constexpr int kBatch = 4;
+#pragma unroll
+      for (int ns0 = 0; ns0 < kNSlices; ns0 += kBatch) {
+        int4 vv[kBatch];
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          vv[b] = *reinterpret_cast<const int4*>(
+              v_keys + static_cast<size_t>(ns0 + b) * seq);
+        }
+#pragma unroll
+        for (int b = 0; b < kBatch; ++b) {
+          const int ns = ns0 + b;
+          const int words[4] = {vv[b].x, vv[b].y, vv[b].z, vv[b].w};
+#pragma unroll
+          for (int word = 0; word < 4; ++word) {
+            // A word is converted just before its products, so that a lane
+            // holds no converted operand past them: the block's registers
+            // are its sums and the bytes it loaded.
+            const uint32_t b0 = Int8PairToHalfWord(words[word], 0, v_zero);
+            const uint32_t b1 = Int8PairToHalfWord(words[word], 1, v_zero);
+            const int kp = Int8ProbPair(t, word);
+            auto accum_pass = [&](int i, bool lo_pass) {
+              const uint32_t a0 = lo_pass ? scratch->pairs[i][g][kp].y
+                                          : scratch->pairs[i][g][kp].x;
+              const uint32_t a1 = lo_pass ? scratch->pairs[i][g + 8][kp].y
+                                          : scratch->pairs[i][g + 8][kp].x;
+              const uint32_t a2 = lo_pass ? scratch->pairs[i][g][kp + 1].y
+                                          : scratch->pairs[i][g][kp + 1].x;
+              const uint32_t a3 = lo_pass ? scratch->pairs[i][g + 8][kp + 1].y
+                                          : scratch->pairs[i][g + 8][kp + 1].x;
+              Mma(acc[i][ns][0], acc[i][ns][1], acc[i][ns][2], acc[i][ns][3],
+                  a0, a1, a2, a3, b0, b1);
+            };
+#pragma unroll
+            for (int i = 0; i < kTiles; ++i) {
+              if (!visits[i]) {
+                continue;
+              }
+              if constexpr (kHighPrecision) {
+                accum_pass(i, /*lo_pass=*/true);
+              }
+              accum_pass(i, /*lo_pass=*/false);
+            }
+          }
+        }
+      }
+    }
+    // Wait for every warp to finish reading scratch->pairs before the next
+    // iteration overwrites scratch->scores (and before reading max_s/sum_s in
+    // the epilogue).
+    __syncthreads();
+  }
+
+  // acc[i][ns][{0, 1}] are row g, dims 16t + {0, 8} + ns of the warp's range.
+  const size_t column = static_cast<size_t>(warp) * kWarpDims + 16 * t;
+#pragma unroll
+  for (int i = 0; i < kTiles; ++i) {
+    if (!owns[i]) {
+      continue;
+    }
+    if (splits == 1) {
+      const float sum_lo = sum_s[i][g];
+      const float sum_hi = sum_s[i][g + 8];
+      const float inv_lo = sum_lo > 0.0f ? v_scale / sum_lo : 0.0f;
+      const float inv_hi = sum_hi > 0.0f ? v_scale / sum_hi : 0.0f;
+      T* out_lo =
+          out + static_cast<size_t>(layout.Row(tile0 + i, g)) * kDepth + column;
+      T* out_hi = out +
+                  static_cast<size_t>(layout.Row(tile0 + i, g + 8)) * kDepth +
+                  column;
+      // A pad row has no row of `out`.
+      const bool write_lo = layout.Valid(tile0 + i, g);
+      const bool write_hi = layout.Valid(tile0 + i, g + 8);
+#pragma unroll
+      for (int ns = 0; ns < kNSlices; ns += 2) {
+        if (write_lo) {
+          *reinterpret_cast<uint32_t*>(out_lo + ns) =
+              PackOutput<T>(acc[i][ns][0] * inv_lo, acc[i][ns + 1][0] * inv_lo);
+          *reinterpret_cast<uint32_t*>(out_lo + 8 + ns) =
+              PackOutput<T>(acc[i][ns][1] * inv_lo, acc[i][ns + 1][1] * inv_lo);
+        }
+        if (write_hi) {
+          *reinterpret_cast<uint32_t*>(out_hi + ns) =
+              PackOutput<T>(acc[i][ns][2] * inv_hi, acc[i][ns + 1][2] * inv_hi);
+          *reinterpret_cast<uint32_t*>(out_hi + 8 + ns) =
+              PackOutput<T>(acc[i][ns][3] * inv_hi, acc[i][ns + 1][3] * inv_hi);
+        }
+      }
+      continue;
+    }
+    // The partial sums in real units: the merge of the splits knows no scale.
+    const size_t part = static_cast<size_t>(tile0 + i) * splits + split;
+    float* acc_lo = ws_acc + (part * kStreamRows + g) * kDepth + column;
+    float* acc_hi = ws_acc + (part * kStreamRows + g + 8) * kDepth + column;
+#pragma unroll
+    for (int ns = 0; ns < kNSlices; ++ns) {
+      acc_lo[ns] = acc[i][ns][0] * v_scale;
+      acc_lo[8 + ns] = acc[i][ns][1] * v_scale;
+      acc_hi[ns] = acc[i][ns][2] * v_scale;
+      acc_hi[8 + ns] = acc[i][ns][3] * v_scale;
+    }
+    if (tid < kStreamRows) {
+      ws_m[part * kStreamRows + tid] = max_s[i][tid];
+      ws_l[part * kStreamRows + tid] = sum_s[i][tid];
+    }
+  }
+}
+
+// StreamingAttentionKernelWide over INT8 caches: grid (splits, blocks of
+// three row tiles, KV heads), the same shared memory (kThreeTileSharedBytes,
+// which the kernel's cudaFuncAttributeMaxDynamicSharedMemorySize must allow)
+// and one block per multiprocessor. k and v hold a head's seq * depth bytes
+// one head after the other, keys as rows and values as columns.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpass-failed"
+template <typename T, bool kHighPrecision>
+__global__ void __launch_bounds__(kStreamThreads, 1)
+    StreamingAttentionKernelWideInt8(
+        const T* __restrict__ q, const int8_t* __restrict__ k,
+        const int8_t* __restrict__ v, float k_scale, int k_zero, float v_scale,
+        int v_zero, const bool* __restrict__ mask,
+        const int* __restrict__ summary, int mask_rows, int segments, int seq,
+        float fill, PaddedRowTiles layout, int row_tiles,
+        float* __restrict__ ws_acc, float* __restrict__ ws_m,
+        float* __restrict__ ws_l, T* __restrict__ out) {
+  extern __shared__ __align__(16) unsigned char shared_s[];
+  ThreeTileShared* shared = reinterpret_cast<ThreeTileShared*>(shared_s);
+  const size_t head = blockIdx.z;
+  const size_t q_head = head * (static_cast<size_t>(layout.tokens) *
+                                (kStreamRows >> layout.chunk_shift) * kDepth);
+  const size_t kv_head = head * (static_cast<size_t>(seq) * kDepth);
+  const size_t part_rows =
+      head * (static_cast<size_t>(row_tiles) * gridDim.x * kStreamRows);
+  StreamingAttentionBlockInt8<T, kHighPrecision>(
+      q + q_head, k + kv_head, v + kv_head, k_scale, k_zero, v_scale, v_zero,
+      mask, summary, mask_rows, segments, seq, fill, layout, row_tiles,
+      ws_acc + part_rows * kDepth, ws_m + part_rows, ws_l + part_rows,
+      out + q_head, &shared->scratch, shared->max, shared->sum, shared->scale,
+      shared->first, shared->end, shared->query);
+}
+#pragma clang diagnostic pop
+
 // The split count bounds the workspace, which is sized from the shapes alone
 // (the plan may be built on another device than the one that runs it).
 int MaxSplits(int rows, int seq) {
@@ -1262,8 +1798,19 @@ int PinnedSplits() {
 // as three_row_tiles_granted.
 std::atomic<int> wide_blocks_granted[2][2][kMaxDevices];
 
+// The same for the wide blocks over INT8 caches
+// (StreamingAttentionKernelWideInt8), whose limit is their kernel's own.
+std::atomic<int> wide_int8_blocks_granted[2][2][kMaxDevices];
+
 void ResetWideBlocksGranted() {
   for (auto& precision : wide_blocks_granted) {
+    for (auto& type : precision) {
+      for (std::atomic<int>& granted : type) {
+        granted.store(0, std::memory_order_release);
+      }
+    }
+  }
+  for (auto& precision : wide_int8_blocks_granted) {
     for (auto& type : precision) {
       for (std::atomic<int>& granted : type) {
         granted.store(0, std::memory_order_release);
@@ -1467,6 +2014,149 @@ cudaError_t LaunchHeads(const T* q, const __half* k, const __half* v,
   return LaunchWide<T, false>(q, k, v, mask, mask_rows, layout, kv_heads, seq,
                               fill, out, workspace, multiprocessors, stream);
 }
+
+// The launch of several KV heads' tokens over INT8 caches
+// (LiteRtNvidiaLaunchGlobalAttentionHeadsInt8).
+//
+// AskWideBlocks for StreamingAttentionKernelWideInt8: 1 granted, -1 the
+// device has no such blocks, 0 it could not be asked now. As there, setting
+// the kernel's limit is not a launch and the thread's capture mode is relaxed
+// around it, so a stream capture under way comes through.
+template <typename T, bool kHighPrecision>
+int AskWideInt8Blocks(int device) {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  const bool relaxed =
+      cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+  int granted_bytes = 0;
+  cudaError_t status = cudaDeviceGetAttribute(
+      &granted_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+  int result = 0;
+  if (status == cudaSuccess &&
+      granted_bytes < static_cast<int>(kThreeTileSharedBytes)) {
+    result = -1;
+  } else if (status == cudaSuccess) {
+    status = cudaFuncSetAttribute(
+        StreamingAttentionKernelWideInt8<T, kHighPrecision>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kThreeTileSharedBytes));
+    if (status == cudaSuccess) {
+      result = 1;
+    }
+  }
+  if (relaxed) {
+    static_cast<void>(cudaThreadExchangeStreamCaptureMode(&mode));
+  }
+  if (result == 0 && status != cudaSuccess) {
+    // Not a launch's error: the launches that follow read the last one.
+    static_cast<void>(cudaGetLastError());
+  }
+  return result;
+}
+
+template <typename T, bool kHighPrecision>
+bool WideInt8BlocksAvailable(int device) {
+  if (device < 0 || device >= kMaxDevices) {
+    return AskWideInt8Blocks<T, kHighPrecision>(device) > 0;
+  }
+  std::atomic<int>& granted =
+      wide_int8_blocks_granted[kHighPrecision ? 1 : 0]
+                              [IsBf16<T>::kValue ? 1 : 0][device];
+  int answer = granted.load(std::memory_order_acquire);
+  if (answer == 0) {
+    answer = AskWideInt8Blocks<T, kHighPrecision>(device);
+    if (answer != 0) {
+      granted.store(answer, std::memory_order_release);
+    }
+  }
+  return answer > 0;
+}
+
+// Whether `device`, the current one, runs the wide blocks over INT8 caches in
+// the precision mode of the process.
+template <typename T>
+bool UsesWideInt8Blocks(int device) {
+  return HighPrecisionEnabled() ? WideInt8BlocksAvailable<T, true>(device)
+                                : WideInt8BlocksAvailable<T, false>(device);
+}
+
+// LaunchWide over INT8 caches: the same launches (the summary of the mask,
+// the heads' blocks, the merge of the splits' parts), splits and workspace
+// layout. k and v hold a head's seq * depth bytes one head after the other.
+template <typename T, bool kHighPrecision>
+cudaError_t LaunchWideInt8(const T* q, const int8_t* k, const int8_t* v,
+                           const LiteRtNvidiaInt8CacheParams& params,
+                           const bool* mask, int mask_rows,
+                           PaddedRowTiles layout, int kv_heads, int seq,
+                           float fill, T* out, void* workspace,
+                           int multiprocessors, cudaStream_t stream) {
+  const int rows = layout.tokens * (kStreamRows >> layout.chunk_shift);
+  const int row_tiles = PaddedRowTileCount(layout.tokens, layout.chunk_shift);
+  const int groups = WideGroups(row_tiles);
+  const int splits = WideSplits(kv_heads, row_tiles, seq, multiprocessors);
+  const int batch = HeadBatchEnabled() ? kv_heads : 1;
+  const int segments = SegmentCount(mask_rows);
+  int* summary = static_cast<int*>(workspace);
+  float* ws_acc = reinterpret_cast<float*>(static_cast<char*>(workspace) +
+                                           SummaryBytes(mask_rows));
+  const size_t part_rows =
+      static_cast<size_t>(batch) * row_tiles * splits * kStreamRows;
+  float* ws_m = ws_acc + part_rows * kDepth;
+  float* ws_l = ws_m + part_rows;
+  MaskSummaryKernel<<<dim3(segments, mask_rows), kStreamThreads, 0, stream>>>(
+      mask, seq, segments, summary);
+  cudaError_t status = cudaGetLastError();
+  if (status != cudaSuccess) return status;
+  const size_t q_head = static_cast<size_t>(rows) * kDepth;
+  const size_t kv_head = static_cast<size_t>(seq) * kDepth;
+  for (int head = 0; head < kv_heads; head += batch) {
+    StreamingAttentionKernelWideInt8<T, kHighPrecision>
+        <<<dim3(splits, groups, batch), kStreamThreads, kThreeTileSharedBytes,
+           stream>>>(q + head * q_head, k + head * kv_head, v + head * kv_head,
+                     params.k_scale, params.k_zero_point, params.v_scale,
+                     params.v_zero_point, mask, summary, mask_rows, segments,
+                     seq, fill, layout, row_tiles, ws_acc, ws_m, ws_l,
+                     out + head * q_head);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    if (splits == 1) continue;
+    CombineWideKernel<T, kHighPrecision>
+        <<<dim3(row_tiles * kStreamRows, batch), kCombineThreads, 0, stream>>>(
+            ws_acc, ws_m, ws_l, splits, layout, row_tiles, out + head * q_head);
+    status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+  }
+  return cudaSuccess;
+}
+
+template <typename T>
+cudaError_t LaunchHeadsInt8(const T* q, const int8_t* k, const int8_t* v,
+                            const LiteRtNvidiaInt8CacheParams& params,
+                            const bool* mask, int mask_rows, int tokens,
+                            int kv_heads, int rows, int seq, float fill, T* out,
+                            void* workspace, cudaStream_t stream) {
+  int device = 0;
+  int multiprocessors = 0;
+  cudaError_t status = cudaGetDevice(&device);
+  if (status != cudaSuccess) return status;
+  status = cudaDeviceGetAttribute(&multiprocessors,
+                                  cudaDevAttrMultiProcessorCount, device);
+  if (status != cudaSuccess) return status;
+  if (!UsesWideInt8Blocks<T>(device)) {
+    return cudaErrorNotSupported;
+  }
+  const PaddedRowTiles layout = {tokens, ChunkShift(rows / tokens)};
+  if (HighPrecisionEnabled()) {
+    return LaunchWideInt8<T, true>(q, k, v, params, mask, mask_rows, layout,
+                                   kv_heads, seq, fill, out, workspace,
+                                   multiprocessors, stream);
+  }
+  return LaunchWideInt8<T, false>(q, k, v, params, mask, mask_rows, layout,
+                                  kv_heads, seq, fill, out, workspace,
+                                  multiprocessors, stream);
+}
+
+// The KV heads of a launch over INT8 caches are the launch's grid z.
+constexpr int kMaxInt8Heads = 65535;
 
 }  // namespace
 
@@ -1728,4 +2418,103 @@ extern "C" void LiteRtNvidiaSetGlobalAttentionHeadBatch(int32_t enabled) {
 
 extern "C" void LiteRtNvidiaSetGlobalAttentionSplits(int32_t splits) {
   splits_override.store(splits < 0 ? -1 : splits, std::memory_order_relaxed);
+}
+
+// Host arithmetic alone: a plan is validated and its workspace sized without
+// a device.
+extern "C" bool LiteRtNvidiaGlobalAttentionHeadsInt8Supports(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t mask_rows,
+    int32_t seq, int32_t depth) {
+  if (depth != kDepth || kv_heads <= 0 || kv_heads > kMaxInt8Heads ||
+      rows <= 0 || tokens <= 0 || tokens > kStreamRows || rows % tokens != 0 ||
+      seq < 16 || seq % 16 != 0) {
+    return false;
+  }
+  const int32_t heads = rows / tokens;
+  return heads <= kStreamRows && (heads & (heads - 1)) == 0 &&
+         (mask_rows == 1 || mask_rows == tokens);
+}
+
+extern "C" bool LiteRtNvidiaGlobalAttentionHeadsInt8Available() {
+  int device = 0;
+  int major = 0;
+  int shared_bytes = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
+                             device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&shared_bytes,
+                             cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                             device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return false;
+  }
+  return major >= 8 && shared_bytes >= static_cast<int>(kThreeTileSharedBytes);
+}
+
+extern "C" size_t LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t mask_rows,
+    int32_t seq, int32_t depth) {
+  if (!LiteRtNvidiaGlobalAttentionHeadsInt8Supports(kv_heads, rows, tokens,
+                                                    mask_rows, seq, depth)) {
+    return 0;
+  }
+  // LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(): the launches' parts are
+  // laid out alike.
+  const int row_tiles = PaddedRowTileCount(tokens, ChunkShift(rows / tokens));
+  return StreamingWorkspaceBytes(row_tiles * kStreamRows, kStreamRows,
+                                 mask_rows, seq);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchGlobalAttentionHeadsInt8(
+    const void* q, bool q_bf16, const void* k, const void* v,
+    const LiteRtNvidiaInt8CacheParams* params, const bool* mask,
+    int32_t mask_rows, int32_t tokens, int32_t kv_heads, int32_t rows,
+    int32_t seq, int32_t depth, float fill, void* out, void* workspace,
+    cudaStream_t stream) {
+  if (q == nullptr || k == nullptr || v == nullptr || params == nullptr ||
+      mask == nullptr || out == nullptr || workspace == nullptr ||
+      !LiteRtNvidiaGlobalAttentionHeadsInt8Supports(kv_heads, rows, tokens,
+                                                    mask_rows, seq, depth) ||
+      !params->value_columns || !std::isfinite(params->k_scale) ||
+      !std::isfinite(params->v_scale) || params->k_scale <= 0.0f ||
+      params->v_scale <= 0.0f || params->k_zero_point < -128 ||
+      params->k_zero_point > 127 || params->v_zero_point < -128 ||
+      params->v_zero_point > 127) {
+    return cudaErrorInvalidValue;
+  }
+  if (q_bf16) {
+    return LaunchHeadsInt8(static_cast<const __nv_bfloat16*>(q),
+                           static_cast<const int8_t*>(k),
+                           static_cast<const int8_t*>(v), *params, mask,
+                           mask_rows, tokens, kv_heads, rows, seq, fill,
+                           static_cast<__nv_bfloat16*>(out), workspace, stream);
+  }
+  return LaunchHeadsInt8(
+      static_cast<const __half*>(q), static_cast<const int8_t*>(k),
+      static_cast<const int8_t*>(v), *params, mask, mask_rows, tokens, kv_heads,
+      rows, seq, fill, static_cast<__half*>(out), workspace, stream);
+}
+
+extern "C" int32_t LiteRtNvidiaGlobalAttentionHeadsInt8Splits(
+    int32_t kv_heads, int32_t rows, int32_t tokens, int32_t seq, bool q_bf16) {
+  if (!LiteRtNvidiaGlobalAttentionHeadsInt8Supports(
+          kv_heads, rows, tokens, /*mask_rows=*/1, seq, kDepth)) {
+    return 0;
+  }
+  int device = 0;
+  int multiprocessors = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount,
+                             device) != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    return 0;
+  }
+  const bool available = q_bf16 ? UsesWideInt8Blocks<__nv_bfloat16>(device)
+                                : UsesWideInt8Blocks<__half>(device);
+  if (!available) {
+    return 0;
+  }
+  return WideSplits(kv_heads,
+                    PaddedRowTileCount(tokens, ChunkShift(rows / tokens)), seq,
+                    multiprocessors);
 }

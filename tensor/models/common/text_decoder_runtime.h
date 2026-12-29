@@ -371,6 +371,9 @@ struct BenchmarkMetrics {
   // from `create_start` to `benchmark_end`.
   std::vector<MemorySnapshot> memory_stages;
   std::vector<int> generated_tokens;
+  // A prefill remainder or KV-only prefix may have compiled the decode pass.
+  // In that case prefill_compile_ms already includes decode_compile_ms.
+  bool prefill_compiled_decode = false;
 
   // Formats the metrics as a single-line JSON object (`RunRecord` schema).
   // Includes `memory_stages` as an array of `MemorySnapshot::ToJson()`.
@@ -3031,11 +3034,15 @@ absl::StatusOr<BenchmarkMetrics> TextDecoderRuntime<T>::Benchmark(
 
   double prefill_compile_ms = 0.0;
   double decode_compile_ms = 0.0;
+  const bool had_decode_pass = decode_pass_ != nullptr;
+  bool prefill_compiled_decode = false;
   auto note_prefill_compile = [&] {
     if (prefill_compile_ms == 0.0 &&
         last_prefill_compile_duration_ > absl::ZeroDuration()) {
       prefill_compile_ms =
           absl::ToDoubleMilliseconds(last_prefill_compile_duration_);
+      prefill_compiled_decode = !had_decode_pass && decode_pass_ != nullptr &&
+                                decode_compile_ms == 0.0;
     }
   };
   auto note_decode_compile = [&] {
@@ -3112,12 +3119,14 @@ absl::StatusOr<BenchmarkMetrics> TextDecoderRuntime<T>::Benchmark(
   }
   RecordMemoryStage("benchmark_end");
 
-  return runtime_internal::FinalizeBenchmarkMetrics(
+  BenchmarkMetrics metrics = runtime_internal::FinalizeBenchmarkMetrics(
       options, layout_, backend_name(), is_gguf_, weight_quantization_,
       quantize_tied_head_, saved_release_prefill_pass, max_seq_len_,
       prefill_compile_ms, decode_compile_ms, prefill_ms_samples,
       decode_step_ms_samples, std::move(last_generated), is_tflite_,
       memory_stages_);
+  metrics.prefill_compiled_decode = prefill_compiled_decode;
+  return metrics;
 }
 
 }  // namespace litert::tensor::models::common

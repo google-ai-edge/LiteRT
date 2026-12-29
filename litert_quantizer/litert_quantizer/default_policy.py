@@ -243,7 +243,8 @@ DEFAULT_JSON_POLICY = """
       "EQUAL",
       "NOT_EQUAL",
       "MIRROR_PAD",
-      "RELU"
+      "RELU",
+      "EXP"
     ],
     "static_wi8_ai8": [
       "ADD",
@@ -296,7 +297,8 @@ DEFAULT_JSON_POLICY = """
       "NOT_EQUAL",
       "MIRROR_PAD",
       "SPACE_TO_DEPTH",
-      "RELU"
+      "RELU",
+      "EXP"
     ],
     "static_wi4_ai8": ["FULLY_CONNECTED", "CONV_2D", "INPUT", "OUTPUT"],
     "static_wi8_au8": ["INPUT", "OUTPUT"],

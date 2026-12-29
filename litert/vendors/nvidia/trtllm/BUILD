@@ -73,6 +73,23 @@ cc_test(
     ],
 )
 
+# The order in which a prefill attention launch starts its blocks of query
+# rows: host arithmetic the kernels and their launches share, zero CUDA
+# dependency.
+cc_library(
+    name = "lpt_block_order",
+    hdrs = ["lpt_block_order.h"],
+)
+
+cc_test(
+    name = "lpt_block_order_test",
+    srcs = ["lpt_block_order_test.cc"],
+    deps = [
+        ":lpt_block_order",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 cuda_library(
     name = "gemma4_head_kernels_cuda",
     srcs = [
@@ -143,6 +160,8 @@ cuda_library(
     tags = ["manual"],
     deps = [
         ":decode_attention_tc128_policy",
+        ":lpt_block_order",
+        ":moe_stream_mailbox",
         ":rotated_linear_prologue_limits",
         ":subbyte_gemm_scale_blocks",
         "@local_cuda//:cuda_runtime",
@@ -214,6 +233,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":lut_linear_formats",
         "@local_cuda//:cuda_runtime",
     ],
 )
@@ -234,6 +254,7 @@ cc_library(
     tags = ["manual"],
     deps = [
         ":lut_kernels_archive",
+        ":lut_linear_formats",
         "@local_cuda//:cuda_headers",
     ],
 )
@@ -877,6 +898,7 @@ cuda_library(
     linkstatic = 1,
     tags = ["manual"],
     deps = [
+        ":lpt_block_order",
         ":qsa_select_plan",
         "@local_cuda//:cuda_runtime",
     ],
@@ -1474,6 +1496,664 @@ cc_test(
         ":gemma4_head_kernels",
         "//litert/vendors/nvidia:cache_layout",
         "//litert/vendors/nvidia/compiler:grouped_prefill_attention",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Mapped-pinned mailbox and device-memory shadow protocol shared by host
+# sessions and CUDA streaming MoE kernels (no CUDA dependency).
+cc_library(
+    name = "moe_stream_mailbox",
+    hdrs = ["moe_stream_mailbox.h"],
+)
+
+# Names of the debug switches of the streaming MoE and the clock of its traces
+# (header-only, no dependency).
+cc_library(
+    name = "moe_stream_instrumentation",
+    hdrs = ["moe_stream_instrumentation.h"],
+)
+
+cc_test(
+    name = "moe_stream_protocol_test",
+    srcs = ["moe_stream_protocol_test.cc"],
+    deps = [
+        ":moe_stream_mailbox",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Sliding-window lookahead MoE CUDA kernels (router-select and streaming MoE).
+cuda_library(
+    name = "windowed_moe_cuda",
+    srcs = ["windowed_moe.cu"],
+    hdrs = ["windowed_moe.h"],
+    # copybara:uncomment_begin(google-only)
+    # copts = [
+    # "--no-cuda-gpu-arch=sm_60",
+    # "--no-cuda-gpu-arch=sm_70",
+    # "--cuda-gpu-arch=sm_120",
+    # ],
+    # copybara:uncomment_end
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = [
+        ":moe_stream_mailbox",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_import(
+    name = "windowed_moe_archive",
+    static_library = ":windowed_moe_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "windowed_moe",
+    hdrs = ["windowed_moe.h"],
+    tags = ["manual"],
+    deps = [
+        ":moe_stream_mailbox",
+        ":windowed_moe_archive",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+cc_test(
+    name = "windowed_moe_test",
+    srcs = ["windowed_moe_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_stream_instrumentation",
+        ":moe_stream_mailbox",
+        ":windowed_moe",
+        "//litert/cc:litert_expected",
+        "//litert/vendors/nvidia/dispatch:moe_stream_session_cuda",
+        "//weight_loader/streaming:expert_record_layout",
+        "//weight_loader/streaming:expert_record_source",
+        "//weight_loader/streaming:fake_expert_record_source",
+        "//weight_loader/streaming:io_executor",
+        "//weight_loader/streaming:packed_expert_codec",
+        "//weight_loader/streaming:synthetic_expert_bank",
+        "//weight_loader/streaming:windowed_moe_reference",
+        "//weight_loader/streaming:windowed_op_schema",
+        "//weight_loader/streaming:windowed_router",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# BEGIN SMOE LANE 2
+cc_library(
+    name = "moe_cache_layout",
+    hdrs = ["moe_cache_layout.h"],
+)
+
+cc_library(
+    name = "moe_cache_class_lru",
+    hdrs = ["moe_cache_class_lru.h"],
+    deps = [":moe_cache_layout"],
+)
+
+cc_test(
+    name = "moe_cache_class_lru_host_test",
+    srcs = ["moe_cache_class_lru_host_test.cc"],
+    deps = [
+        ":moe_cache_class_lru",
+        ":moe_cache_layout",
+        "@com_google_absl//absl/numeric:bits",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "lut_linear_formats",
+    hdrs = ["lut_linear_formats.h"],
+)
+
+cc_test(
+    name = "lut_linear_formats_test",
+    srcs = ["lut_linear_formats_test.cc"],
+    deps = [
+        ":lut_linear_formats",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "lut_linear_test",
+    srcs = ["lut_linear_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":lut_kernels",
+        ":lut_linear_formats",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_library(
+    name = "lut_moe_reference",
+    testonly = 1,
+    hdrs = ["lut_moe_reference.h"],
+    deps = [":lut_linear_formats"],
+)
+
+cc_test(
+    name = "lut_moe_host_test",
+    srcs = ["lut_moe_host_test.cc"],
+    deps = [
+        ":lut_linear_formats",
+        ":lut_moe_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "lut_moe_test",
+    srcs = ["lut_moe_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":lut_kernels",
+        ":lut_linear_formats",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cuda_library(
+    name = "moe_cache_kernels_cuda",
+    srcs = ["moe_cache_kernels.cu"],
+    hdrs = ["moe_cache_kernels.h"],
+    # copybara:uncomment_begin(google-only)
+    # copts = [
+    # "--no-cuda-gpu-arch=sm_60",
+    # "--no-cuda-gpu-arch=sm_70",
+    # "--cuda-gpu-arch=sm_120",
+    # ],
+    # copybara:uncomment_end
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = [
+        ":lut_kernels",
+        ":moe_cache_class_lru",
+        ":moe_cache_layout",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_import(
+    name = "moe_cache_kernels_archive",
+    static_library = ":moe_cache_kernels_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "moe_cache_kernels",
+    hdrs = ["moe_cache_kernels.h"],
+    tags = ["manual"],
+    deps = [
+        ":lut_kernels",
+        ":moe_cache_kernels_archive",
+        ":moe_cache_layout",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+cc_library(
+    name = "moe_cache_test_service",
+    testonly = 1,
+    hdrs = ["moe_cache_test_service.h"],
+    tags = ["manual"],
+    deps = [
+        ":moe_cache_layout",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_library(
+    name = "moe_cache_gpu_test_util",
+    testonly = 1,
+    hdrs = ["moe_cache_gpu_test_util.h"],
+    tags = ["manual"],
+    deps = [
+        ":moe_cache_class_lru",
+        ":moe_cache_kernels",
+        ":moe_cache_layout",
+        ":moe_cache_test_service",
+        "@com_google_googletest//:gtest",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_test(
+    name = "moe_cache_gpu_test",
+    srcs = ["moe_cache_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_cache_class_lru",
+        ":moe_cache_gpu_test_util",
+        ":moe_cache_kernels",
+        ":moe_cache_layout",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Keep first-use publication in a separate process, even when the other cache
+# tests are sharded or shuffled.
+cc_test(
+    name = "moe_cache_preload_gpu_test",
+    srcs = ["moe_cache_preload_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":moe_cache_gpu_test_util",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+# END SMOE LANE 2
+
+# BEGIN impl-1
+# The kernels of odml.gdp3_block, odml.wide_residual_read and
+# odml.wide_residual_write: what they decide on the host is inline in their
+# headers, so host tests and plugin headers need no CUDA archive.
+cc_library(
+    name = "gdp3_wide_residual_headers",
+    hdrs = [
+        "gdp3_block.h",
+        "wide_residual.h",
+    ],
+    deps = [
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+# Their own archive, so the kernels above do not rebuild with them.
+cuda_library(
+    name = "gdp3_wide_residual_kernels_cuda",
+    srcs = [
+        "gdp3_block.cu",
+        "wide_residual.cu",
+    ],
+    hdrs = [
+        "gdp3_block.h",
+        "wide_residual.h",
+    ],
+    # copybara:uncomment_begin(google-only)
+    # copts = [
+    # "--no-cuda-gpu-arch=sm_60",
+    # "--no-cuda-gpu-arch=sm_70",
+    # "--cuda-gpu-arch=sm_120",
+    # ],
+    # copybara:uncomment_end
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = [
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_import(
+    name = "gdp3_wide_residual_kernels_archive",
+    static_library = ":gdp3_wide_residual_kernels_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "gdp3_wide_residual_kernels",
+    hdrs = [
+        "gdp3_block.h",
+        "wide_residual.h",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":gdp3_wide_residual_kernels_archive",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+# Host reference of odml.gdp3_block, zero dependency.
+cc_library(
+    name = "gdp3_reference",
+    testonly = 1,
+    hdrs = ["gdp3_reference.h"],
+)
+
+# What odml.gdp3_block decides on the host and its reference against closed
+# forms: needs no GPU.
+cc_test(
+    name = "gdp3_block_host_test",
+    srcs = ["gdp3_block_host_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gdp3_reference",
+        ":gdp3_wide_residual_headers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "gdp3_block_test",
+    srcs = ["gdp3_block_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gdp3_reference",
+        ":gdp3_wide_residual_kernels",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+# Host references of the wide residual read and write, zero dependency.
+cc_library(
+    name = "wide_residual_reference",
+    testonly = 1,
+    hdrs = ["wide_residual_reference.h"],
+)
+
+# odml.clamped_relu_square as native TensorRT layers: header only.
+cc_library(
+    name = "clamped_relu_square",
+    hdrs = ["clamped_relu_square.h"],
+    deps = [
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
+# What the wide residual kernels decide on the host, their references against
+# closed forms and the layers of odml.clamped_relu_square against its
+# definition: needs no GPU.
+cc_test(
+    name = "wide_residual_host_test",
+    srcs = ["wide_residual_host_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":clamped_relu_square",
+        ":gdp3_wide_residual_headers",
+        ":wide_residual_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "wide_residual_test",
+    srcs = ["wide_residual_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":gdp3_wide_residual_kernels",
+        ":wide_residual_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+# END impl-1
+
+# BEGIN impl-2
+cc_library(
+    name = "dsa_headers",
+    hdrs = ["dsa_attention.h"],
+    tags = ["manual"],
+    deps = ["@local_cuda//:cuda_headers"],
+)
+
+cuda_library(
+    name = "dsa_kernels_cuda",
+    srcs = ["dsa_attention.cu"],
+    hdrs = [
+        "dsa_attention.h",
+        "qsa_common.cuh",
+        "qsa_indexer.h",
+    ],
+    # copybara:uncomment_begin(google-only)
+    # copts = [
+    # "--no-cuda-gpu-arch=sm_60",
+    # "--no-cuda-gpu-arch=sm_70",
+    # "--cuda-gpu-arch=sm_120",
+    # ],
+    # copybara:uncomment_end
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = ["@local_cuda//:cuda_runtime"],
+)
+
+cc_import(
+    name = "dsa_kernels_archive",
+    static_library = ":dsa_kernels_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "dsa_kernels",
+    hdrs = ["dsa_attention.h"],
+    tags = ["manual"],
+    deps = [
+        ":dsa_kernels_archive",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+cc_library(
+    name = "dsa_reference",
+    testonly = 1,
+    hdrs = ["dsa_reference.h"],
+)
+
+cc_test(
+    name = "dsa_attention_host_test",
+    srcs = ["dsa_attention_host_test.cc"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dsa_headers",
+        ":dsa_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+cc_test(
+    name = "dsa_attention_test",
+    srcs = ["dsa_attention_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:linux_aarch64": [],
+        "//litert:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":dsa_kernels",
+        ":dsa_reference",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+# END impl-2
+
+cc_library(
+    name = "mamba2_block_params",
+    hdrs = ["mamba2_block_params.h"],
+)
+
+cc_library(
+    name = "mamba2_reference",
+    testonly = True,
+    hdrs = ["mamba2_reference.h"],
+    deps = [":mamba2_block_params"],
+)
+
+cc_test(
+    name = "mamba2_block_host_test",
+    srcs = ["mamba2_reference_test.cc"],
+    deps = [
+        ":mamba2_block_params",
+        ":mamba2_reference",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cuda_library(
+    name = "mamba2_block_cuda",
+    srcs = ["mamba2_block.cu"],
+    hdrs = ["mamba2_block.h"],
+    # copybara:uncomment_begin(google-only)
+    # copts = [
+    # "--no-cuda-gpu-arch=sm_60",
+    # "--no-cuda-gpu-arch=sm_70",
+    # "--cuda-gpu-arch=sm_120",
+    # ],
+    # copybara:uncomment_end
+    linkstatic = 1,
+    tags = ["manual"],
+    deps = [
+        ":mamba2_block_params",
+        "@local_cuda//:cuda_runtime",
+    ],
+)
+
+cc_import(
+    name = "mamba2_block_archive",
+    static_library = ":mamba2_block_cuda",
+    tags = ["manual"],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "mamba2_block",
+    hdrs = ["mamba2_block.h"],
+    tags = ["manual"],
+    deps = [
+        ":mamba2_block_archive",
+        ":mamba2_block_params",
+        "@local_cuda//:cuda_headers",
+    ],
+)
+
+cc_test(
+    name = "mamba2_block_test",
+    srcs = ["mamba2_block_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":mamba2_block",
+        ":mamba2_block_params",
+        ":mamba2_reference",
         "@com_google_googletest//:gtest_main",
         "@local_cuda//:cuda_headers",
         "@local_cuda//:cuda_runtime",

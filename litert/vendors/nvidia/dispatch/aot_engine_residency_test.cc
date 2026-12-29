@@ -661,6 +661,207 @@ class AotEngineResidencyTest : public ::testing::Test {
               kLiteRtStatusOk);
   }
 
+  // The columns of a TopKStep's logits.
+  static constexpr int kTopKVocab = 64;
+
+  // A step whose logits a top-k selector reads: FP32 [1, rows, kTopKVocab],
+  // its input + 1, between CUDA tensor buffers of the dispatch, with a
+  // selector that fuses its selection into the step's invocations and one
+  // that never does (LITERT_NVIDIA_DISPATCH_FUSED_TOPK=0). The dispatch knows
+  // the buffers by their addresses: a TopKStep stays where it is created.
+  struct TopKStep {
+    int rows = 0;
+    std::vector<uint8_t> bytecode;
+    HwMemoryInfoPtr in_info = nullptr;
+    HwMemoryInfoPtr out_info = nullptr;
+    TestBuffer in_buf;
+    TestBuffer out_buf;
+    LiteRtDispatchInvocationContext context = nullptr;
+    LiteRtDispatchNvidiaTopKCandidates fused_sel = nullptr;
+    LiteRtDispatchNvidiaTopKCandidates direct_sel = nullptr;
+  };
+
+  // Builds the engine of `step`, named `name`, initializes the dispatch and
+  // creates the step's buffers, context and selectors.
+  void CreateTopKStep(const char* name, int rows, TopKStep* step) {
+    const auto* handlers = tensor_buffer_handlers_def_;
+    ASSERT_NE(handlers, nullptr);
+    step->rows = rows;
+    const size_t total = static_cast<size_t>(rows) * kTopKVocab;
+    const size_t logits_bytes = total * sizeof(float);
+
+    // A simple [1, rows, kTopKVocab] FP32 engine: output = input + 1.0f.
+    std::unique_ptr<nvinfer1::IBuilder> builder(
+        nvinfer1::createInferBuilder(logger_));
+    ASSERT_NE(builder, nullptr);
+    std::unique_ptr<nvinfer1::INetworkDefinition> network(
+        builder->createNetworkV2(0));
+    std::unique_ptr<nvinfer1::IBuilderConfig> config(
+        builder->createBuilderConfig());
+    ASSERT_NE(network, nullptr);
+    ASSERT_NE(config, nullptr);
+    const nvinfer1::Dims dims{3, {1, rows, kTopKVocab}};
+    std::vector<float> ones(total, 1.0f);
+    nvinfer1::Weights weights{nvinfer1::DataType::kFLOAT, ones.data(),
+                              static_cast<int64_t>(ones.size())};
+    auto* in_tensor =
+        network->addInput("input", nvinfer1::DataType::kFLOAT, dims);
+    auto* bias_tensor = network->addConstant(dims, weights);
+    ASSERT_NE(in_tensor, nullptr);
+    ASSERT_NE(bias_tensor, nullptr);
+    auto* sum = network->addElementWise(*in_tensor, *bias_tensor->getOutput(0),
+                                        nvinfer1::ElementWiseOperation::kSUM);
+    ASSERT_NE(sum, nullptr);
+    sum->getOutput(0)->setName("output");
+    network->markOutput(*sum->getOutput(0));
+    std::unique_ptr<nvinfer1::IHostMemory> serialized(
+        builder->buildSerializedNetwork(*network, *config));
+    ASSERT_NE(serialized, nullptr);
+    auto bytecode = PackTensorRtBytecode(
+        name, {"input"}, {"output"}, serialized->data(), serialized->size());
+    ASSERT_TRUE(bytecode) << bytecode.Error().Message();
+    step->bytecode = std::move(*bytecode);
+
+    LiteRtRankedTensorType logits_type{};
+    logits_type.element_type = kLiteRtElementTypeFloat32;
+    logits_type.layout = LiteRtLayout{3, false, {1, rows, kTopKVocab}, {}};
+
+    ASSERT_EQ(
+        handlers->create_func(nullptr, nullptr, &logits_type, kCudaBufferType,
+                              logits_bytes, logits_bytes, &step->in_info),
+        kLiteRtStatusOk);
+    ASSERT_EQ(
+        handlers->create_func(nullptr, nullptr, &logits_type, kCudaBufferType,
+                              logits_bytes, logits_bytes, &step->out_info),
+        kLiteRtStatusOk);
+    step->in_buf =
+        TestBuffer{step->in_info->memory_handle, logits_type, logits_bytes};
+    step->out_buf =
+        TestBuffer{step->out_info->memory_handle, logits_type, logits_bytes};
+
+    runtime_.get_environment_options = [](LiteRtEnvironment,
+                                          LiteRtEnvironmentOptions*) {
+      return kLiteRtStatusErrorNotFound;
+    };
+    ASSERT_EQ(interface_->initialize(&runtime_, nullptr, nullptr),
+              kLiteRtStatusOk);
+    initialized_ = true;
+    CreateDevice();
+    ASSERT_FALSE(HasFatalFailure());
+    ASSERT_EQ(CreateContext(step->bytecode, name, &step->context),
+              kLiteRtStatusOk);
+    LiteRtTensorBufferHandle in_handle = 0;
+    LiteRtTensorBufferHandle out_handle = 0;
+    ASSERT_EQ(interface_->register_tensor_buffer(device_, step->in_buf.handle(),
+                                                 &in_handle),
+              kLiteRtStatusOk);
+    ASSERT_EQ(interface_->register_tensor_buffer(
+                  device_, step->out_buf.handle(), &out_handle),
+              kLiteRtStatusOk);
+    ASSERT_EQ(interface_->attach_input(step->context, 0, in_handle),
+              kLiteRtStatusOk);
+    ASSERT_EQ(interface_->attach_output(step->context, 0, out_handle),
+              kLiteRtStatusOk);
+
+    {
+      ScopedEnvironment on("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "1");
+      ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&step->fused_sel),
+                kLiteRtStatusOk);
+    }
+    {
+      ScopedEnvironment off("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+      ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&step->direct_sel),
+                kLiteRtStatusOk);
+    }
+  }
+
+  // Writes the input of `step` through a host lock: values that differ by
+  // row, by column and by `seed`.
+  void WriteTopKInput(const TopKStep& step, int seed) {
+    const auto* handlers = tensor_buffer_handlers_def_;
+    void* host = nullptr;
+    ASSERT_EQ(handlers->lock_func(step.in_info,
+                                  kLiteRtTensorBufferLockModeWrite, &host),
+              kLiteRtStatusOk);
+    auto* data = static_cast<float*>(host);
+    for (int r = 0; r < step.rows; ++r) {
+      for (int c = 0; c < kTopKVocab; ++c) {
+        data[r * kTopKVocab + c] =
+            static_cast<float>((c * 17 + r * 7 + seed * 11) % kTopKVocab);
+      }
+    }
+    ASSERT_EQ(handlers->unlock_func(step.in_info), kLiteRtStatusOk);
+  }
+
+  // Overwrites the logits of `step` through a host lock, as a constraint's
+  // mask does: `fill` everywhere but `peak` at column `first_peak` + row.
+  void WriteTopKLogits(const TopKStep& step, float fill, int first_peak,
+                       float peak) {
+    const auto* handlers = tensor_buffer_handlers_def_;
+    void* host = nullptr;
+    ASSERT_EQ(handlers->lock_func(step.out_info,
+                                  kLiteRtTensorBufferLockModeWrite, &host),
+              kLiteRtStatusOk);
+    auto* data = static_cast<float*>(host);
+    std::fill_n(data, static_cast<size_t>(step.rows) * kTopKVocab, fill);
+    for (int r = 0; r < step.rows; ++r) {
+      data[r * kTopKVocab + (first_peak + r)] = peak;
+    }
+    ASSERT_EQ(handlers->unlock_func(step.out_info), kLiteRtStatusOk);
+  }
+
+  // Selects the top `k` of the logits of `step` with the selector that
+  // fuses, then with the one that does not, and expects the same candidates
+  // of both. `fused_ids` (null: not asked) receives the first one's ids.
+  void ExpectFusedTopKMatchesDirect(TopKStep* step, int k,
+                                    std::vector<int32_t>* fused_ids = nullptr) {
+    if (fused_ids != nullptr) {
+      fused_ids->clear();
+    }
+    const size_t slots = static_cast<size_t>(step->rows) * k;
+    std::vector<int32_t> f_ids(slots), d_ids(slots);
+    std::vector<float> f_vals(slots), d_vals(slots);
+    std::vector<int32_t> f_flags(step->rows), d_flags(step->rows);
+    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
+                  step->fused_sel, step->out_buf.handle(), step->rows,
+                  kTopKVocab, k, f_ids.data(), f_vals.data(), f_flags.data()),
+              kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
+                  step->direct_sel, step->out_buf.handle(), step->rows,
+                  kTopKVocab, k, d_ids.data(), d_vals.data(), d_flags.data()),
+              kLiteRtStatusOk);
+    EXPECT_EQ(f_ids, d_ids) << "k=" << k;
+    EXPECT_EQ(f_vals, d_vals) << "k=" << k;
+    EXPECT_EQ(f_flags, d_flags) << "k=" << k;
+    if (fused_ids != nullptr) {
+      *fused_ids = f_ids;
+    }
+  }
+
+  // Destroys the selectors of `step`. Returns the log of the one that fuses,
+  // which counts the calls that took an invocation's candidates and those
+  // that fell back.
+  std::string DestroyTopKSelectors(TopKStep* step) {
+    testing::internal::CaptureStderr();
+    LiteRtDispatchNvidiaTopKCandidatesDestroy(step->fused_sel);
+    const std::string log = testing::internal::GetCapturedStderr();
+    std::fputs(log.c_str(), stderr);
+    LiteRtDispatchNvidiaTopKCandidatesDestroy(step->direct_sel);
+    step->fused_sel = nullptr;
+    step->direct_sel = nullptr;
+    return log;
+  }
+
+  // Destroys the context and the buffers of `step`.
+  void DestroyTopKStep(TopKStep* step) {
+    const auto* handlers = tensor_buffer_handlers_def_;
+    EXPECT_EQ(interface_->invocation_context_destroy(step->context),
+              kLiteRtStatusOk);
+    contexts_.clear();
+    EXPECT_EQ(handlers->destroy_func(step->in_info), kLiteRtStatusOk);
+    EXPECT_EQ(handlers->destroy_func(step->out_info), kLiteRtStatusOk);
+  }
+
   ScopedEnvironment lazy_{"LITERT_NVIDIA_DISPATCH_LAZY_AOT_ENGINES", "1"};
   ScopedEnvironment cache_{"LITERT_NVIDIA_DISPATCH_RUNTIME_CACHE_DIR", ""};
   ScopedEnvironment other_cache_{"LITERT_NVIDIA_TENSORRT_RUNTIME_CACHE_DIR",
@@ -1136,218 +1337,66 @@ TEST_F(AotEngineResidencyTest,
        FusedTopKMatchesDirectAndFallsBackOnHostWriteOrKChange) {
   ScopedEnvironment eager("LITERT_NVIDIA_DISPATCH_LAZY_AOT_ENGINES", "0");
   ScopedEnvironment deferred("LITERT_NVIDIA_DISPATCH_DEFERRED_UPLOAD", "1");
-  const auto* handlers = tensor_buffer_handlers_def_;
-  ASSERT_NE(handlers, nullptr);
-
   constexpr int kRows = 5;
-  constexpr int kVocab = 64;
-  constexpr size_t kTotal = static_cast<size_t>(kRows) * kVocab;
-  constexpr size_t kLogitsBytes = kTotal * sizeof(float);
-
-  // Build a simple [1, 5, 64] FP32 engine: output = input + 1.0f.
-  std::unique_ptr<nvinfer1::IBuilder> builder(
-      nvinfer1::createInferBuilder(logger_));
-  ASSERT_NE(builder, nullptr);
-  std::unique_ptr<nvinfer1::INetworkDefinition> network(
-      builder->createNetworkV2(0));
-  std::unique_ptr<nvinfer1::IBuilderConfig> config(
-      builder->createBuilderConfig());
-  ASSERT_NE(network, nullptr);
-  ASSERT_NE(config, nullptr);
-  const nvinfer1::Dims dims{3, {1, kRows, kVocab}};
-  std::vector<float> ones(kTotal, 1.0f);
-  nvinfer1::Weights weights{nvinfer1::DataType::kFLOAT, ones.data(),
-                            static_cast<int64_t>(ones.size())};
-  auto* in_tensor =
-      network->addInput("input", nvinfer1::DataType::kFLOAT, dims);
-  auto* bias_tensor = network->addConstant(dims, weights);
-  ASSERT_NE(in_tensor, nullptr);
-  ASSERT_NE(bias_tensor, nullptr);
-  auto* sum = network->addElementWise(*in_tensor, *bias_tensor->getOutput(0),
-                                      nvinfer1::ElementWiseOperation::kSUM);
-  ASSERT_NE(sum, nullptr);
-  sum->getOutput(0)->setName("output");
-  network->markOutput(*sum->getOutput(0));
-  std::unique_ptr<nvinfer1::IHostMemory> serialized(
-      builder->buildSerializedNetwork(*network, *config));
-  ASSERT_NE(serialized, nullptr);
-  auto bytecode = PackTensorRtBytecode("verify_topk", {"input"}, {"output"},
-                                       serialized->data(), serialized->size());
-  ASSERT_TRUE(bytecode) << bytecode.Error().Message();
-
-  LiteRtRankedTensorType logits_type{};
-  logits_type.element_type = kLiteRtElementTypeFloat32;
-  logits_type.layout = LiteRtLayout{3, false, {1, kRows, kVocab}, {}};
-
-  HwMemoryInfoPtr in_info = nullptr;
-  HwMemoryInfoPtr out_info = nullptr;
-  ASSERT_EQ(
-      handlers->create_func(nullptr, nullptr, &logits_type, kCudaBufferType,
-                            kLogitsBytes, kLogitsBytes, &in_info),
-      kLiteRtStatusOk);
-  ASSERT_EQ(
-      handlers->create_func(nullptr, nullptr, &logits_type, kCudaBufferType,
-                            kLogitsBytes, kLogitsBytes, &out_info),
-      kLiteRtStatusOk);
-
-  TestBuffer in_buf{in_info->memory_handle, logits_type, kLogitsBytes};
-  TestBuffer out_buf{out_info->memory_handle, logits_type, kLogitsBytes};
-
-  runtime_.get_environment_options = [](LiteRtEnvironment,
-                                        LiteRtEnvironmentOptions*) {
-    return kLiteRtStatusErrorNotFound;
-  };
-  ASSERT_EQ(interface_->initialize(&runtime_, nullptr, nullptr),
-            kLiteRtStatusOk);
-  initialized_ = true;
-  CreateDevice();
+  TopKStep verify;
+  CreateTopKStep("verify_topk", kRows, &verify);
   ASSERT_FALSE(HasFatalFailure());
-  LiteRtDispatchInvocationContext ctx = nullptr;
-  ASSERT_EQ(CreateContext(*bytecode, "verify_topk", &ctx), kLiteRtStatusOk);
-  LiteRtTensorBufferHandle in_handle = 0;
-  LiteRtTensorBufferHandle out_handle = 0;
-  ASSERT_EQ(
-      interface_->register_tensor_buffer(device_, in_buf.handle(), &in_handle),
-      kLiteRtStatusOk);
-  ASSERT_EQ(interface_->register_tensor_buffer(device_, out_buf.handle(),
-                                               &out_handle),
-            kLiteRtStatusOk);
-  ASSERT_EQ(interface_->attach_input(ctx, 0, in_handle), kLiteRtStatusOk);
-  ASSERT_EQ(interface_->attach_output(ctx, 0, out_handle), kLiteRtStatusOk);
-
-  LiteRtDispatchNvidiaTopKCandidates fused_sel = nullptr;
-  LiteRtDispatchNvidiaTopKCandidates direct_sel = nullptr;
   LiteRtDispatchNvidiaGreedySampler greedy = nullptr;
-  {
-    ScopedEnvironment on("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "1");
-    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&fused_sel),
-              kLiteRtStatusOk);
-  }
-  {
-    ScopedEnvironment off("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
-    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesCreate(&direct_sel),
-              kLiteRtStatusOk);
-  }
   ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerCreate(&greedy), kLiteRtStatusOk);
 
-  auto write_input = [&](int step) {
-    void* host = nullptr;
-    ASSERT_EQ(
-        handlers->lock_func(in_info, kLiteRtTensorBufferLockModeWrite, &host),
-        kLiteRtStatusOk);
-    auto* data = static_cast<float*>(host);
-    for (int r = 0; r < kRows; ++r) {
-      for (int c = 0; c < kVocab; ++c) {
-        data[r * kVocab + c] =
-            static_cast<float>((c * 17 + r * 7 + step * 11) % kVocab);
-      }
-    }
-    ASSERT_EQ(handlers->unlock_func(in_info), kLiteRtStatusOk);
-  };
-
-  auto check_select = [&](int k) {
-    const size_t slots = static_cast<size_t>(kRows) * k;
-    std::vector<int32_t> f_ids(slots), d_ids(slots);
-    std::vector<float> f_vals(slots), d_vals(slots);
-    std::vector<int32_t> f_flags(kRows), d_flags(kRows);
-    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
-                  fused_sel, out_buf.handle(), kRows, kVocab, k, f_ids.data(),
-                  f_vals.data(), f_flags.data()),
-              kLiteRtStatusOk);
-    ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
-                  direct_sel, out_buf.handle(), kRows, kVocab, k, d_ids.data(),
-                  d_vals.data(), d_flags.data()),
-              kLiteRtStatusOk);
-    EXPECT_EQ(f_ids, d_ids) << "k=" << k;
-    EXPECT_EQ(f_vals, d_vals) << "k=" << k;
-    EXPECT_EQ(f_flags, d_flags) << "k=" << k;
-  };
-
   // Round 1 (register), Round 2 (taken), Round 3 (taken).
-  for (int step = 1; step <= 3; ++step) {
-    write_input(step);
-    ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
-    check_select(8);
+  for (int round = 1; round <= 3; ++round) {
+    WriteTopKInput(verify, round);
+    ASSERT_EQ(interface_->invoke(verify.context), kLiteRtStatusOk);
+    ExpectFusedTopKMatchesDirect(&verify, 8);
   }
 
   // Round 4: host write to logits falls back and sees written values.
-  write_input(4);
-  ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
-  {
-    void* host = nullptr;
-    ASSERT_EQ(
-        handlers->lock_func(out_info, kLiteRtTensorBufferLockModeWrite, &host),
-        kLiteRtStatusOk);
-    auto* data = static_cast<float*>(host);
-    std::fill_n(data, kTotal, -5.0f);
-    for (int r = 0; r < kRows; ++r) {
-      data[r * kVocab + (3 + r)] = 100.0f;
-    }
-    ASSERT_EQ(handlers->unlock_func(out_info), kLiteRtStatusOk);
-  }
-  check_select(8);
+  WriteTopKInput(verify, 4);
+  ASSERT_EQ(interface_->invoke(verify.context), kLiteRtStatusOk);
+  WriteTopKLogits(verify, -5.0f, /*first_peak=*/3, 100.0f);
+  ExpectFusedTopKMatchesDirect(&verify, 8);
 
   // Round 5: k changes (8 -> 4), falls back and re-registers k=4.
-  write_input(5);
-  ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
-  check_select(4);
+  WriteTopKInput(verify, 5);
+  ASSERT_EQ(interface_->invoke(verify.context), kLiteRtStatusOk);
+  ExpectFusedTopKMatchesDirect(&verify, 4);
 
   // Round 6: steady state at k=4 (taken).
-  write_input(6);
-  ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
-  check_select(4);
+  WriteTopKInput(verify, 6);
+  ASSERT_EQ(interface_->invoke(verify.context), kLiteRtStatusOk);
+  ExpectFusedTopKMatchesDirect(&verify, 4);
 
   // Round 7: host write uploaded by SampleNvidiaGreedy invalidates fused top-k.
-  write_input(7);
-  ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
-  {
-    void* host = nullptr;
-    ASSERT_EQ(
-        handlers->lock_func(out_info, kLiteRtTensorBufferLockModeWrite, &host),
-        kLiteRtStatusOk);
-    auto* data = static_cast<float*>(host);
-    std::fill_n(data, kTotal, -2.0f);
-    for (int r = 0; r < kRows; ++r) {
-      data[r * kVocab + (20 + r)] = 200.0f;
-    }
-    ASSERT_EQ(handlers->unlock_func(out_info), kLiteRtStatusOk);
-  }
+  WriteTopKInput(verify, 7);
+  ASSERT_EQ(interface_->invoke(verify.context), kLiteRtStatusOk);
+  WriteTopKLogits(verify, -2.0f, /*first_peak=*/20, 200.0f);
   std::array<int32_t, kRows> greedy_ids{};
   ASSERT_EQ(LiteRtDispatchNvidiaGreedySamplerSampleBatched(
-                greedy, out_buf.handle(), kRows, kVocab, greedy_ids.data()),
+                greedy, verify.out_buf.handle(), kRows, kTopKVocab,
+                greedy_ids.data()),
             kLiteRtStatusOk);
   for (int r = 0; r < kRows; ++r) EXPECT_EQ(greedy_ids[r], 20 + r);
-  check_select(4);
+  ExpectFusedTopKMatchesDirect(&verify, 4);
 
   // Round 8: host write uploaded by direct_sel (FUSED_TOPK=0) BEFORE fused_sel
   // runs must also forget fused_sel's pre-write entry so fused_sel sees the
   // written logits.
-  write_input(8);
-  ASSERT_EQ(interface_->invoke(ctx), kLiteRtStatusOk);
-  {
-    void* host = nullptr;
-    ASSERT_EQ(
-        handlers->lock_func(out_info, kLiteRtTensorBufferLockModeWrite, &host),
-        kLiteRtStatusOk);
-    auto* data = static_cast<float*>(host);
-    std::fill_n(data, kTotal, -3.0f);
-    for (int r = 0; r < kRows; ++r) {
-      data[r * kVocab + (10 + r)] = 300.0f;
-    }
-    ASSERT_EQ(handlers->unlock_func(out_info), kLiteRtStatusOk);
-  }
+  WriteTopKInput(verify, 8);
+  ASSERT_EQ(interface_->invoke(verify.context), kLiteRtStatusOk);
+  WriteTopKLogits(verify, -3.0f, /*first_peak=*/10, 300.0f);
   {
     const size_t slots = static_cast<size_t>(kRows) * 4;
     std::vector<int32_t> d_ids(slots), f_ids(slots);
     std::vector<float> d_vals(slots), f_vals(slots);
     std::vector<int32_t> d_flags(kRows), f_flags(kRows);
     ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
-                  direct_sel, out_buf.handle(), kRows, kVocab, 4, d_ids.data(),
-                  d_vals.data(), d_flags.data()),
+                  verify.direct_sel, verify.out_buf.handle(), kRows, kTopKVocab,
+                  4, d_ids.data(), d_vals.data(), d_flags.data()),
               kLiteRtStatusOk);
     ASSERT_EQ(LiteRtDispatchNvidiaTopKCandidatesSelect(
-                  fused_sel, out_buf.handle(), kRows, kVocab, 4, f_ids.data(),
-                  f_vals.data(), f_flags.data()),
+                  verify.fused_sel, verify.out_buf.handle(), kRows, kTopKVocab,
+                  4, f_ids.data(), f_vals.data(), f_flags.data()),
               kLiteRtStatusOk);
     EXPECT_EQ(f_ids, d_ids);
     EXPECT_EQ(f_vals, d_vals);
@@ -1355,18 +1404,83 @@ TEST_F(AotEngineResidencyTest,
     for (int r = 0; r < kRows; ++r) EXPECT_EQ(f_ids[r * 4], 10 + r);
   }
 
-  testing::internal::CaptureStderr();
-  LiteRtDispatchNvidiaTopKCandidatesDestroy(fused_sel);
-  const std::string log = testing::internal::GetCapturedStderr();
-  std::fputs(log.c_str(), stderr);
+  const std::string log = DestroyTopKSelectors(&verify);
   EXPECT_NE(log.find("fused top-k: 3 taken, 2 fallbacks"), std::string::npos);
 
-  LiteRtDispatchNvidiaTopKCandidatesDestroy(direct_sel);
   LiteRtDispatchNvidiaGreedySamplerDestroy(greedy);
-  EXPECT_EQ(interface_->invocation_context_destroy(ctx), kLiteRtStatusOk);
-  contexts_.clear();
-  EXPECT_EQ(handlers->destroy_func(in_info), kLiteRtStatusOk);
-  EXPECT_EQ(handlers->destroy_func(out_info), kLiteRtStatusOk);
+  DestroyTopKStep(&verify);
+}
+
+// Top-k selection of a decode step's single row, which no step feed serves,
+// fused into Invoke(): matches direct selection (=0) at every step, takes
+// fused candidates in steady state, falls back on a host write to the logits
+// and stays out of the invocations while the writes go on, falls back on a k
+// change, and stops once the selector no longer asks for the candidates.
+TEST_F(AotEngineResidencyTest,
+       SingleRowFusedTopKMatchesDirectAndStaysOffWhileTheHostWritesLogits) {
+  ScopedEnvironment eager("LITERT_NVIDIA_DISPATCH_LAZY_AOT_ENGINES", "0");
+  ScopedEnvironment deferred("LITERT_NVIDIA_DISPATCH_DEFERRED_UPLOAD", "1");
+  TopKStep decode;
+  CreateTopKStep("decode_topk", /*rows=*/1, &decode);
+  ASSERT_FALSE(HasFatalFailure());
+  int round = 0;
+  const auto invoke = [&] {
+    WriteTopKInput(decode, ++round);
+    ASSERT_EQ(interface_->invoke(decode.context), kLiteRtStatusOk);
+  };
+
+  // Round 1 (register), Round 2 (taken), Round 3 (taken).
+  for (int i = 0; i < 3; ++i) {
+    invoke();
+    ExpectFusedTopKMatchesDirect(&decode, 8);
+  }
+
+  // Round 4: host write to logits (a constraint's mask) falls back, sees the
+  // written values and forgets the logits.
+  std::vector<int32_t> ids;
+  invoke();
+  WriteTopKLogits(decode, -5.0f, /*first_peak=*/3, 100.0f);
+  ExpectFusedTopKMatchesDirect(&decode, 8, &ids);
+  ASSERT_EQ(ids.size(), 8u);
+  EXPECT_EQ(ids[0], 3);
+
+  // Round 5: another host write finds the logits unregistered, which is no
+  // fallback, and leaves them so.
+  invoke();
+  WriteTopKLogits(decode, -4.0f, /*first_peak=*/9, 50.0f);
+  ExpectFusedTopKMatchesDirect(&decode, 8, &ids);
+  ASSERT_EQ(ids.size(), 8u);
+  EXPECT_EQ(ids[0], 9);
+
+  // Round 6: a step without a host write registers again. Round 7 (taken).
+  for (int i = 0; i < 2; ++i) {
+    invoke();
+    ExpectFusedTopKMatchesDirect(&decode, 8);
+  }
+
+  // Round 8: k changes (8 -> 4), falls back and re-registers k=4. Round 9
+  // (taken).
+  for (int i = 0; i < 2; ++i) {
+    invoke();
+    ExpectFusedTopKMatchesDirect(&decode, 4);
+  }
+
+  // Rounds 10 to 12: no selection call. Two invocations select candidates
+  // that nobody asks for, and the third forgets the logits: the call after it
+  // finds them unregistered (nothing taken, no fallback) and registers again.
+  for (int i = 0; i < 3; ++i) {
+    invoke();
+  }
+  ExpectFusedTopKMatchesDirect(&decode, 4);
+
+  // Round 13 (taken).
+  invoke();
+  ExpectFusedTopKMatchesDirect(&decode, 4);
+
+  const std::string log = DestroyTopKSelectors(&decode);
+  EXPECT_NE(log.find("fused top-k: 5 taken, 2 fallbacks"), std::string::npos)
+      << log;
+  DestroyTopKStep(&decode);
 }
 
 // Lazy device-snapshot logits (LITERT_NVIDIA_DISPATCH_LAZY_LOGITS): skips per-

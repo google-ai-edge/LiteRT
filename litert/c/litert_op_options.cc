@@ -46,6 +46,10 @@ LiteRtStatus LiteRtGetAddFusedActivationOption(LiteRtOp op,
   if (opts.value == nullptr) {
     return kLiteRtStatusErrorNotFound;
   }
+  // Options of another op: `AsAddOptions()` is null for them.
+  if (opts.type != tflite::BuiltinOptions_AddOptions) {
+    return kLiteRtStatusErrorInvalidIrType;
+  }
   *fused_activation = opts.AsAddOptions()->fused_activation_function;
   return kLiteRtStatusOk;
 }
@@ -121,6 +125,10 @@ LiteRtStatus LiteRtGetDivFusedActivationOption(LiteRtOp op,
   auto& opts = litert::internal::GetTflOptions(*op);
   if (opts.value == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
+  }
+  // Options of another op: `AsDivOptions()` is null for them.
+  if (opts.type != tflite::BuiltinOptions_DivOptions) {
+    return kLiteRtStatusErrorInvalidIrType;
   }
   *fused_activation = opts.AsDivOptions()->fused_activation_function;
   return kLiteRtStatusOk;
@@ -200,6 +208,10 @@ LiteRtStatus LiteRtGetMulFusedActivationOption(LiteRtOp op,
   auto& opts = litert::internal::GetTflOptions(*op);
   if (opts.value == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
+  }
+  // Options of another op: `AsMulOptions()` is null for them.
+  if (opts.type != tflite::BuiltinOptions_MulOptions) {
+    return kLiteRtStatusErrorInvalidIrType;
   }
   *fused_activation = opts.AsMulOptions()->fused_activation_function;
   return kLiteRtStatusOk;
@@ -302,6 +314,10 @@ LiteRtStatus LiteRtGetSubFusedActivationOption(LiteRtOp op,
   auto& opts = litert::internal::GetTflOptions(*op);
   if (opts.value == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
+  }
+  // Options of another op: `AsSubOptions()` is null for them.
+  if (opts.type != tflite::BuiltinOptions_SubOptions) {
+    return kLiteRtStatusErrorInvalidIrType;
   }
   *fused_activation = opts.AsSubOptions()->fused_activation_function;
   return kLiteRtStatusOk;
