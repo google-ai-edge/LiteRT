@@ -17,6 +17,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include "litert/vendors/nvidia/trtllm/lpt_block_order.h"
 
 #include <atomic>
 #include <cmath>
@@ -896,8 +897,18 @@ constexpr int kPrefillRowBytes = kPrefillD * 2 + 16;  // 272 B (17 x 16B)
 constexpr int kPrefillRowVecs = kPrefillRowBytes / 16;
 constexpr int kPrefillDataVecs = kPrefillD / 8;       // 16 x 16B
 
+// Whether the kernel without Split-K of this mask form and block size takes a
+// launch that starts the last block of every mask period first. The 128-row
+// kernel of a bool mask does not: its launch bounds leave it 128 registers,
+// and reading the block from two axes of the grid costs it stack with nvcc
+// on sm_86.
+template <bool kUseBoundsMask, int kBlockRows>
+inline constexpr bool kPrefillLptOrder =
+    kUseBoundsMask || kBlockRows != kPrefillWideBlockRows;
+
 std::atomic<int> prefill_split_k_override{-1};
 std::atomic<int> prefill_128row_override{-1};
+std::atomic<int> prefill_lpt_order_override{-1};
 
 bool PrefillSplitKEnabled() {
   const int forced = prefill_split_k_override.load(std::memory_order_relaxed);
@@ -923,6 +934,20 @@ bool Prefill128RowEnabled() {
   return from_env;
 }
 
+// Whether a launch without Split-K starts the blocks of a mask period from
+// the last one down (lpt_block_order.h) rather than in ascending row order.
+bool PrefillLptOrderEnabled() {
+  const int forced = prefill_lpt_order_override.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_PREFILL_LPT_ORDER");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
 // FlashAttention-style tiled prefill kernel for depth 128 over FP16 KV caches
 // with optional relative-position bias, softmax sink logit, per-token
 // positions, and dynamic sliding window.
@@ -932,6 +957,12 @@ bool Prefill128RowEnabled() {
 // - kSplitK == true: partitions active [k_tile_begin, k_tile_end) across
 //   blockIdx.z in [0, splits) and writes unnormalized (acc, m, l) partials to
 //   workspace for PrefillBiasAttention128ReduceKernel.
+// - kSplitK == false: grid (strips, heads, period); the blocks of a head are
+//   `strips` runs of `period` blocks and block (x, head, z) owns block
+//   LptBlock(x, z, period) of its head (lpt_block_order.h): ascending rows
+//   when the period is one block, the last block of every mask period first
+//   when it is the mask's. The kernels kPrefillLptOrder leaves out read the
+//   block from x alone, and their launches keep a period of one block.
 template <typename T, bool kUseBoundsMask = false,
           int kBlockRows = kPrefillBlockRows, bool kSplitK = false>
 __global__ void __launch_bounds__((kBlockRows / 16) * 32, 2)
@@ -979,7 +1010,11 @@ __global__ void __launch_bounds__((kBlockRows / 16) * 32, 2)
   const int t_lane = lane & 3;
 
   const int head = blockIdx.y;
-  const int r0 = blockIdx.x * kBlockRows;
+  const int r0 =
+      (kSplitK || !kPrefillLptOrder<kUseBoundsMask, kBlockRows>
+           ? blockIdx.x
+           : litert::nvidia::LptBlock(blockIdx.x, blockIdx.z, gridDim.z)) *
+      kBlockRows;
   const int group = rows / tokens;
   const int num_q_heads = heads * group;
 
@@ -1486,18 +1521,28 @@ cudaError_t LaunchPrefillBias128(
   if (rows >= 4096 && (rows % kPrefillWideBlockRows) == 0 &&
       Prefill128RowEnabled()) {
     const int num_blocks = rows / kPrefillWideBlockRows;
+    const int period = litert::nvidia::LptPeriod(
+        rows, mask_rows, kPrefillWideBlockRows,
+        kPrefillLptOrder<kUseBoundsMask, kPrefillWideBlockRows> &&
+            PrefillLptOrderEnabled());
     constexpr int kWideThreads = (kPrefillWideBlockRows / 16) * 32;
     PrefillBiasAttention128Kernel<T, kUseBoundsMask, kPrefillWideBlockRows,
                                   false>
-        <<<dim3(num_blocks, heads), kWideThreads, 0, stream>>>(
+        <<<dim3(num_blocks / period, heads, period), kWideThreads, 0, stream>>>(
             q, k, v, mask, mask_bounds, mask_rows, heads, rows, seq, rel_bias,
             rel_len, sink, pos, window, /*splits=*/1, /*ws_acc=*/nullptr,
             /*ws_m=*/nullptr, /*ws_l=*/nullptr, out);
     return cudaGetLastError();
   }
   const int num_blocks = (rows + kPrefillBlockRows - 1) / kPrefillBlockRows;
+  // A period of whole blocks makes the rows whole blocks too.
+  const int period = litert::nvidia::LptPeriod(
+      rows, mask_rows, kPrefillBlockRows,
+      kPrefillLptOrder<kUseBoundsMask, kPrefillBlockRows> &&
+          PrefillLptOrderEnabled());
   PrefillBiasAttention128Kernel<T, kUseBoundsMask, kPrefillBlockRows, false>
-      <<<dim3(num_blocks, heads), kPrefillThreads, 0, stream>>>(
+      <<<dim3(num_blocks / period, heads, period), kPrefillThreads, 0,
+         stream>>>(
           q, k, v, mask, mask_bounds, mask_rows, heads, rows, seq, rel_bias,
           rel_len, sink, pos, window, /*splits=*/1, /*ws_acc=*/nullptr,
           /*ws_m=*/nullptr, /*ws_l=*/nullptr, out);
@@ -1637,6 +1682,10 @@ extern "C" void LiteRtNvidiaSetPrefillBiasAttentionSplitK(int32_t enabled) {
 
 extern "C" void LiteRtNvidiaSetPrefillBiasAttention128Row(int32_t enabled) {
   prefill_128row_override.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetPrefillBiasAttentionLptOrder(int32_t enabled) {
+  prefill_lpt_order_override.store(enabled, std::memory_order_relaxed);
 }
 
 extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(

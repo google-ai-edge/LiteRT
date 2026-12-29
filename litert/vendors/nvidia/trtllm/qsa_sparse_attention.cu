@@ -26,6 +26,7 @@
 #include <cstring>
 #include <type_traits>
 
+#include "litert/vendors/nvidia/trtllm/lpt_block_order.h"
 #include "litert/vendors/nvidia/trtllm/qsa_common.cuh"
 
 namespace {
@@ -59,6 +60,7 @@ constexpr int kMaxDevices = 64;
 
 std::atomic<int> qsa_decode_fast{-1};
 std::atomic<int> qsa_int8_decode_row{-1};
+std::atomic<int> qsa_tile_lpt_order{-1};
 std::atomic<int32_t> qsa_tile_fetch_for_test{0};
 std::atomic<int32_t> qsa_tile_skip_for_test{1};
 std::atomic<int32_t> qsa_fold_query_cast_for_test{1};
@@ -113,6 +115,20 @@ bool QsaInt8DecodeRowEnabled() {
   }
   static const bool from_environment = [] {
     const char* value = std::getenv("LITERT_NVIDIA_QSA_INT8_DECODE_ROW");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+  }();
+  return from_environment;
+}
+
+// Whether a tile launch of one split starts its last tile first
+// (lpt_block_order.h) rather than the first.
+bool QsaTileLptOrderEnabled() {
+  const int forced = qsa_tile_lpt_order.load(std::memory_order_relaxed);
+  if (forced >= 0) {
+    return forced != 0;
+  }
+  static const bool from_environment = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_QSA_TILE_LPT_ORDER");
     return value == nullptr || std::strcmp(value, "0") != 0;
   }();
   return from_environment;
@@ -1711,6 +1727,14 @@ __device__ __forceinline__ void StoreInt8AsMma16(MmaType* to, uint4 raw) {
   }
 }
 
+// Whether the tile kernel of head dim kDim over caches of `Cache` takes a
+// launch that starts its last tile first: heads of 256 over FP16 caches. The
+// kernels of the smaller head dims and of INT8 caches do not: reading the
+// tile from either axis of the grid costs them stack on some devices.
+template <int kDim, typename Cache>
+inline constexpr bool kLptTileOrder =
+    kDim == 256 && !std::is_same_v<Cache, int8_t>;
+
 // Clang may retain loops despite the kernel's best-effort unroll hints, and
 // reports the failed transformation at the kernel's declaration.
 #pragma clang diagnostic push
@@ -1773,8 +1797,15 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
   const bool prepares = warp == m_pad / 16;
   const int32_t group = p.q_heads / p.kv_heads;
   const int32_t kv_head = blockIdx.x;
-  const int32_t tile = blockIdx.y;
-  const int32_t split = blockIdx.z;
+  // Several splits have their tiles on y and the split on z. One split has
+  // its tiles on y in ascending order, or on z from the last tile down
+  // (lpt_block_order.h; kLptTileOrder).
+  const int32_t tile =
+      kLptTileOrder<kDim, Cache> && splits == 1
+          ? litert::nvidia::LptBlock(blockIdx.y, blockIdx.z, gridDim.z)
+          : blockIdx.y;
+  const int32_t split =
+      kLptTileOrder<kDim, Cache> && splits == 1 ? 0 : blockIdx.z;
   int32_t row0 = 0;
   int32_t rows = 0;
   if (!TileRows(tile_map, tile, tile_rows, p.rows, &row0, &rows)) return;
@@ -2373,7 +2404,9 @@ __global__ void __launch_bounds__((kMaxTileVectors / 16 + kHelpers) * 32)
       const int32_t out_head = kv_head * group + vector % group;
       float* to =
           partial +
-          ((int64_t{out_row} * p.q_heads + out_head) * splits + split) *
+          ((int64_t{out_row} * p.q_heads + out_head) * splits +
+           (kLptTileOrder<kDim, Cache> ? int64_t{blockIdx.z}
+                                       : int64_t{split})) *
               kRecord +
           at;
       *reinterpret_cast<float4*>(to) = *reinterpret_cast<const float4*>(
@@ -2789,7 +2822,13 @@ cudaError_t LaunchTileImpl(
       qsa_tile_skip_for_test.load(std::memory_order_relaxed) != 0;
   // The warps that compute and those that prepare.
   const int threads = (plan.m_pad / 16 + kHelpers) * 32;
-  const dim3 grid(p.kv_heads, plan.tiles, plan.splits);
+  // The tiles of a prefill chunk grow with the rows they hold while a row
+  // lists every block before it, so one split starts the last tile first.
+  const bool last_tile_first = kLptTileOrder<kDim, Cache> && plan.splits == 1 &&
+                               plan.tiles <= litert::nvidia::kMaxGridAxis &&
+                               QsaTileLptOrderEnabled();
+  const dim3 grid = last_tile_first ? dim3(p.kv_heads, 1, plan.tiles)
+                                    : dim3(p.kv_heads, plan.tiles, plan.splits);
   kernel<<<grid, threads, shared, stream>>>(
       p, plan.tile_rows, tile_map, plan.m_pad, plan.splits, q,
       static_cast<const Cache*>(k), static_cast<const Cache*>(v), tile_members,
@@ -3179,6 +3218,10 @@ extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled) {
 
 extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled) {
   qsa_int8_decode_row.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" void LiteRtNvidiaSetQsaTileLptOrder(int32_t enabled) {
+  qsa_tile_lpt_order.store(enabled, std::memory_order_relaxed);
 }
 
 extern "C" void LiteRtNvidiaSetQsaTileFetchForTest(int32_t mode) {

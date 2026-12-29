@@ -2971,4 +2971,1032 @@ TEST(GlobalAttentionTest, DISABLED_BenchmarkVerifyTokens) {
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }
 
+// -----------------------------------------------------------------------------
+// The launch of several KV heads' tokens over INT8 caches
+// (LiteRtNvidiaLaunchGlobalAttentionHeadsInt8): the keys as rows
+// [kv_heads][seq][kDepth] and the values as columns [kv_heads][kDepth][seq],
+// real = (quantized - zero point) * scale.
+// -----------------------------------------------------------------------------
+
+// The quantizations of the caches the cases take in turn: the scale of a
+// model's caches, zero points that are not zero, and other scales.
+constexpr LiteRtNvidiaInt8CacheParams kInt8Quantizations[] = {
+    {1.0f / 127.0f, 0, 1.0f / 127.0f, 0, /*value_columns=*/true},
+    {0.0039f, -17, 0.0317f, 29, /*value_columns=*/true},
+    {0.002f, 0, 0.02f, 0, /*value_columns=*/true},
+};
+
+// Whether the device runs the launch, as this file finds out.
+bool RunsHeadsInt8() {
+  return HasComputeCapability80() && GrantsThreeTileBlocks();
+}
+
+struct HeadsInt8Data {
+  // The query rows, the mask and its rows, as a HeadsCase's; the FP16 caches
+  // stay empty.
+  HeadsData rows;
+  // [kv_heads][seq][kDepth].
+  std::vector<int8_t> k;
+  // [kv_heads][kDepth][seq].
+  std::vector<int8_t> v;
+  LiteRtNvidiaInt8CacheParams params;
+};
+
+// Every INT8 value, -128 included.
+void FillRandomInt8(uint32_t seed, std::vector<int8_t>* bytes) {
+  uint32_t state = seed | 1u;
+  const size_t size = bytes->size();
+  for (size_t i = 0; i < size; i += 4) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    for (size_t b = 0; b < 4 && i + b < size; ++b) {
+      (*bytes)[i + b] = static_cast<int8_t>(state >> (8 * b));
+    }
+  }
+}
+
+uint32_t HeadsInt8Seed(const HeadsCase& test_case) {
+  return 2463534242u + 7919u * static_cast<uint32_t>(test_case.kv_heads) +
+         104729u * static_cast<uint32_t>(test_case.query_heads) +
+         1299709u * static_cast<uint32_t>(test_case.tokens) +
+         static_cast<uint32_t>(test_case.seq);
+}
+
+// The case's queries and mask (a mask is required: not MaskKind::kNone) over
+// random caches. `hide_all` leaves no token a visible key.
+HeadsInt8Data MakeHeadsInt8Data(const HeadsCase& test_case,
+                                const LiteRtNvidiaInt8CacheParams& params,
+                                bool hide_all = false) {
+  HeadsInt8Data data;
+  data.params = params;
+  const uint32_t seed = HeadsInt8Seed(test_case);
+  MakeHeadsQueries(test_case, seed, &data.rows);
+  const size_t cache =
+      static_cast<size_t>(test_case.kv_heads) * test_case.seq * kDepth;
+  data.k.resize(cache);
+  data.v.resize(cache);
+  FillRandomInt8(seed * 31u + 1u, &data.k);
+  FillRandomInt8(seed * 131u + 7u, &data.v);
+  MakeHeadsMask(test_case, &data.rows);
+  if (hide_all) {
+    std::fill(data.rows.mask.begin(), data.rows.mask.end(), 0);
+  }
+  return data;
+}
+
+struct HeadsInt8Device {
+  CudaAllocation q;
+  CudaAllocation k;
+  CudaAllocation v;
+  CudaAllocation mask;
+};
+
+HeadsInt8Device UploadHeadsInt8(const HeadsInt8Data& data) {
+  HeadsInt8Device device;
+  device.q = Upload(data.rows.q);
+  device.k = Upload(data.k);
+  device.v = Upload(data.v);
+  device.mask = Upload(data.rows.mask);
+  return device;
+}
+
+cudaError_t LaunchHeadsInt8(const HeadsCase& test_case,
+                            const HeadsInt8Data& data,
+                            const HeadsInt8Device& device, void* out,
+                            void* workspace, cudaStream_t stream) {
+  return LiteRtNvidiaLaunchGlobalAttentionHeadsInt8(
+      device.q.get(), test_case.bf16, device.k.get(), device.v.get(),
+      &data.params, static_cast<const bool*>(device.mask.get()),
+      data.rows.mask_rows, test_case.tokens, test_case.kv_heads,
+      test_case.query_heads * test_case.tokens, test_case.seq, kDepth,
+      test_case.fill, out, workspace, stream);
+}
+
+// RunHeads for the INT8 launch: an output of 0xffff words and a workspace of
+// exactly LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(), each followed
+// by guard bytes the launch must leave alone. Returns the output's bits.
+void RunHeadsInt8(const HeadsCase& test_case, const HeadsInt8Data& data,
+                  const HeadsInt8Device& device, std::vector<uint16_t>* out) {
+  constexpr size_t kGuardBytes = 4096;
+  out->clear();
+  const int rows = test_case.query_heads * test_case.tokens;
+  const size_t out_bytes = static_cast<size_t>(test_case.kv_heads) * rows *
+                           kDepth * sizeof(uint16_t);
+  const size_t workspace_bytes =
+      LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+          test_case.kv_heads, rows, test_case.tokens, data.rows.mask_rows,
+          test_case.seq, kDepth);
+  ASSERT_GT(workspace_bytes, 0u);
+  auto out_device = AllocateCuda(out_bytes + kGuardBytes);
+  auto workspace = AllocateCuda(workspace_bytes + kGuardBytes);
+  ASSERT_NE(out_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+  ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes + kGuardBytes),
+            cudaSuccess);
+  ASSERT_EQ(cudaMemset(static_cast<char*>(workspace.get()) + workspace_bytes,
+                       0xa5, kGuardBytes),
+            cudaSuccess);
+  ASSERT_EQ(LaunchHeadsInt8(test_case, data, device, out_device.get(),
+                            workspace.get(), /*stream=*/nullptr),
+            cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<uint16_t> bits((out_bytes + kGuardBytes) / sizeof(uint16_t));
+  ASSERT_EQ(cudaMemcpy(bits.data(), out_device.get(), out_bytes + kGuardBytes,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  std::vector<uint8_t> guard(kGuardBytes);
+  ASSERT_EQ(cudaMemcpy(guard.data(),
+                       static_cast<char*>(workspace.get()) + workspace_bytes,
+                       kGuardBytes, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(std::count(bits.begin() + out_bytes / sizeof(uint16_t), bits.end(),
+                       static_cast<uint16_t>(0xffff)),
+            static_cast<ptrdiff_t>(kGuardBytes / sizeof(uint16_t)))
+      << "the launch wrote past the output";
+  EXPECT_EQ(std::count(guard.begin(), guard.end(), static_cast<uint8_t>(0xa5)),
+            static_cast<ptrdiff_t>(kGuardBytes))
+      << "the launch wrote past its workspace";
+  bits.resize(out_bytes / sizeof(uint16_t));
+  *out = std::move(bits);
+}
+
+// For query row `row` of KV head `head`, in FP64 from the caches' bytes:
+//   score[j] = visible[j] ? k_scale * (q . (k[j] - k_zero)) : fill
+//   out[d]   = v_scale * (softmax_j(score) . (v[d] - v_zero))
+// over the whole sequence. The row's token is row % tokens and its mask row
+// that token's (or the shared one). A row that sees no key gets the average
+// of all the values with a finite fill and zero with a fill of -inf.
+std::vector<double> HeadsInt8Reference(const HeadsCase& test_case,
+                                       const HeadsInt8Data& data, int head,
+                                       int row) {
+  const std::vector<float>& half = HalfValues();
+  const int seq = test_case.seq;
+  const int rows = test_case.query_heads * test_case.tokens;
+  const uint16_t* q_bits =
+      &data.rows.q[(static_cast<size_t>(head) * rows + row) * kDepth];
+  std::vector<double> q(kDepth);
+  for (int d = 0; d < kDepth; ++d) {
+    // The kernel multiplies queries as FP16.
+    q[d] = test_case.bf16 ? half[FloatToHalfBits(Bf16BitsToFloat(q_bits[d]))]
+                          : half[q_bits[d]];
+  }
+  const uint8_t* mask_row =
+      &data.rows.mask[static_cast<size_t>((row % test_case.tokens) %
+                                          data.rows.mask_rows) *
+                      seq];
+  const int8_t* k = &data.k[static_cast<size_t>(head) * seq * kDepth];
+  const int8_t* v = &data.v[static_cast<size_t>(head) * kDepth * seq];
+  const double k_scale = data.params.k_scale;
+  const double v_scale = data.params.v_scale;
+  const int k_zero = data.params.k_zero_point;
+  const int v_zero = data.params.v_zero_point;
+  std::vector<double> scores(seq);
+  double max_score = -INFINITY;
+  for (int j = 0; j < seq; ++j) {
+    double score = test_case.fill;
+    if (mask_row[j]) {
+      const int8_t* key = k + static_cast<size_t>(j) * kDepth;
+      double sums[4] = {0.0, 0.0, 0.0, 0.0};
+      for (int d = 0; d < kDepth; d += 4) {
+        sums[0] += q[d] * (key[d] - k_zero);
+        sums[1] += q[d + 1] * (key[d + 1] - k_zero);
+        sums[2] += q[d + 2] * (key[d + 2] - k_zero);
+        sums[3] += q[d + 3] * (key[d + 3] - k_zero);
+      }
+      score = k_scale * ((sums[0] + sums[1]) + (sums[2] + sums[3]));
+    }
+    scores[j] = score;
+    max_score = std::max(max_score, score);
+  }
+  // The keys with a weight, and the weights.
+  std::vector<int> keys;
+  std::vector<double> weights;
+  double sum = 0.0;
+  for (int j = 0; j < seq; ++j) {
+    const double p =
+        std::isinf(max_score) ? 0.0 : std::exp(scores[j] - max_score);
+    if (p == 0.0) continue;  // adds nothing to either sum
+    sum += p;
+    keys.push_back(j);
+    weights.push_back(p);
+  }
+  std::vector<double> out(kDepth, 0.0);
+  for (int d = 0; d < kDepth; ++d) {
+    const int8_t* column = v + static_cast<size_t>(d) * seq;
+    double value = 0.0;
+    for (size_t n = 0; n < keys.size(); ++n) {
+      value += weights[n] * (column[keys[n]] - v_zero);
+    }
+    out[d] = sum > 0.0 ? v_scale * value / sum : 0.0;
+  }
+  return out;
+}
+
+// ExpectRowsMatchReference against HeadsInt8Reference, with its tolerances:
+// in the default mode half a unit of the output type plus 1e-4 times the
+// larger of 1 and the row's largest reference value, in the other 1.5e-3
+// (FP16) or 1e-2 (BF16) times that scale. No output value may be non-finite.
+// Returns the largest error as a fraction of what is allowed.
+double ExpectInt8RowsMatchReference(const HeadsCase& test_case,
+                                    const HeadsInt8Data& data,
+                                    const std::vector<uint16_t>& out,
+                                    const std::vector<HeadRow>& rows,
+                                    bool high_precision) {
+  struct RowResult {
+    int non_finite = 0;
+    int failures = 0;
+    int worst_dim = 0;
+    double worst_error = 0.0;
+    double worst_allowed = 0.0;
+    double worst_fraction = 0.0;
+  };
+  const int head_rows = test_case.query_heads * test_case.tokens;
+  std::vector<RowResult> results(rows.size());
+  ParallelFor(static_cast<int>(rows.size()), [&](int i) {
+    const std::vector<double> expected =
+        HeadsInt8Reference(test_case, data, rows[i].head, rows[i].row);
+    double scale = 1.0;
+    for (const double value : expected) {
+      scale = std::max(scale, std::fabs(value));
+    }
+    RowResult& result = results[i];
+    const uint16_t* bits =
+        &out[(static_cast<size_t>(rows[i].head) * head_rows + rows[i].row) *
+             kDepth];
+    for (int d = 0; d < kDepth; ++d) {
+      const double value =
+          test_case.bf16 ? Bf16BitsToFloat(bits[d]) : HalfBitsToFloat(bits[d]);
+      if (!std::isfinite(value)) {
+        ++result.non_finite;
+        continue;
+      }
+      const double error = std::fabs(value - expected[d]);
+      const double allowed =
+          high_precision
+              ? 0.5 * OutputUlp(expected[d], test_case.bf16) + 1.0e-4 * scale
+              : (test_case.bf16 ? 1.0e-2 : 1.5e-3) * scale;
+      if (error > allowed) {
+        ++result.failures;
+      }
+      if (error / allowed > result.worst_fraction) {
+        result.worst_fraction = error / allowed;
+        result.worst_error = error;
+        result.worst_allowed = allowed;
+        result.worst_dim = d;
+      }
+    }
+  });
+  double worst_fraction = 0.0;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const RowResult& result = results[i];
+    EXPECT_EQ(result.non_finite, 0)
+        << "head=" << rows[i].head << " row=" << rows[i].row;
+    EXPECT_EQ(result.failures, 0)
+        << "head=" << rows[i].head << " row=" << rows[i].row
+        << " worst dim=" << result.worst_dim << " error=" << result.worst_error
+        << " allowed=" << result.worst_allowed;
+    worst_fraction = std::max(worst_fraction, result.worst_fraction);
+  }
+  return worst_fraction;
+}
+
+std::string DescribeInt8(const HeadsCase& test_case,
+                         const HeadsInt8Data& data) {
+  char text[128];
+  std::snprintf(
+      text, sizeof(text), " k_scale=%g k_zero=%d v_scale=%g v_zero=%d",
+      static_cast<double>(data.params.k_scale), data.params.k_zero_point,
+      static_cast<double>(data.params.v_scale), data.params.v_zero_point);
+  return Describe(test_case) + text;
+}
+
+void PrintInt8ReferenceError(const HeadsCase& test_case,
+                             const HeadsInt8Data& data, bool high_precision,
+                             double worst_fraction) {
+  std::printf(
+      "[heads int8 reference] high_precision=%d %s: worst error %.3f of the "
+      "allowed\n",
+      high_precision ? 1 : 0, DescribeInt8(test_case, data).c_str(),
+      worst_fraction);
+}
+
+// The number of non-finite values among the output's bits.
+ptrdiff_t CountNonFinite(const std::vector<uint16_t>& out, bool bf16) {
+  return std::count_if(out.begin(), out.end(), [bf16](uint16_t bits) {
+    return !std::isfinite(bf16 ? Bf16BitsToFloat(bits) : HalfBitsToFloat(bits));
+  });
+}
+
+// Launches the case in a precision mode and compares `rows` with the
+// reference; the whole output must have been written, with finite values.
+void RunHeadsInt8ReferenceCase(const HeadsCase& test_case,
+                               const HeadsInt8Data& data,
+                               const HeadsInt8Device& device,
+                               const std::vector<HeadRow>& rows,
+                               bool high_precision) {
+  const ScopedHighPrecision precision(high_precision ? 1 : 0);
+  SCOPED_TRACE(::testing::Message() << "high_precision=" << high_precision
+                                    << " " << DescribeInt8(test_case, data));
+  ASSERT_TRUE(LiteRtNvidiaGlobalAttentionHeadsInt8Supports(
+      test_case.kv_heads, test_case.query_heads * test_case.tokens,
+      test_case.tokens, data.rows.mask_rows, test_case.seq, kDepth));
+  std::vector<uint16_t> out;
+  RunHeadsInt8(test_case, data, device, &out);
+  if (::testing::Test::HasFatalFailure()) return;
+  // A row that was not written is 0xffff words, which are NaNs.
+  EXPECT_EQ(CountNonFinite(out, test_case.bf16), 0);
+  PrintInt8ReferenceError(
+      test_case, data, high_precision,
+      ExpectInt8RowsMatchReference(test_case, data, out, rows, high_precision));
+}
+
+TEST(GlobalAttentionTest, HeadsInt8RejectsInvalidArguments) {
+  const auto supports = [](int kv_heads, int rows, int tokens, int mask_rows,
+                           int seq, int depth) {
+    return LiteRtNvidiaGlobalAttentionHeadsInt8Supports(kv_heads, rows, tokens,
+                                                        mask_rows, seq, depth);
+  };
+  // One to seven tokens and sixteen of eight query heads, a mask row per
+  // token or one for all; other head counts; cache lengths of whole and
+  // partial key tiles down to one 16-key vector; the most KV heads.
+  for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 16}) {
+    EXPECT_TRUE(supports(2, 8 * tokens, tokens, tokens, 1024, 512)) << tokens;
+    EXPECT_TRUE(supports(2, 8 * tokens, tokens, 1, 1024, 512)) << tokens;
+  }
+  EXPECT_TRUE(supports(1, 8, 1, 1, 16, 512));
+  EXPECT_TRUE(supports(8, 112, 7, 7, 4112, 512));
+  EXPECT_TRUE(supports(4, 3, 3, 3, 1008, 512));
+  EXPECT_TRUE(supports(1, 16, 16, 16, 1024, 512));
+  EXPECT_TRUE(supports(1, 80, 5, 5, 1024, 512));
+  EXPECT_TRUE(supports(1, 256, 16, 16, 1024, 512));
+  EXPECT_TRUE(supports(4, 40, 5, 5, 65536, 512));
+  EXPECT_TRUE(supports(4, 40, 5, 5, 262144, 512));
+  EXPECT_TRUE(supports(65535, 40, 5, 5, 1024, 512));
+  // Depth, counts that are not positive, too many KV heads, more than 16
+  // tokens, rows that are not whole tokens, query heads that are not a power
+  // of two up to 16, other mask rows, and cache lengths that are not a
+  // multiple of 16.
+  EXPECT_FALSE(supports(2, 40, 5, 5, 1024, 256));
+  EXPECT_FALSE(supports(2, 40, 5, 5, 1024, 128));
+  EXPECT_FALSE(supports(0, 40, 5, 5, 1024, 512));
+  EXPECT_FALSE(supports(-1, 40, 5, 5, 1024, 512));
+  EXPECT_FALSE(supports(65536, 40, 5, 5, 1024, 512));
+  EXPECT_FALSE(supports(2, 0, 5, 5, 1024, 512));
+  EXPECT_FALSE(supports(2, 40, 0, 1, 1024, 512));
+  EXPECT_FALSE(supports(2, 40, -5, 1, 1024, 512));
+  EXPECT_FALSE(supports(2, 136, 17, 17, 1024, 512));
+  EXPECT_FALSE(supports(2, 136, 17, 1, 1024, 512));
+  EXPECT_FALSE(supports(2, 64, 64, 64, 1024, 512));
+  EXPECT_FALSE(supports(2, 40, 6, 6, 1024, 512));
+  EXPECT_FALSE(supports(2, 41, 5, 5, 1024, 512));
+  EXPECT_FALSE(supports(2, 30, 5, 5, 1024, 512));
+  EXPECT_FALSE(supports(2, 160, 5, 5, 1024, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 2, 1024, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 40, 1024, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 0, 1024, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 5, 1000, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 5, 1025, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 5, 8, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 5, 0, 512));
+  EXPECT_FALSE(supports(2, 40, 5, 5, -16, 512));
+
+  // The device runs the launch where it has the tensor cores and grants the
+  // blocks their shared memory.
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8Available(), RunsHeadsInt8());
+
+  // The workspace: the FP16 launch's for the shapes the launch takes (a
+  // verify step over 64k keys: 33,160,192 bytes), whatever the KV heads, and
+  // none for the others.
+  struct Shape {
+    int kv_heads;
+    int rows;
+    int tokens;
+    int mask_rows;
+  };
+  const Shape shapes[] = {{2, 40, 5, 5}, {2, 40, 5, 1},  {4, 40, 5, 5},
+                          {1, 8, 1, 1},  {8, 112, 7, 7}, {1, 256, 16, 16},
+                          {4, 3, 3, 3},  {2, 32, 4, 4},  {3, 32, 16, 1}};
+  for (const int seq : {16, 1008, 1024, 4112, 65536, 262144}) {
+    for (const Shape& shape : shapes) {
+      const size_t bytes = LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+          shape.kv_heads, shape.rows, shape.tokens, shape.mask_rows, seq, 512);
+      EXPECT_GT(bytes, 0u);
+      EXPECT_EQ(bytes, LiteRtNvidiaGlobalAttentionHeadsWorkspaceBytes(
+                           shape.kv_heads, shape.rows, shape.tokens,
+                           shape.mask_rows, seq, 512))
+          << "kv_heads=" << shape.kv_heads << " rows=" << shape.rows
+          << " tokens=" << shape.tokens << " mask_rows=" << shape.mask_rows
+          << " seq=" << seq;
+    }
+    EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(8, 40, 5, 5,
+                                                                 seq, 512),
+              LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(1, 40, 5, 5,
+                                                                 seq, 512))
+        << "seq=" << seq;
+  }
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(4, 40, 5, 5,
+                                                               65536, 512),
+            33160192u);
+  EXPECT_EQ(
+      LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(2, 40, 5, 5, 0, 512),
+      0u);
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(2, 40, 5, 5,
+                                                               1000, 512),
+            0u);
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(2, 40, 6, 6,
+                                                               1024, 512),
+            0u);
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(2, 136, 17, 17,
+                                                               1024, 512),
+            0u);
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(2, 40, 5, 5,
+                                                               1024, 256),
+            0u);
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(65536, 40, 5, 5,
+                                                               1024, 512),
+            0u);
+
+  // The split count of shapes the launch does not take.
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8Splits(2, 40, 5, 1000,
+                                                       /*q_bf16=*/true),
+            0);
+  EXPECT_EQ(LiteRtNvidiaGlobalAttentionHeadsInt8Splits(2, 136, 17, 1024,
+                                                       /*q_bf16=*/false),
+            0);
+
+  // Invalid launches are refused before anything is read or launched.
+  uint16_t sentinel = 0;
+  bool mask_value = true;
+  const void* buffer = &sentinel;
+  const LiteRtNvidiaInt8CacheParams good = kInt8Quantizations[1];
+  struct Launch {
+    const void* q;
+    const void* k;
+    const void* v;
+    const LiteRtNvidiaInt8CacheParams* params;
+    const bool* mask;
+    const void* out;
+    const void* workspace;
+    int mask_rows = 5;
+    int tokens = 5;
+    int kv_heads = 2;
+    int rows = 40;
+    int seq = 64;
+    int depth = 512;
+  };
+  const Launch valid = {buffer,      buffer, buffer, &good,
+                        &mask_value, buffer, buffer};
+  const auto launch = [](const Launch& args) {
+    return LiteRtNvidiaLaunchGlobalAttentionHeadsInt8(
+        args.q, /*q_bf16=*/false, args.k, args.v, args.params, args.mask,
+        args.mask_rows, args.tokens, args.kv_heads, args.rows, args.seq,
+        args.depth, -1.0e4f, const_cast<void*>(args.out),
+        const_cast<void*>(args.workspace), /*stream=*/nullptr);
+  };
+  const auto expect_invalid = [&](const char* what,
+                                  const std::function<void(Launch*)>& edit) {
+    Launch args = valid;
+    edit(&args);
+    EXPECT_EQ(launch(args), cudaErrorInvalidValue) << what;
+  };
+  expect_invalid("q", [](Launch* args) { args->q = nullptr; });
+  expect_invalid("k", [](Launch* args) { args->k = nullptr; });
+  expect_invalid("v", [](Launch* args) { args->v = nullptr; });
+  expect_invalid("params", [](Launch* args) { args->params = nullptr; });
+  expect_invalid("mask", [](Launch* args) { args->mask = nullptr; });
+  expect_invalid("out", [](Launch* args) { args->out = nullptr; });
+  expect_invalid("workspace", [](Launch* args) { args->workspace = nullptr; });
+  expect_invalid("rows", [](Launch* args) { args->rows = 41; });
+  expect_invalid("query heads", [](Launch* args) { args->rows = 30; });
+  expect_invalid("mask_rows", [](Launch* args) { args->mask_rows = 2; });
+  expect_invalid("mask row per row",
+                 [](Launch* args) { args->mask_rows = 40; });
+  expect_invalid("kv_heads", [](Launch* args) { args->kv_heads = 0; });
+  expect_invalid("too many kv_heads",
+                 [](Launch* args) { args->kv_heads = 65536; });
+  expect_invalid("tokens", [](Launch* args) {
+    args->tokens = 17;
+    args->mask_rows = 17;
+    args->rows = 136;
+  });
+  expect_invalid("seq 0", [](Launch* args) { args->seq = 0; });
+  expect_invalid("seq 8", [](Launch* args) { args->seq = 8; });
+  expect_invalid("seq 1000", [](Launch* args) { args->seq = 1000; });
+  expect_invalid("depth", [](Launch* args) { args->depth = 256; });
+  // The caches' quantization: value columns, finite positive scales and zero
+  // points an INT8 holds.
+  LiteRtNvidiaInt8CacheParams bad = good;
+  const auto expect_invalid_params = [&](const char* what) {
+    Launch args = valid;
+    args.params = &bad;
+    EXPECT_EQ(launch(args), cudaErrorInvalidValue) << what;
+    bad = good;
+  };
+  bad.value_columns = false;
+  expect_invalid_params("value rows");
+  bad.k_scale = 0.0f;
+  expect_invalid_params("k_scale 0");
+  bad.k_scale = -0.01f;
+  expect_invalid_params("k_scale < 0");
+  bad.k_scale = INFINITY;
+  expect_invalid_params("k_scale inf");
+  bad.k_scale = NAN;
+  expect_invalid_params("k_scale nan");
+  bad.v_scale = 0.0f;
+  expect_invalid_params("v_scale 0");
+  bad.v_scale = -0.01f;
+  expect_invalid_params("v_scale < 0");
+  bad.v_scale = INFINITY;
+  expect_invalid_params("v_scale inf");
+  bad.v_scale = NAN;
+  expect_invalid_params("v_scale nan");
+  bad.k_zero_point = -129;
+  expect_invalid_params("k_zero_point -129");
+  bad.k_zero_point = 128;
+  expect_invalid_params("k_zero_point 128");
+  bad.v_zero_point = -129;
+  expect_invalid_params("v_zero_point -129");
+  bad.v_zero_point = 128;
+  expect_invalid_params("v_zero_point 128");
+  // Nothing was written through the arguments.
+  EXPECT_EQ(sentinel, 0);
+}
+
+TEST(GlobalAttentionTest, HeadsInt8TokensMatchReference) {
+  if (!RunsHeadsInt8()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 62 KB of "
+                    "shared memory per block.";
+  }
+  // One to seven tokens and sixteen of 1, 2, 4, 8 and 16 query heads, each
+  // pair once (one row tile to sixteen, with and without pad rows), over 1,
+  // 2, 4 and 8 KV heads and caches of whole and partial key tiles, with FP16
+  // and BF16 queries, in both precision modes, under the three
+  // quantizations. The masks in turn: a causal row per token at the end of
+  // the cache, holes, a token that sees nothing, a short visible prefix (the
+  // rest of the cache masked), one row for all the tokens, and every token
+  // hidden.
+  constexpr int kKvHeads[] = {1, 2, 4, 8};
+  constexpr int kSeqs[] = {1024, 1008, 4096, 4112};
+  constexpr float kFills[] = {-1.0e4f, -45824.0f, -INFINITY};
+  int index = 0;
+  for (const int query_heads : {1, 2, 4, 8, 16}) {
+    for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 16}) {
+      const int kv_heads = kKvHeads[index % 4];
+      const int seq = kSeqs[(index / 4 + index) % 4];
+      const float fill = kFills[(index / 6 + index) % 3];
+      const bool bf16 = (index / 2) % 2 == 0;
+      const LiteRtNvidiaInt8CacheParams& params =
+          kInt8Quantizations[(index / 9 + index) % 3];
+      HeadsCase test_case = {kv_heads, query_heads,         tokens, seq, 0, 0,
+                             -1,       MaskKind::kPerToken, fill,   bf16};
+      bool hide_all = false;
+      switch (index % 6) {
+        case 0:  // causal, at the end of the cache
+          test_case.position = seq - tokens - 3;
+          break;
+        case 1:  // holes
+          test_case.position = seq / 2 + 17;
+          test_case.hole = 7;
+          break;
+        case 2:  // a token that sees nothing
+          test_case.position = seq / 3;
+          test_case.hidden_token = (index / 6) % tokens;
+          break;
+        case 3:  // a short visible prefix
+          test_case.position = seq / 16;
+          break;
+        case 4:  // one mask row for every token
+          test_case.position = seq - 70;
+          test_case.hole = 5;
+          test_case.mask_kind = MaskKind::kShared;
+          break;
+        default:  // no token sees a key
+          test_case.position = seq / 2;
+          hide_all = true;
+          break;
+      }
+      const HeadsInt8Data data = MakeHeadsInt8Data(test_case, params, hide_all);
+      const HeadsInt8Device device = UploadHeadsInt8(data);
+      RunHeadsInt8ReferenceCase(test_case, data, device, SampledRows(test_case),
+                                /*high_precision=*/(index / 3) % 2 == 0);
+      if (::testing::Test::HasFatalFailure()) return;
+      ++index;
+    }
+  }
+
+  // The verify step of four KV heads of eight query heads, five tokens.
+  constexpr int kKv = 4;
+  constexpr int kQueryHeads = 8;
+  constexpr int kTokens = 5;
+  // Over 64k keys with BF16 queries: token t sees the keys before
+  // prefix + t, for prefixes that end in the first key tiles, in the middle
+  // and in the last tile, none at a tile's or a 16-key vector's boundary.
+  {
+    constexpr int kSeq = 65536;
+    HeadsCase test_case = {
+        kKv, kQueryHeads,         kTokens, kSeq,         0, 0,
+        -1,  MaskKind::kPerToken, -1.0e4f, /*bf16=*/true};
+    HeadsInt8Data data = MakeHeadsInt8Data(test_case, kInt8Quantizations[0]);
+    HeadsInt8Device device = UploadHeadsInt8(data);
+    if (::testing::Test::HasFailure()) return;
+    for (const int prefix : {636, 2045, 32805, 65528}) {
+      test_case.position = prefix - 1;
+      // The same caches under other queries and another mask.
+      MakeHeadsQueries(test_case, 97u * static_cast<uint32_t>(prefix) + 3u,
+                       &data.rows);
+      MakeHeadsMask(test_case, &data.rows);
+      device.q = Upload(data.rows.q);
+      device.mask = Upload(data.rows.mask);
+      RunHeadsInt8ReferenceCase(test_case, data, device,
+                                LongCacheRows(test_case),
+                                /*high_precision=*/true);
+      if (::testing::Test::HasFatalFailure()) return;
+    }
+
+    // A verify step whose last two tokens are padding: their mask rows are
+    // all false. Those rows get the average of all 65536 values of their KV
+    // head, whatever their queries, and the other rows what they got before.
+    test_case.position = 2045 - 1;
+    MakeHeadsQueries(test_case, 4099u, &data.rows);
+    MakeHeadsMask(test_case, &data.rows);
+    for (const int token : {3, 4}) {
+      std::fill_n(data.rows.mask.begin() + static_cast<size_t>(token) * kSeq,
+                  kSeq, 0);
+    }
+    device.q = Upload(data.rows.q);
+    device.mask = Upload(data.rows.mask);
+    SCOPED_TRACE("tokens 3 and 4 hidden");
+    std::vector<uint16_t> out;
+    RunHeadsInt8(test_case, data, device, &out);
+    if (::testing::Test::HasFatalFailure()) return;
+    EXPECT_EQ(CountNonFinite(out, test_case.bf16), 0);
+    // Every token of the first and the last query head of every KV head.
+    std::vector<HeadRow> rows;
+    for (int head = 0; head < kKv; ++head) {
+      for (const int query_head : {0, kQueryHeads - 1}) {
+        for (int token = 0; token < kTokens; ++token) {
+          rows.push_back({head, query_head * kTokens + token});
+        }
+      }
+    }
+    PrintInt8ReferenceError(
+        test_case, data, /*high_precision=*/true,
+        ExpectInt8RowsMatchReference(test_case, data, out, rows,
+                                     /*high_precision=*/true));
+    // The average, computed on its own: every hidden row of a KV head holds
+    // it.
+    for (int head = 0; head < kKv; ++head) {
+      std::vector<double> mean(kDepth);
+      for (int d = 0; d < kDepth; ++d) {
+        const int8_t* column =
+            &data.v[(static_cast<size_t>(head) * kDepth + d) * kSeq];
+        int64_t sum = 0;
+        for (int j = 0; j < kSeq; ++j) {
+          sum += column[j];
+        }
+        mean[d] = static_cast<double>(data.params.v_scale) *
+                  (static_cast<double>(sum) / kSeq - data.params.v_zero_point);
+      }
+      double worst = 0.0;
+      for (int query_head = 0; query_head < kQueryHeads; ++query_head) {
+        for (const int token : {3, 4}) {
+          const uint16_t* bits =
+              &out[((static_cast<size_t>(head) * kQueryHeads + query_head) *
+                        kTokens +
+                    token) *
+                   kDepth];
+          for (int d = 0; d < kDepth; ++d) {
+            worst =
+                std::max(worst, std::fabs(Bf16BitsToFloat(bits[d]) - mean[d]));
+          }
+        }
+      }
+      // Averages of 65536 values of magnitude up to 1: far below 1e-3 off.
+      EXPECT_LT(worst, 1.0e-3) << "head=" << head;
+    }
+  }
+
+  // Over 4096 keys with FP16 queries and zero points that are not zero, in
+  // both precision modes.
+  for (const bool high_precision : {true, false}) {
+    const HeadsCase test_case = {
+        kKv, kQueryHeads,         kTokens, 4096,          1320 - 1, 0,
+        -1,  MaskKind::kPerToken, -1.0e4f, /*bf16=*/false};
+    const HeadsInt8Data data =
+        MakeHeadsInt8Data(test_case, kInt8Quantizations[1]);
+    const HeadsInt8Device device = UploadHeadsInt8(data);
+    RunHeadsInt8ReferenceCase(test_case, data, device, SampledRows(test_case),
+                              high_precision);
+    if (::testing::Test::HasFatalFailure()) return;
+  }
+}
+
+TEST(GlobalAttentionTest, HeadsInt8GraphCaptureReplay) {
+  if (!RunsHeadsInt8()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 62 KB of "
+                    "shared memory per block.";
+  }
+  // As HeadsTokensGraphCaptureReplay: the launch a CUDA graph records may be
+  // the first to ask the device for the blocks' shared memory. The capture
+  // must come through and hold the launch's three kernels, one of them the
+  // blocks of all the KV heads, and the graph's replays must give the bits of
+  // a launch outside any capture over what the buffers hold then: the keys,
+  // the values and the mask are rewritten in place between the replays, as a
+  // model's caches and mask are between steps.
+  constexpr int kKv = 4;
+  for (const int tokens : {5, 1}) {
+    for (const bool bf16 : {true, false}) {
+      const int high_precision = bf16 ? 1 : 0;
+      const ScopedHighPrecision precision(high_precision);
+      HeadsCase test_case = {kKv,     8,   tokens, 3008,
+                             2500,    9,   -1,     MaskKind::kPerToken,
+                             -1.0e4f, bf16};
+      const HeadsInt8Data first =
+          MakeHeadsInt8Data(test_case, kInt8Quantizations[bf16 ? 0 : 1]);
+      SCOPED_TRACE(::testing::Message()
+                   << "high_precision=" << high_precision << " "
+                   << DescribeInt8(test_case, first));
+      // Other keys and values, and a mask that ends at another key tile and
+      // hides a token.
+      HeadsInt8Data second = first;
+      FillRandomInt8(12345u, &second.k);
+      FillRandomInt8(54321u, &second.v);
+      test_case.position = 1203;
+      test_case.hole = 0;
+      test_case.hidden_token = tokens / 2;
+      MakeHeadsMask(test_case, &second.rows);
+      ASSERT_EQ(second.rows.mask.size(), first.rows.mask.size());
+      const HeadsInt8Device device = UploadHeadsInt8(first);
+      const size_t out_bytes = first.rows.q.size() * sizeof(uint16_t);
+      auto out_device = AllocateCuda(out_bytes);
+      auto workspace =
+          AllocateCuda(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+              kKv, 8 * tokens, tokens, first.rows.mask_rows, test_case.seq,
+              kDepth));
+      ASSERT_NE(out_device, nullptr);
+      ASSERT_NE(workspace, nullptr);
+      const auto write = [&](const HeadsInt8Data& data) {
+        ASSERT_EQ(cudaMemcpy(device.k.get(), data.k.data(), data.k.size(),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(device.v.get(), data.v.data(), data.v.size(),
+                             cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(device.mask.get(), data.rows.mask.data(),
+                             data.rows.mask.size(), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+      };
+      const auto read = [&](std::vector<uint16_t>* out) {
+        out->resize(first.rows.q.size());
+        ASSERT_EQ(cudaMemcpy(out->data(), out_device.get(), out_bytes,
+                             cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+      };
+
+      // The scope has the launch inside the capture ask the device.
+      const ScopedWide wide(1);
+      cudaStream_t stream = nullptr;
+      ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                cudaSuccess);
+      const cudaError_t captured_launch = LaunchHeadsInt8(
+          test_case, first, device, out_device.get(), workspace.get(), stream);
+      cudaGraph_t graph = nullptr;
+      ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+      ASSERT_EQ(captured_launch, cudaSuccess);
+      ASSERT_NE(graph, nullptr);
+      CapturedLaunches launches;
+      CountLaunches(graph, &launches);
+      if (::testing::Test::HasFatalFailure()) return;
+      EXPECT_EQ(launches.wide, 1);
+      EXPECT_EQ(launches.wide_heads, static_cast<unsigned int>(kKv));
+      // The mask's summary, the blocks, and the merge of their splits.
+      EXPECT_EQ(launches.kernels, 3);
+      EXPECT_GT(LiteRtNvidiaGlobalAttentionHeadsInt8Splits(
+                    kKv, 8 * tokens, tokens, test_case.seq, bf16),
+                1);
+      cudaGraphExec_t exec = nullptr;
+      ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+      ASSERT_EQ(cudaMemset(out_device.get(), 0xff, out_bytes), cudaSuccess);
+      std::vector<uint16_t> replayed[2];
+      std::vector<uint16_t> direct[2];
+      for (int step = 0; step < 2; ++step) {
+        const HeadsInt8Data& data = step == 0 ? first : second;
+        write(data);
+        if (::testing::Test::HasFatalFailure()) return;
+        ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        read(&replayed[step]);
+        if (::testing::Test::HasFatalFailure()) return;
+        ASSERT_EQ(LaunchHeadsInt8(test_case, data, device, out_device.get(),
+                                  workspace.get(), stream),
+                  cudaSuccess);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        read(&direct[step]);
+        if (::testing::Test::HasFatalFailure()) return;
+        // A row that was not written is 0xffff words, which are NaNs.
+        EXPECT_EQ(CountNonFinite(replayed[step], bf16), 0)
+            << "step=" << step << ": a row was not written";
+        EXPECT_TRUE(replayed[step] == direct[step]) << "step=" << step;
+        // Each replay is the reference's over what the buffers held.
+        PrintInt8ReferenceError(
+            test_case, data, high_precision != 0,
+            ExpectInt8RowsMatchReference(test_case, data, replayed[step],
+                                         SampledRows(test_case),
+                                         high_precision != 0));
+      }
+      EXPECT_FALSE(replayed[0] == replayed[1]);
+      EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+      EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+      EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+    }
+  }
+}
+
+TEST(GlobalAttentionTest, HeadsInt8HeadBatchAndSplits) {
+  if (!RunsHeadsInt8()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 62 KB of "
+                    "shared memory per block.";
+  }
+  // The KV heads in one launch and in a launch each take the same splits:
+  // the same bits. A pinned split count of one has the blocks write the
+  // output themselves, without the merge; one and three splits and the
+  // launch's own all give the reference's rows. The cases: the verify step
+  // over a cache whose last key tile is partial, seven row tiles of one KV
+  // head (three blocks, the last of one row tile) with a hidden token, and
+  // tokens under one mask row in the other precision mode.
+  struct Int8Case {
+    HeadsCase heads;
+    int quantization;
+    bool high_precision;
+  };
+  const Int8Case cases[] = {
+      {{2, 8, 5, 2000, 1500, 7, -1, MaskKind::kPerToken, -1.0e4f, true},
+       1,
+       true},
+      {{1, 16, 7, 2000, 1990, 0, 2, MaskKind::kPerToken, -45824.0f, false},
+       0,
+       true},
+      {{3, 4, 6, 4112, 4100, 5, -1, MaskKind::kShared, -INFINITY, true},
+       2,
+       false},
+  };
+  for (const Int8Case& int8_case : cases) {
+    const HeadsCase& test_case = int8_case.heads;
+    const bool high_precision = int8_case.high_precision;
+    const ScopedHighPrecision precision(high_precision ? 1 : 0);
+    const HeadsInt8Data data = MakeHeadsInt8Data(
+        test_case, kInt8Quantizations[int8_case.quantization]);
+    SCOPED_TRACE(::testing::Message() << "high_precision=" << high_precision
+                                      << " " << DescribeInt8(test_case, data));
+    const HeadsInt8Device device = UploadHeadsInt8(data);
+    const int rows = test_case.query_heads * test_case.tokens;
+    const auto splits = [&] {
+      return LiteRtNvidiaGlobalAttentionHeadsInt8Splits(
+          test_case.kv_heads, rows, test_case.tokens, test_case.seq,
+          test_case.bf16);
+    };
+    for (const int pinned : {0, 1, 3}) {
+      SCOPED_TRACE(::testing::Message() << "pinned splits=" << pinned);
+      const ScopedSplits scoped_splits(pinned);
+      if (pinned != 0) {
+        EXPECT_EQ(splits(), pinned);
+      } else {
+        EXPECT_GE(splits(), 1);
+      }
+      std::vector<uint16_t> batched;
+      std::vector<uint16_t> per_head;
+      {
+        const ScopedHeadBatch batch(1);
+        RunHeadsInt8(test_case, data, device, &batched);
+      }
+      {
+        const ScopedHeadBatch batch(0);
+        RunHeadsInt8(test_case, data, device, &per_head);
+      }
+      if (::testing::Test::HasFatalFailure()) return;
+      // A row that was not written is 0xffff words, which are NaNs.
+      EXPECT_EQ(CountNonFinite(batched, test_case.bf16), 0);
+      EXPECT_TRUE(batched == per_head);
+      PrintInt8ReferenceError(
+          test_case, data, high_precision,
+          ExpectInt8RowsMatchReference(test_case, data, batched,
+                                       SampledRows(test_case), high_precision));
+    }
+  }
+}
+
+// What a verify step's attention over INT8 caches costs on the device: five
+// tokens of eight query heads over four KV heads of 64k keys, as one launch
+// that reads each quantized cache once, for visible prefixes of a short, a
+// half-full and a full cache and for a step with a padding token (whose rows
+// see no key: their block reads the whole of both caches). Prints, per case,
+// the mean microseconds of a stream launch and of a CUDA graph replay, the
+// bytes of keys and values read and the split count. Run it by name with the
+// disabled tests included: --gunit_also_run_disabled_tests
+// --gunit_filter='*BenchmarkVerifyTokensInt8*' (--gtest_... with open-source
+// GoogleTest).
+TEST(GlobalAttentionTest, DISABLED_BenchmarkVerifyTokensInt8) {
+  if (!RunsHeadsInt8()) {
+    GTEST_SKIP() << "Requires compute capability 8.0 or newer and 62 KB of "
+                    "shared memory per block.";
+  }
+  constexpr int kKv = 4;
+  constexpr int kQueryHeads = 8;
+  constexpr int kTokens = 5;
+  constexpr int kSeq = 65536;
+  constexpr int kKeyTile = 64;
+  constexpr float kFill = -1.0e4f;
+  constexpr int kIterations = 100;
+  int device_id = 0;
+  int multiprocessors = 0;
+  ASSERT_EQ(cudaGetDevice(&device_id), cudaSuccess);
+  ASSERT_EQ(cudaDeviceGetAttribute(&multiprocessors,
+                                   cudaDevAttrMultiProcessorCount, device_id),
+            cudaSuccess);
+  const int splits = LiteRtNvidiaGlobalAttentionHeadsInt8Splits(
+      kKv, kQueryHeads * kTokens, kTokens, kSeq, /*q_bf16=*/true);
+  std::printf(
+      "[benchmark-int8] %d multiprocessors; %d KV heads x %d query heads x %d "
+      "tokens, depth %d, seq %d, BF16 queries, INT8 caches of scale 1/127; "
+      "%d splits\n",
+      multiprocessors, kKv, kQueryHeads, kTokens, kDepth, kSeq, splits);
+  HeadsCase test_case = {kKv, kQueryHeads,         kTokens, kSeq,         0, 0,
+                         -1,  MaskKind::kPerToken, kFill,   /*bf16=*/true};
+  HeadsInt8Data data = MakeHeadsInt8Data(test_case, kInt8Quantizations[0]);
+  const HeadsInt8Device device = UploadHeadsInt8(data);
+  const size_t out_bytes = data.rows.q.size() * sizeof(uint16_t);
+  auto out_device = AllocateCuda(out_bytes);
+  auto workspace =
+      AllocateCuda(LiteRtNvidiaGlobalAttentionHeadsInt8WorkspaceBytes(
+          kKv, kQueryHeads * kTokens, kTokens, kTokens, kSeq, kDepth));
+  ASSERT_NE(out_device, nullptr);
+  ASSERT_NE(workspace, nullptr);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  struct Fill {
+    int prefix;
+    int hidden_token;
+  };
+  for (const Fill fill : {Fill{636, -1}, Fill{2045, -1}, Fill{32768, -1},
+                          Fill{65531, -1}, Fill{2045, kTokens - 1}}) {
+    // Token t sees the keys before prefix + t; a hidden token sees none.
+    test_case.position = fill.prefix - 1;
+    test_case.hidden_token = fill.hidden_token;
+    MakeHeadsMask(test_case, &data.rows);
+    ASSERT_EQ(cudaMemcpy(device.mask.get(), data.rows.mask.data(),
+                         data.rows.mask.size(), cudaMemcpyHostToDevice),
+              cudaSuccess);
+    const auto launch = [&](cudaStream_t s) {
+      return LaunchHeadsInt8(test_case, data, device, out_device.get(),
+                             workspace.get(), s);
+    };
+    const auto microseconds = [&](const std::function<cudaError_t()>& run) {
+      for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(run(), cudaSuccess);
+      }
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const auto start = std::chrono::steady_clock::now();
+      for (int i = 0; i < kIterations; ++i) {
+        EXPECT_EQ(run(), cudaSuccess);
+      }
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const std::chrono::duration<double, std::micro> elapsed =
+          std::chrono::steady_clock::now() - start;
+      return elapsed.count() / kIterations;
+    };
+    const double stream_us = microseconds([&] { return launch(stream); });
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+              cudaSuccess);
+    const cudaError_t captured = launch(stream);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(captured, cudaSuccess);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    const double graph_us =
+        microseconds([&] { return cudaGraphLaunch(exec, stream); });
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+    // The key tiles a KV head's block visits: those up to the last visible
+    // key, or all of them for a row that sees none. Keys and values.
+    const int visible = fill.prefix + kTokens - 1;
+    const int keys_read =
+        fill.hidden_token >= 0
+            ? kSeq
+            : std::min(kSeq, (visible + kKeyTile - 1) / kKeyTile * kKeyTile);
+    const double megabytes_read =
+        2.0 * kKv * static_cast<double>(keys_read) * kDepth / 1.0e6;
+    std::printf(
+        "[benchmark-int8] seq=%d prefix=%-5d hidden_token=%-2d stream %9.1f "
+        "us  graph %9.1f us  read %8.2f MB of keys and values (%.0f GB/s)  "
+        "splits %d\n",
+        kSeq, fill.prefix, fill.hidden_token, stream_us, graph_us,
+        megabytes_read, megabytes_read * 1.0e-3 / (graph_us * 1.0e-6), splits);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 }  // namespace

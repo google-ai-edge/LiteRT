@@ -578,4 +578,189 @@ TEST(QsaBenchmark, Int8Decode256kPaths) {
   }
 }
 
+// The median time in microseconds of `launch`: one launch captured in a CUDA
+// graph, nine samples of five replays.
+void MedianGraphMicros(const std::function<cudaError_t(cudaStream_t)>& launch,
+                       double* micros) {
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(launch(stream), cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  cudaGraph_t graph = nullptr;
+  ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+            cudaSuccess);
+  const cudaError_t captured = launch(stream);
+  ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+  ASSERT_EQ(captured, cudaSuccess);
+  cudaGraphExec_t exec = nullptr;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+  ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  }
+  ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  constexpr int kSamples = 9;
+  constexpr int kReplays = 5;
+  std::vector<double> samples;
+  for (int i = 0; i < kSamples; ++i) {
+    ASSERT_EQ(cudaEventRecord(start, stream), cudaSuccess);
+    for (int replay = 0; replay < kReplays; ++replay) {
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    }
+    ASSERT_EQ(cudaEventRecord(stop, stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(stop), cudaSuccess);
+    float ms = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&ms, start, stop), cudaSuccess);
+    samples.push_back(static_cast<double>(ms) * 1000.0 / kReplays);
+  }
+  EXPECT_EQ(cudaEventDestroy(start), cudaSuccess);
+  EXPECT_EQ(cudaEventDestroy(stop), cudaSuccess);
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  std::sort(samples.begin(), samples.end());
+  *micros = samples[samples.size() / 2];
+}
+
+struct ScopedQsaTileLptOrder {
+  explicit ScopedQsaTileLptOrder(int32_t enabled) {
+    LiteRtNvidiaSetQsaTileLptOrder(enabled);
+  }
+  ~ScopedQsaTileLptOrder() { LiteRtNvidiaSetQsaTileLptOrder(-1); }
+};
+
+// Times the sparse attention of the chunks of a prompt, with the tiles of a
+// launch in ascending order and with the last tile first: 1024 rows for each
+// of `group` query heads on each of `kv` heads of keys of 256, at position p0
+// of a cache of `context` keys, where row r sees keys [0, p0 + r]. A row
+// lists every complete block before it while they are no more than the 512
+// of a selection, and otherwise as many spread over them: the same ones as
+// the rows next to it, or shifted ones (low-ovl). FP16 caches, and INT8
+// caches on tensor cores.
+TEST(QsaBenchmark, DISABLED_BenchmarkLptOrder) {
+  constexpr int kRows = 1024;
+  constexpr int kHeadDim = 256;
+  constexpr int kBlocks = 512;
+  struct Geometry {
+    int kv;
+    int group;
+  };
+  for (const Geometry geometry : {Geometry{4, 6}, Geometry{2, 8}}) {
+    for (const int context : {2048, 65536}) {
+      const int q_heads = geometry.kv * geometry.group;
+      const size_t q_elems = static_cast<size_t>(q_heads) * kRows * kHeadDim;
+      const size_t cache_elems =
+          static_cast<size_t>(geometry.kv) * context * kHeadDim;
+      auto q = Upload(RandomHalves(q_elems, 1));
+      auto out = Allocate(q_elems * 2);
+      std::vector<uint8_t> mask(static_cast<size_t>(kRows) * context);
+      auto mask_d = Allocate(mask.size());
+      std::vector<int32_t> topk(static_cast<size_t>(kRows) * kBlocks);
+      auto topk_d = Allocate(topk.size() * sizeof(int32_t));
+      for (const bool int8_cache : {false, true}) {
+        LiteRtNvidiaQsaAttentionParams p = {};
+        p.rows = kRows;
+        p.q_heads = q_heads;
+        p.kv_heads = geometry.kv;
+        p.head_dim = kHeadDim;
+        p.cache_len = context;
+        p.block_topk = kBlocks;
+        p.q_type = kLiteRtNvidiaQsaBFloat16;
+        p.cache_type =
+            int8_cache ? kLiteRtNvidiaQsaCacheInt8 : kLiteRtNvidiaQsaFloat16;
+        p.value_columns = 0;
+        p.mask_type = kLiteRtNvidiaQsaMaskBool;
+        p.scale = 0.0625f;
+        p.k_scale = int8_cache ? 0.01f : 0.0f;
+        p.v_scale = int8_cache ? 0.02f : 0.0f;
+        p.int8_tiled = int8_cache ? 2 : 0;
+        ASSERT_TRUE(LiteRtNvidiaQsaAttentionSupports(&p));
+        Device k, v;
+        if (int8_cache) {
+          std::vector<int8_t> k_host(cache_elems), v_host(cache_elems);
+          uint32_t rng = 12345u;
+          for (size_t i = 0; i < cache_elems; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            k_host[i] = static_cast<int8_t>((rng >> 24) - 128);
+            rng = rng * 1664525u + 1013904223u;
+            v_host[i] = static_cast<int8_t>((rng >> 24) - 128);
+          }
+          k = Upload(k_host);
+          v = Upload(v_host);
+        } else {
+          k = Upload(RandomHalves(cache_elems, 2));
+          v = Upload(RandomHalves(cache_elems, 3));
+        }
+        auto work = Allocate(LiteRtNvidiaQsaAttentionWorkspaceBytes(&p));
+        const auto launch = [&](cudaStream_t stream) {
+          return LiteRtNvidiaLaunchQsaAttention(
+              &p, q.get(), k.get(), v.get(),
+              static_cast<const int32_t*>(topk_d.get()), mask_d.get(), nullptr,
+              out.get(), work.get(), stream);
+        };
+        for (const int p0 : {0, 1024, 2048, 4096, 8192, 16384, 32768, 63488}) {
+          // A prompt leaves the last chunk of the cache free.
+          if (p0 >= context - kRows) continue;
+          std::fill(mask.begin(), mask.end(), 0);
+          for (int r = 0; r < kRows; ++r) {
+            std::fill_n(mask.begin() + static_cast<size_t>(r) * context,
+                        p0 + r + 1, 1);
+          }
+          ASSERT_EQ(cudaMemcpy(mask_d.get(), mask.data(), mask.size(),
+                               cudaMemcpyHostToDevice),
+                    cudaSuccess);
+          for (const bool low_overlap : {false, true}) {
+            // No row has more complete blocks than it selects: one list.
+            if (low_overlap && (p0 + kRows) / 4 <= kBlocks) continue;
+            for (int r = 0; r < kRows; ++r) {
+              const int complete = (p0 + r + 1) / 4;
+              int32_t* list = topk.data() + static_cast<size_t>(r) * kBlocks;
+              for (int i = 0; i < kBlocks; ++i) {
+                if (complete <= kBlocks) {
+                  list[i] = i < complete ? i : -1;
+                } else {
+                  const int64_t spread =
+                      static_cast<int64_t>(i) * complete / kBlocks;
+                  list[i] = static_cast<int32_t>(
+                      (spread + (low_overlap ? int64_t{r} * 37 : 0)) %
+                      complete);
+                }
+              }
+            }
+            ASSERT_EQ(cudaMemcpy(topk_d.get(), topk.data(),
+                                 topk.size() * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice),
+                      cudaSuccess);
+            // The graph of a launch holds its grid, so each order is captured
+            // anew.
+            double ascending_us = 0.0;
+            double lpt_us = 0.0;
+            {
+              ScopedQsaTileLptOrder off(0);
+              ASSERT_NO_FATAL_FAILURE(MedianGraphMicros(launch, &ascending_us));
+            }
+            {
+              ScopedQsaTileLptOrder on(1);
+              ASSERT_NO_FATAL_FAILURE(MedianGraphMicros(launch, &lpt_us));
+            }
+            std::printf(
+                "QSA tile order %s%s kv=%d group=%d ctx=%6d rows=%4d p0=%5d  "
+                "ascending %9.2f us  lpt %9.2f us  lpt/ascending %.3f\n",
+                int8_cache ? "INT8 (tiled hp)" : "FP16           ",
+                low_overlap ? " (low-ovl)" : "          ", geometry.kv,
+                geometry.group, context, kRows, p0, ascending_us, lpt_us,
+                lpt_us / ascending_us);
+            std::fflush(stdout);
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

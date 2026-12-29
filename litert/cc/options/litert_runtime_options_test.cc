@@ -30,6 +30,7 @@ namespace litert {
 namespace {
 
 using ::testing::HasSubstr;
+using ::testing::litert::IsError;
 using ::testing::litert::IsOk;
 
 TEST(RuntimeOptionsTest, CreateWorks) {
@@ -65,6 +66,31 @@ TEST(RuntimeOptionsTest, DisableDelegateClusteringWorks) {
   LITERT_ASSERT_OK_AND_ASSIGN(bool disabled,
                               options.GetDisableDelegateClustering());
   EXPECT_TRUE(disabled);
+}
+
+TEST(RuntimeOptionsTest, FailOnCompilerPluginErrorWorks) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto options, RuntimeOptions::Create());
+  // Unset by default.
+  EXPECT_THAT(options.GetFailOnCompilerPluginError(),
+              IsError(kLiteRtStatusErrorNotFound));
+
+  EXPECT_THAT(options.SetFailOnCompilerPluginError(true), IsOk());
+  LITERT_ASSERT_OK_AND_ASSIGN(bool fail_on_compiler_plugin_error,
+                              options.GetFailOnCompilerPluginError());
+  EXPECT_TRUE(fail_on_compiler_plugin_error);
+
+  // The serialized payload carries the key.
+  const char* identifier;
+  void* payload = nullptr;
+  void (*payload_deleter)(void*) = nullptr;
+  ASSERT_EQ(LrtGetOpaqueRuntimeOptionsData(options.Get(), &identifier, &payload,
+                                           &payload_deleter),
+            kLiteRtStatusOk);
+  absl::string_view payload_str(static_cast<char*>(payload));
+  EXPECT_THAT(payload_str, HasSubstr("fail_on_compiler_plugin_error"));
+  if (payload_deleter != nullptr) {
+    payload_deleter(payload);
+  }
 }
 
 TEST(RuntimeOptionsTest, CreateOpaqueOptionsWorks) {

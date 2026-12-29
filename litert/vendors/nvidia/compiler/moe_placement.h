@@ -852,6 +852,36 @@ inline constexpr uint64_t MoeHostPinnedAutoBudgetBytes(
                                           : physical_ram_bytes / 4u;
 }
 
+// A simulated limit on the page-locked host bytes of the arenas
+// (LITERT_NVIDIA_MOE_FAIL_HOST_ALLOC_AFTER_MB), in bytes, from megabytes:
+// -1 (no limit) for negative megabytes, saturating for more megabytes than
+// bytes can count.
+inline constexpr int64_t MoeHostAllocLimitBytes(int64_t megabytes) {
+  if (megabytes < 0) return -1;
+  constexpr int64_t kMaxMb = std::numeric_limits<int64_t>::max() >> 20;
+  return megabytes > kMaxMb ? std::numeric_limits<int64_t>::max()
+                            : megabytes * (int64_t{1} << 20);
+}
+
+// Whether a simulated limit of `limit_bytes` refuses page-locked memory for
+// an arena of `arena_bytes` when the arenas hold `locked_bytes` of it
+// already: once the two together exceed the limit. A negative limit refuses
+// nothing; a limit of 0 refuses every arena that has bytes.
+inline constexpr bool MoeHostAllocOverLimit(int64_t limit_bytes,
+                                            uint64_t locked_bytes,
+                                            uint64_t arena_bytes) {
+  if (limit_bytes < 0) return false;
+  const uint64_t limit = static_cast<uint64_t>(limit_bytes);
+  return arena_bytes > limit || locked_bytes > limit - arena_bytes;
+}
+
+// How far the free memory of the device is below what a plan reserved for
+// the allocations after the arenas; 0 when it is at or above the reserve.
+inline constexpr uint64_t MoeReserveShortfallBytes(uint64_t free_bytes,
+                                                   uint64_t reserve_bytes) {
+  return reserve_bytes > free_bytes ? reserve_bytes - free_bytes : 0;
+}
+
 // One arena of an offload plan (PlanMoeOffload).
 struct MoeOffloadArena {
   uint64_t device_bytes = 0;    // the arena on the device
