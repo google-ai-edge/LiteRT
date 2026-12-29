@@ -287,14 +287,34 @@ absl::StatusOr<PartitionedYnnpackRunner> PartitionedYnnpackRunner::Create(
 }
 
 absl::Status PartitionedYnnpackRunner::PrepareRuntimes(
-    ynn_threadpool_t threadpool, ynn_threadpool_t optimize_threadpool) {
+    ynn_threadpool_t threadpool, ynn_threadpool_t optimize_threadpool,
+    PrepareStats* stats) {
+  if (stats != nullptr) {
+    *stats = PrepareStats{};
+    stats->num_chunks = chunks_.size();
+    stats->num_values = num_values();
+    stats->max_chunk_values = max_chunk_values();
+  }
   if (chunks_.size() == 1) {
     YnnpackRunner& runner = chunks_.front().runner;
     if (threadpool != nullptr) {
       LRT_TENSOR_RETURN_IF_ERROR(runner.SetThreadpool(threadpool));
     }
     runner.set_optimize_threadpool(optimize_threadpool);
-    return RunWithLargeStack([&]() { return runner.PrepareRuntime(); });
+    const absl::Time t0 = stats != nullptr ? absl::Now() : absl::InfinitePast();
+    absl::Status status =
+        RunWithLargeStack([&]() { return runner.PrepareRuntime(); });
+    if (stats != nullptr && status.ok()) {
+      const int64_t elapsed_us = absl::ToInt64Microseconds(absl::Now() - t0);
+      stats->wall_us = elapsed_us;
+      stats->sum_chunk_us = elapsed_us;
+      stats->max_chunk_us = elapsed_us;
+      stats->sum_optimize_us = runner.compile_timing().optimize_subgraph_us;
+      stats->max_optimize_us = stats->sum_optimize_us;
+      stats->sum_create_us = runner.compile_timing().create_runtime_us;
+      stats->max_create_us = stats->sum_create_us;
+    }
+    return status;
   }
   // Slinky compiles single-threaded, so the chunks compile concurrently.
   // `ynn_create_runtime` only reads `threadpool`'s size, to schedule the loops
@@ -326,35 +346,59 @@ absl::Status PartitionedYnnpackRunner::PrepareRuntimes(
   const size_t hardware_threads =
       std::max<size_t>(1, std::thread::hardware_concurrency());
   const bool timing = std::getenv("LRT_INIT_TIMING") != nullptr;
-  std::vector<double> chunk_ms(chunks_.size(), 0.0);
+  const bool record_chunks = timing || stats != nullptr;
+  std::vector<int64_t> chunk_us(record_chunks ? chunks_.size() : 0, 0);
   const absl::Time t0 = absl::Now();
   absl::Status status =
       RunInParallel(order.size(), hardware_threads, [&](size_t idx) {
         const size_t k = order[idx].second;
-        const absl::Time cs = absl::Now();
+        const absl::Time cs =
+            record_chunks ? absl::Now() : absl::InfinitePast();
         absl::Status s = chunks_[k].runner.PrepareRuntime();
-        if (timing) {
-          chunk_ms[k] = absl::ToDoubleMilliseconds(absl::Now() - cs);
+        if (record_chunks) {
+          chunk_us[k] = absl::ToInt64Microseconds(absl::Now() - cs);
         }
         return s;
       });
-  if (timing) {
-    double sum_ms = 0.0;
-    double max_ms = 0.0;
+  const absl::Duration wall = absl::Now() - t0;
+  if (record_chunks) {
+    int64_t sum_us = 0;
+    int64_t max_us = 0;
     size_t max_k = 0;
-    for (size_t k = 0; k < chunk_ms.size(); ++k) {
-      sum_ms += chunk_ms[k];
-      if (chunk_ms[k] > max_ms) {
-        max_ms = chunk_ms[k];
+    int64_t sum_opt_us = 0;
+    int64_t max_opt_us = 0;
+    int64_t sum_create_us = 0;
+    int64_t max_create_us = 0;
+    for (size_t k = 0; k < chunk_us.size(); ++k) {
+      sum_us += chunk_us[k];
+      if (chunk_us[k] > max_us) {
+        max_us = chunk_us[k];
         max_k = k;
       }
+      const YnnpackRunner::CompileTiming& ct =
+          chunks_[k].runner.compile_timing();
+      sum_opt_us += ct.optimize_subgraph_us;
+      max_opt_us = std::max(max_opt_us, ct.optimize_subgraph_us);
+      sum_create_us += ct.create_runtime_us;
+      max_create_us = std::max(max_create_us, ct.create_runtime_us);
     }
-    ABSL_LOG(INFO) << "LRT_INIT_TIMING ynn_prepare chunks=" << chunks_.size()
-                   << " wall_ms="
-                   << absl::ToDoubleMilliseconds(absl::Now() - t0)
-                   << " sum_ms=" << sum_ms << " max_chunk=" << max_k << " ("
-                   << max_ms << " ms, vals="
-                   << chunks_[max_k].runner.graph().values().size() << ")";
+    if (stats != nullptr && status.ok()) {
+      stats->wall_us = absl::ToInt64Microseconds(wall);
+      stats->sum_chunk_us = sum_us;
+      stats->max_chunk_us = max_us;
+      stats->sum_optimize_us = sum_opt_us;
+      stats->max_optimize_us = max_opt_us;
+      stats->sum_create_us = sum_create_us;
+      stats->max_create_us = max_create_us;
+    }
+    if (timing) {
+      ABSL_LOG(INFO) << "LRT_INIT_TIMING ynn_prepare chunks=" << chunks_.size()
+                     << " wall_ms=" << absl::ToDoubleMilliseconds(wall)
+                     << " sum_ms=" << (static_cast<double>(sum_us) / 1000.0)
+                     << " max_chunk=" << max_k << " ("
+                     << (static_cast<double>(max_us) / 1000.0) << " ms, vals="
+                     << chunks_[max_k].runner.graph().values().size() << ")";
+    }
   }
   return status;
 }

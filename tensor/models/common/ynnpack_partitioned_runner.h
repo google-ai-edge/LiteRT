@@ -77,8 +77,22 @@ class PartitionedYnnpackRunner {
   // `lm_head` pack across all cores while chunks compile concurrently;
   // otherwise constant folding of concurrently compiled chunks is
   // single-threaded.
+  struct PrepareStats {
+    size_t num_chunks = 0;
+    size_t num_values = 0;
+    size_t max_chunk_values = 0;
+    int64_t wall_us = 0;
+    int64_t sum_chunk_us = 0;
+    int64_t max_chunk_us = 0;
+    int64_t sum_optimize_us = 0;
+    int64_t max_optimize_us = 0;
+    int64_t sum_create_us = 0;
+    int64_t max_create_us = 0;
+  };
+
   absl::Status PrepareRuntimes(ynn_threadpool_t threadpool,
-                               ynn_threadpool_t optimize_threadpool = nullptr);
+                               ynn_threadpool_t optimize_threadpool = nullptr,
+                               PrepareStats* stats = nullptr);
 
   // Appends all `packed_only` source buffers across chunks (excluding tensors
   // named `protected_tensor_name`) to `out` before `PrepareRuntimes()` drops

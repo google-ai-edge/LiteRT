@@ -167,6 +167,7 @@ class YnnpackRunner : public NnpackRunner {
       runtime_ = std::move(other.runtime_);
       optimize_without_threadpool_ = other.optimize_without_threadpool_;
       optimize_threadpool_ = std::exchange(other.optimize_threadpool_, nullptr);
+      compile_timing_ = other.compile_timing_;
     }
     return *this;
   }
@@ -215,6 +216,13 @@ class YnnpackRunner : public NnpackRunner {
     optimize_threadpool_ = threadpool;
   }
 
+  struct CompileTiming {
+    int64_t optimize_subgraph_us = 0;
+    int64_t create_runtime_us = 0;
+  };
+
+  const CompileTiming& compile_timing() const { return compile_timing_; }
+
   ynn_runtime_t runtime() const { return runtime_.get(); }
   ynn_threadpool_t threadpool() const {
     return external_threadpool_ != nullptr ? external_threadpool_
@@ -249,6 +257,7 @@ class YnnpackRunner : public NnpackRunner {
   RuntimePtr runtime_ = nullptr;
   bool optimize_without_threadpool_ = false;
   ynn_threadpool_t optimize_threadpool_ = nullptr;
+  CompileTiming compile_timing_;
 };
 
 }  // namespace litert::tensor

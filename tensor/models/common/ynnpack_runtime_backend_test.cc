@@ -16,7 +16,9 @@ limitations under the License.
 #include "tensor/models/common/ynnpack_runtime_backend.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,6 +50,8 @@ using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FloatNear;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Pointwise;
 
 std::vector<float> Tokens(int first_token, int seq_len, float base) {
@@ -455,6 +459,92 @@ TEST(YnnpackRuntimeBackendTest,
       stateless_out.logits,
       Pointwise(FloatNear(1e-5f),
                 absl::MakeConstSpan(full_out.logits).first(cfg.vocab_size)));
+}
+
+std::optional<int64_t> ExtractJsonInt64(absl::string_view json,
+                                        absl::string_view key) {
+  std::string needle = "\"";
+  needle.append(key.data(), key.size());
+  needle.append("\":");
+  const size_t pos = json.find(needle);
+  if (pos == absl::string_view::npos) return std::nullopt;
+  size_t i = pos + needle.size();
+  if (i >= json.size()) return std::nullopt;
+  bool negative = false;
+  if (json[i] == '-') {
+    negative = true;
+    ++i;
+  }
+  if (i >= json.size() || json[i] < '0' || json[i] > '9') return std::nullopt;
+  int64_t value = 0;
+  while (i < json.size() && json[i] >= '0' && json[i] <= '9') {
+    value = value * 10 + (json[i] - '0');
+    ++i;
+  }
+  return negative ? -value : value;
+}
+
+TEST(YnnpackRuntimeBackendTest, PerformanceReportIsOptInForSingleAndMultiChunk) {
+  const MiniDecoderConfig cfg;
+  const int hidden_size = cfg.hidden_size;
+  auto make_fp32 = [](absl::string_view name, int rows, int cols) {
+    return TensorHandle(
+        TensorInit{.name = std::string(name),
+                   .type = Type::kFP32,
+                   .shape = {rows, cols},
+                   .buffer = std::vector<float>(rows * cols, 0.01f)});
+  };
+  const absl::flat_hash_map<std::string, TensorHandle> weight_map = {
+      {"q", make_fp32("q", hidden_size, hidden_size)},
+      {"k", make_fp32("k", 16, hidden_size)},
+      {"v", make_fp32("v", 16, hidden_size)},
+      {"o", make_fp32("o", hidden_size, hidden_size)},
+      {"conv_w",
+       TensorHandle(TensorInit{
+           .name = "conv_w",
+           .type = Type::kFP32,
+           .shape = {1, 1, 3, hidden_size},
+           .buffer = std::vector<float>(3 * hidden_size, 0.01f)})},
+      {"lm_head", make_fp32("lm_head", cfg.vocab_size, hidden_size)},
+  };
+
+  {
+    LazyTensorMapping weights(weight_map);
+    YnnpackRuntimeBackend<MiniDecoderTraits> backend(
+        YnnpackBackendOptions{.num_threads = 1, .partition_chunks = 1});
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ForwardPass> pass,
+        backend.Compile(cfg, weights, /*seq_len=*/2, /*cache_len=*/0));
+    EXPECT_THAT(pass->PerformanceReportJson(), IsEmpty());
+  }
+
+  for (int chunks : {1, 2}) {
+    LazyTensorMapping weights(weight_map);
+    YnnpackRuntimeBackend<MiniDecoderTraits> backend(
+        YnnpackBackendOptions{.num_threads = 1, .partition_chunks = chunks});
+    backend.SetPerformanceReporting(true);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<ForwardPass> pass,
+        backend.Compile(cfg, weights, /*seq_len=*/2, /*cache_len=*/0));
+    const std::string json = pass->PerformanceReportJson();
+    EXPECT_THAT(json, HasSubstr(R"("schema_version":1)"));
+    EXPECT_THAT(json, HasSubstr(R"("backend":"ynnpack")"));
+    EXPECT_THAT(json, HasSubstr(R"("build_us":)"));
+    EXPECT_THAT(json, HasSubstr(R"("create_us":)"));
+    EXPECT_THAT(json, HasSubstr(R"("prepare_wall_us":)"));
+    EXPECT_THAT(json, HasSubstr(R"("optimize_subgraph_sum_us":)"));
+    EXPECT_THAT(json, HasSubstr(R"("create_runtime_sum_us":)"));
+    EXPECT_EQ(ExtractJsonInt64(json, "chunks"), chunks);
+    const std::optional<int64_t> opt_us =
+        ExtractJsonInt64(json, "optimize_subgraph_sum_us");
+    const std::optional<int64_t> create_us =
+        ExtractJsonInt64(json, "create_runtime_sum_us");
+    ASSERT_TRUE(opt_us.has_value()) << json;
+    ASSERT_TRUE(create_us.has_value()) << json;
+    EXPECT_GE(*opt_us, 0) << json;
+    EXPECT_GE(*create_us, 0) << json;
+    EXPECT_GT(*opt_us + *create_us, 0) << json;
+  }
 }
 
 }  // namespace

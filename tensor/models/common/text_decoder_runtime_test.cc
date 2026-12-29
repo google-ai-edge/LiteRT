@@ -693,6 +693,8 @@ struct FakePipelinedTraits {
 
 struct FakeDeferredControl {
   bool reporting = false;
+  bool preload_called = false;
+  bool reporting_enabled_at_preload = false;
   std::string report_json;
   int run_calls = 0;
   bool supports_deferred = true;
@@ -888,6 +890,10 @@ class FakeDeferredBackend : public RuntimeBackend<FakePipelinedConfig> {
   absl::string_view Name() const override { return backend_name_; }
   void SetPerformanceReporting(bool enabled) override {
     ctrl_->reporting = enabled;
+  }
+  void PreloadWeightCache() override {
+    ctrl_->preload_called = true;
+    ctrl_->reporting_enabled_at_preload = ctrl_->reporting;
   }
   bool SupportsDeviceState() const override { return true; }
   absl::Status ResetState(const FakePipelinedConfig&, int) override {
@@ -1111,6 +1117,25 @@ TEST(PerformanceReportTest, IncludesBothInitialAndCachedBucketShapes) {
   EXPECT_EQ(passes[0].cache_len, 0);
   EXPECT_EQ(passes[1].seq_len, 256);
   EXPECT_EQ(passes[1].cache_len, 512);
+}
+
+TEST(PerformanceReportTest, EnablesReportingBeforePreloadWeightCache) {
+  using Runtime = TextDecoderRuntime<FakePipelinedTraits>;
+  FakeDeferredControl disabled_ctrl;
+  ASSERT_OK(Runtime::CreateSynthetic(
+                {}, {.max_seq_len = 32, .enable_performance_reporting = false},
+                std::make_unique<FakeDeferredBackend>(&disabled_ctrl))
+                .status());
+  EXPECT_TRUE(disabled_ctrl.preload_called);
+  EXPECT_FALSE(disabled_ctrl.reporting_enabled_at_preload);
+
+  FakeDeferredControl enabled_ctrl;
+  ASSERT_OK(Runtime::CreateSynthetic(
+                {}, {.max_seq_len = 32, .enable_performance_reporting = true},
+                std::make_unique<FakeDeferredBackend>(&enabled_ctrl))
+                .status());
+  EXPECT_TRUE(enabled_ctrl.preload_called);
+  EXPECT_TRUE(enabled_ctrl.reporting_enabled_at_preload);
 }
 
 TEST(ExtractTopKLogitsTest, OrdersByLogitThenTokenAndSkipsNaN) {

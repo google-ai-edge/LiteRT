@@ -39,6 +39,8 @@ limitations under the License.
 #include <cstdlib>
 #include <iterator>
 #include <memory>
+#include <optional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -251,6 +253,17 @@ class SharedYnnpackState {
   std::vector<size_t> recurrent_state_floats_;
 };
 
+struct YnnpackCompileStats {
+  int64_t build_us = 0;
+  int64_t create_us = 0;
+  PartitionedYnnpackRunner::PrepareStats prepare;
+};
+
+// Serializes `stats` into a content-free JSON object for
+// `ForwardPass::PerformanceReportJson()`.
+std::string FormatYnnpackPerformanceReportJson(
+    const YnnpackCompileStats& stats);
+
 template <class T, class = void>
 struct HasEmbeddingTensorName : std::false_type {};
 template <class T>
@@ -289,6 +302,10 @@ class YnnpackRuntimeBackend
             options_.num_threads, options_.decode_num_threads)) {}
 
   absl::string_view Name() const override { return "ynnpack"; }
+
+  void SetPerformanceReporting(bool enabled) override {
+    performance_reporting_ = enabled;
+  }
 
   void set_max_values_for_dynamic_kv_reshape(int max_values) {
     options_.max_values_for_dynamic_kv_reshape = max_values;
@@ -331,6 +348,8 @@ class YnnpackRuntimeBackend
       DecoderLayout layout;
       ForwardGraph<YnnpackMixinTag> graph;
       ynnpack_internal::PartitionedYnnpackRunner runner;
+      int64_t build_us = 0;
+      int64_t create_us = 0;
     };
     absl::string_view protected_name = "";
     if constexpr (ynnpack_internal::HasEmbeddingTensorName<ModelTraits>::value) {
@@ -353,24 +372,29 @@ class YnnpackRuntimeBackend
       }
     }
     const bool timing = std::getenv("LRT_INIT_TIMING") != nullptr;
+    const bool report = performance_reporting_;
     for (const auto& spec : specs) {
-      const absl::Time t_build = absl::Now();
+      const absl::Time t_build =
+          (timing || report) ? absl::Now() : absl::InfinitePast();
       LRT_TENSOR_ASSIGN_OR_RETURN(
           ForwardGraph<YnnpackMixinTag> graph,
           BuildPassGraph(config, weights, spec.seq_len, spec.cache_len,
                          spec.last_token_logits_only, spec.kv_only_prefix));
-      const absl::Time t_create = absl::Now();
+      const absl::Time t_create =
+          (timing || report) ? absl::Now() : absl::InfinitePast();
       DecoderLayout layout = ModelTraits::Layout(config);
       LRT_TENSOR_ASSIGN_OR_RETURN(
           ynnpack_internal::PartitionedYnnpackRunner runner,
           ynnpack_internal::PartitionedYnnpackRunner::Create(
               graph.output_handles, chunks));
+      const absl::Time t_created =
+          (timing || report) ? absl::Now() : absl::InfinitePast();
       if (timing) {
         ABSL_LOG(INFO) << "LRT_INIT_TIMING ynn_pass seq=" << spec.seq_len
                        << " build_ms="
                        << absl::ToDoubleMilliseconds(t_create - t_build)
                        << " create_ms="
-                       << absl::ToDoubleMilliseconds(absl::Now() - t_create)
+                       << absl::ToDoubleMilliseconds(t_created - t_create)
                        << " chunks=" << runner.num_chunks()
                        << " total_vals=" << runner.num_values()
                        << " max_chunk_vals=" << runner.max_chunk_values();
@@ -392,6 +416,10 @@ class YnnpackRuntimeBackend
           .layout = std::move(layout),
           .graph = std::move(graph),
           .runner = std::move(runner),
+          .build_us =
+              report ? absl::ToInt64Microseconds(t_create - t_build) : 0,
+          .create_us =
+              report ? absl::ToInt64Microseconds(t_created - t_create) : 0,
       });
     }
 
@@ -407,11 +435,21 @@ class YnnpackRuntimeBackend
     std::vector<std::unique_ptr<ForwardPass>> passes;
     passes.reserve(prepared.size());
     for (PreparedPass& item : prepared) {
+      std::optional<ynnpack_internal::YnnpackCompileStats> compile_stats;
+      ynnpack_internal::PartitionedYnnpackRunner::PrepareStats* stats_ptr =
+          nullptr;
+      if (report) {
+        compile_stats.emplace();
+        compile_stats->build_us = item.build_us;
+        compile_stats->create_us = item.create_us;
+        stats_ptr = &compile_stats->prepare;
+      }
       LRT_TENSOR_RETURN_IF_ERROR(item.runner.PrepareRuntimes(
-          state_->threadpool_for_pass(item.seq_len), compile_pool.get()));
-      passes.push_back(std::make_unique<Pass>(std::move(item.layout),
-                                              std::move(item.graph),
-                                              std::move(item.runner), state_));
+          state_->threadpool_for_pass(item.seq_len), compile_pool.get(),
+          stats_ptr));
+      passes.push_back(std::make_unique<Pass>(
+          std::move(item.layout), std::move(item.graph), std::move(item.runner),
+          state_, std::move(compile_stats)));
     }
 
     // Advise the OS to drop clean file-backed pages for `packed_only` weights
@@ -475,14 +513,23 @@ class YnnpackRuntimeBackend
    public:
     Pass(DecoderLayout layout, ForwardGraph<YnnpackMixinTag> graph,
          ynnpack_internal::PartitionedYnnpackRunner runner,
-         std::shared_ptr<ynnpack_internal::SharedYnnpackState> state)
+         std::shared_ptr<ynnpack_internal::SharedYnnpackState> state,
+         std::optional<ynnpack_internal::YnnpackCompileStats> compile_stats =
+             std::nullopt)
         : state_(std::move(state)),
           layout_(std::move(layout)),
           graph_(std::move(graph)),
           runner_(std::move(runner)),
+          compile_stats_(std::move(compile_stats)),
           uniform_kv_capacity_(
               layout_.HasUniformKvCacheCapacity(graph_.cache_len)),
           uniform_sliding_window_(layout_.UniformSlidingWindow()) {}
+
+    std::string PerformanceReportJson() const override {
+      if (!compile_stats_.has_value()) return {};
+      return ynnpack_internal::FormatYnnpackPerformanceReportJson(
+          *compile_stats_);
+    }
 
     absl::StatusOr<ForwardOutputs> Run(const ForwardInputs& inputs) override {
       const bool use_device_state =
@@ -868,6 +915,7 @@ class YnnpackRuntimeBackend
     DecoderLayout layout_;
     ForwardGraph<YnnpackMixinTag> graph_;
     ynnpack_internal::PartitionedYnnpackRunner runner_;
+    std::optional<ynnpack_internal::YnnpackCompileStats> compile_stats_;
     bool uniform_kv_capacity_ = true;
     int uniform_sliding_window_ = 0;
     bool has_reshaped_inputs_ = false;
@@ -878,6 +926,7 @@ class YnnpackRuntimeBackend
 
   YnnpackBackendOptions options_;
   std::shared_ptr<ynnpack_internal::SharedYnnpackState> state_;
+  bool performance_reporting_ = false;
 };
 
 }  // namespace litert::tensor::models::common

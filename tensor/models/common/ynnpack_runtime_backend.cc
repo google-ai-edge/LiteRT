@@ -25,6 +25,7 @@ limitations under the License.
 #include <cstring>
 #include <memory>
 #include <new>
+#include <string>
 #include <utility>
 
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
@@ -415,6 +416,23 @@ void SharedYnnpackState::AppendSingleKvBuffer(float* cache_buf,
       std::copy_n(new_kv.data() + src, head_dim, cache_buf + dst);
     }
   }
+}
+
+std::string FormatYnnpackPerformanceReportJson(
+    const YnnpackCompileStats& stats) {
+  return absl::StrCat(
+      R"({"schema_version":1,"backend":"ynnpack","compile":{"build_us":)",
+      stats.build_us, R"(,"create_us":)", stats.create_us,
+      R"(,"prepare_wall_us":)", stats.prepare.wall_us,
+      R"(,"prepare_chunk_sum_us":)", stats.prepare.sum_chunk_us,
+      R"(,"prepare_chunk_max_us":)", stats.prepare.max_chunk_us,
+      R"(,"optimize_subgraph_sum_us":)", stats.prepare.sum_optimize_us,
+      R"(,"optimize_subgraph_max_us":)", stats.prepare.max_optimize_us,
+      R"(,"create_runtime_sum_us":)", stats.prepare.sum_create_us,
+      R"(,"create_runtime_max_us":)", stats.prepare.max_create_us,
+      R"(,"chunks":)", stats.prepare.num_chunks, R"(,"total_values":)",
+      stats.prepare.num_values, R"(,"max_chunk_values":)",
+      stats.prepare.max_chunk_values, "}}");
 }
 
 }  // namespace litert::tensor::models::common::ynnpack_internal

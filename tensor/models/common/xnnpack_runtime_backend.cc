@@ -1193,6 +1193,66 @@ size_t SharedXnnpackState::inserts() const {
   return inserts_;
 }
 
+XnnpackWeightCacheStats SharedXnnpackState::SnapshotWeightCacheStats() const {
+  XnnpackWeightCacheStats out;
+  absl::MutexLock lock(mu_);
+  out.look_up_hits = look_up_hits_;
+  out.inserts = inserts_;
+  out.disk_loaded_count = disk_loaded_count_;
+  out.disk_loaded_bytes = disk_loaded_bytes_;
+  out.disk_load_us = disk_load_us_;
+  out.preloaded = disk_preloaded_;
+  out.disk_saved_entries = disk_saved_entries_;
+  out.disk_save_us = disk_save_us_;
+  out.disk_save_join_us = disk_save_join_us_;
+  out.disk_sync_succeeded =
+      disk_sync_succeeded_.load(std::memory_order_acquire);
+  if (out.disk_sync_succeeded >= 0) {
+    out.disk_sync_flush_us =
+        disk_sync_flush_us_.load(std::memory_order_relaxed);
+  }
+  return out;
+}
+
+std::string FormatXnnpackPerformanceReportJson(
+    const XnnpackCompileStats& compile, const XnnpackWeightCacheStats& cache) {
+  const auto bool_str = [](bool v) -> const char* {
+    return v ? "true" : "false";
+  };
+  const std::string sync_flush =
+      cache.disk_sync_flush_us >= 0 ? absl::StrCat(cache.disk_sync_flush_us)
+                                    : "null";
+  const char* sync_ok = cache.disk_sync_succeeded < 0
+                            ? "null"
+                            : (cache.disk_sync_succeeded > 0 ? "true"
+                                                             : "false");
+  return absl::StrCat(
+      R"({"schema_version":1,"backend":"xnnpack","compile":{"batch":)",
+      bool_str(compile.batch), R"(,"used_stubs":)",
+      bool_str(compile.used_stubs), R"(,"retried_without_stubs":)",
+      bool_str(compile.retried_without_stubs), R"(,"pass_threads":)",
+      compile.pass_threads, R"(,"num_values":)", compile.num_values,
+      R"(,"build_us":)", compile.build_us, R"(,"prepack_us":)",
+      compile.prepack_us, R"(,"create_us":)", compile.create_us,
+      R"(,"prepare_us":)", compile.prepare_us, R"(,"finish_us":)",
+      compile.finish_us, R"(,"total_us":)", compile.total_us,
+      R"(,"prepack":{"tasks":)", compile.prepack.tasks, R"(,"workers":)",
+      compile.prepack.workers, R"(,"streamed_to_disk":)",
+      bool_str(compile.prepack.streamed_to_disk), R"(,"wall_us":)",
+      compile.prepack.wall_us, R"(,"sum_us":)", compile.prepack.sum_us,
+      R"(,"max_task_us":)", compile.prepack.max_task_us,
+      R"(,"finish_stream_us":)", compile.prepack.finish_stream_us,
+      R"(}},"weight_cache":{"look_up_hits":)", cache.look_up_hits,
+      R"(,"inserts":)", cache.inserts, R"(,"disk_loaded_count":)",
+      cache.disk_loaded_count, R"(,"disk_loaded_bytes":)",
+      cache.disk_loaded_bytes, R"(,"disk_load_us":)", cache.disk_load_us,
+      R"(,"preloaded":)", bool_str(cache.preloaded),
+      R"(,"disk_saved_entries":)", cache.disk_saved_entries,
+      R"(,"disk_save_us":)", cache.disk_save_us, R"(,"disk_save_join_us":)",
+      cache.disk_save_join_us, R"(,"disk_sync_flush_us":)", sync_flush,
+      R"(,"disk_sync_succeeded":)", sync_ok, "}}");
+}
+
 #if defined(__ANDROID__)
 void SharedXnnpackState::EnsurePerfMaskInitialized() const {
   absl::call_once(perf_mask_once_, [this] {
@@ -2738,13 +2798,28 @@ std::optional<SharedXnnpackState::WeightIdentity> MakeBiasIdentityFromFcUsage(
       usage.bias_type, usage.bias_rows, usage.bias_cols);
 }
 
+void RunTimedPrepackTask(FcPrepackTask* task, SharedXnnpackState* state,
+                         bool low_memory, bool stream_to_disk,
+                         std::atomic<bool>* stream_failed,
+                         int64_t* elapsed_us) {
+  const absl::Time start =
+      elapsed_us != nullptr ? absl::Now() : absl::InfinitePast();
+  RunSinglePrepackTask(task, state, low_memory, stream_to_disk, stream_failed);
+  if (elapsed_us != nullptr) {
+    *elapsed_us =
+        std::max<int64_t>(0, absl::ToInt64Microseconds(absl::Now() - start));
+  }
+}
+
 }  // namespace
 
 absl::Status PrepackGraphWeights(absl::Span<const TensorHandle> output_handles,
                                  int num_threads, SharedXnnpackState* state,
                                  bool low_memory,
                                  absl::string_view protected_tensor_name,
-                                 bool release_streamed_fc_sources) {
+                                 bool release_streamed_fc_sources,
+                                 XnnpackPrepackStats* stats) {
+  if (stats != nullptr) *stats = XnnpackPrepackStats{};
   if (state == nullptr) return absl::OkStatus();
   const bool can_stream = (!low_memory || release_streamed_fc_sources) &&
                           state->CanStreamColdDiskCache();
@@ -2895,12 +2970,21 @@ absl::Status PrepackGraphWeights(absl::Span<const TensorHandle> output_handles,
     }
     ++grp.count;
   }
+  const bool timing = std::getenv("LRT_INIT_TIMING") != nullptr;
+  const bool record_tasks = timing || stats != nullptr;
+  const absl::Time prepack_start =
+      record_tasks ? absl::Now() : absl::InfinitePast();
+  std::vector<int64_t> task_us(record_tasks ? tasks.size() : 0, 0);
+  size_t active_workers = 1;
+
   std::vector<bool> warmed_mask(tasks.size(), false);
   for (const auto& [sig, grp] : config_groups) {
     if (grp.count >= 2) {
       warmed_mask[grp.smallest_idx] = true;
-      RunSinglePrepackTask(&tasks[grp.smallest_idx], state, low_memory,
-                           stream_to_disk, &stream_failed);
+      RunTimedPrepackTask(
+          &tasks[grp.smallest_idx], state, low_memory, stream_to_disk,
+          &stream_failed,
+          record_tasks ? &task_us[grp.smallest_idx] : nullptr);
       ClearThreadPendingBuffer();
     }
   }
@@ -2947,17 +3031,20 @@ absl::Status PrepackGraphWeights(absl::Span<const TensorHandle> output_handles,
     if (num_threads <= 1 || workers <= 1) {
       if (defer_large_tasks) {
         for (size_t idx : normal_indices) {
-          RunSinglePrepackTask(&tasks[idx], state, low_memory, stream_to_disk,
-                               &stream_failed);
+          RunTimedPrepackTask(&tasks[idx], state, low_memory, stream_to_disk,
+                              &stream_failed,
+                              record_tasks ? &task_us[idx] : nullptr);
         }
         for (size_t idx : large_indices) {
-          RunSinglePrepackTask(&tasks[idx], state, low_memory, stream_to_disk,
-                               &stream_failed);
+          RunTimedPrepackTask(&tasks[idx], state, low_memory, stream_to_disk,
+                              &stream_failed,
+                              record_tasks ? &task_us[idx] : nullptr);
         }
       } else {
         for (size_t idx : remaining) {
-          RunSinglePrepackTask(&tasks[idx], state, low_memory, stream_to_disk,
-                               &stream_failed);
+          RunTimedPrepackTask(&tasks[idx], state, low_memory, stream_to_disk,
+                              &stream_failed,
+                              record_tasks ? &task_us[idx] : nullptr);
         }
       }
       ClearThreadPendingBuffer();
@@ -2998,10 +3085,7 @@ absl::Status PrepackGraphWeights(absl::Span<const TensorHandle> output_handles,
         }
       }
 
-      const size_t active_workers = std::min(workers, work_units.size());
-      const bool timing = std::getenv("LRT_INIT_TIMING") != nullptr;
-      const absl::Time prepack_start = absl::Now();
-      std::vector<double> task_ms(tasks.size(), 0.0);
+      active_workers = std::min(workers, work_units.size());
       std::atomic<size_t> next_unit{0};
       pthreadpool_parallelize_1d(
           pool,
@@ -3012,38 +3096,52 @@ absl::Status PrepackGraphWeights(absl::Span<const TensorHandle> output_handles,
                   next_unit.fetch_add(1, std::memory_order_relaxed);
               if (u >= work_units.size()) break;
               for (size_t idx : work_units[u]) {
-                const absl::Time ts = absl::Now();
-                RunSinglePrepackTask(&tasks[idx], state, low_memory,
-                                     stream_to_disk, &stream_failed);
-                if (timing) {
-                  task_ms[idx] = absl::ToDoubleMilliseconds(absl::Now() - ts);
-                }
+                RunTimedPrepackTask(&tasks[idx], state, low_memory,
+                                    stream_to_disk, &stream_failed,
+                                    record_tasks ? &task_us[idx] : nullptr);
               }
             }
           },
           active_workers, /*flags=*/0);
-      if (timing) {
-        double sum_ms = 0.0;
-        std::vector<std::pair<double, size_t>> ranked;
-        ranked.reserve(tasks.size());
-        for (size_t i = 0; i < tasks.size(); ++i) {
-          sum_ms += task_ms[i];
-          ranked.emplace_back(task_ms[i], i);
-        }
-        std::sort(ranked.begin(), ranked.end(),
-                  [](const auto& a, const auto& b) { return a.first > b.first; });
-        std::string top3;
-        for (size_t k = 0; k < std::min<size_t>(3, ranked.size()); ++k) {
-          const size_t idx = ranked[k].second;
-          absl::StrAppend(&top3, k ? ", " : "", tasks[idx].weight_name, "=",
-                          ranked[k].first, "ms");
-        }
-        ABSL_LOG(INFO) << "LRT_INIT_TIMING xnn_prepack tasks=" << tasks.size()
-                       << " workers=" << active_workers
-                       << " stream=" << stream_to_disk << " wall_ms="
-                       << absl::ToDoubleMilliseconds(absl::Now() - prepack_start)
-                       << " sum_ms=" << sum_ms << " top3=[" << top3 << "]";
+    }
+  }
+  if (record_tasks) {
+    const absl::Duration wall = absl::Now() - prepack_start;
+    int64_t sum_us = 0;
+    int64_t max_us = 0;
+    for (int64_t us : task_us) {
+      sum_us += us;
+      max_us = std::max(max_us, us);
+    }
+    if (stats != nullptr) {
+      stats->tasks = tasks.size();
+      stats->workers = active_workers;
+      stats->streamed_to_disk = stream_to_disk;
+      stats->wall_us = absl::ToInt64Microseconds(wall);
+      stats->sum_us = sum_us;
+      stats->max_task_us = max_us;
+    }
+    if (timing) {
+      std::vector<std::pair<int64_t, size_t>> ranked;
+      ranked.reserve(tasks.size());
+      for (size_t i = 0; i < tasks.size(); ++i) {
+        ranked.emplace_back(task_us[i], i);
       }
+      std::sort(
+          ranked.begin(), ranked.end(),
+          [](const auto& a, const auto& b) { return a.first > b.first; });
+      std::string top3;
+      for (size_t k = 0; k < std::min<size_t>(3, ranked.size()); ++k) {
+        const size_t idx = ranked[k].second;
+        absl::StrAppend(&top3, k ? ", " : "", tasks[idx].weight_name, "=",
+                        static_cast<double>(ranked[k].first) / 1000.0, "ms");
+      }
+      ABSL_LOG(INFO) << "LRT_INIT_TIMING xnn_prepack tasks=" << tasks.size()
+                     << " workers=" << active_workers
+                     << " stream=" << stream_to_disk
+                     << " wall_ms=" << absl::ToDoubleMilliseconds(wall)
+                     << " sum_ms=" << (static_cast<double>(sum_us) / 1000.0)
+                     << " top3=[" << top3 << "]";
     }
   }
   if (stream_to_disk) {
@@ -3056,9 +3154,14 @@ absl::Status PrepackGraphWeights(absl::Span<const TensorHandle> output_handles,
     const absl::Time finish_start = absl::Now();
     stream_guard.commit = true;
     const bool finished = state->FinishColdDiskCacheStream();
+    const absl::Duration finish_elapsed = absl::Now() - finish_start;
+    if (stats != nullptr) {
+      stats->streamed_to_disk = true;
+      stats->finish_stream_us = absl::ToInt64Microseconds(finish_elapsed);
+    }
     if (std::getenv("LRT_INIT_TIMING") != nullptr) {
       ABSL_LOG(INFO) << "LRT_INIT_TIMING xnn_finish_disk_stream wall_ms="
-                     << absl::ToDoubleMilliseconds(absl::Now() - finish_start);
+                     << absl::ToDoubleMilliseconds(finish_elapsed);
     }
     if (!finished) {
       return absl::InternalError(
@@ -3234,6 +3337,7 @@ void SharedXnnpackState::ClearColdStreamIndexLocked() {
   cached_exact_names_.clear();
   cached_fused_component_names_.clear();
   disk_loaded_count_ = 0;
+  disk_loaded_bytes_ = 0;
   saved_entries_count_ = 0;
 }
 
@@ -3306,13 +3410,22 @@ bool SharedXnnpackState::FinishColdDiskCacheStream() {
     return false;
   }
   JoinDiskSyncThreadLocked();
-  disk_sync_thread_ = std::thread([fd = pending_fd, tmp = stream->tmp_path,
+  disk_sync_flush_us_.store(-1, std::memory_order_relaxed);
+  disk_sync_succeeded_.store(-1, std::memory_order_relaxed);
+  disk_sync_thread_ = std::thread([this, fd = pending_fd, tmp = stream->tmp_path,
                                    dst = final_path]() {
+    const absl::Time start = absl::Now();
     const bool synced = FsyncFd(fd);
     const bool closed = ::close(fd) == 0;
-    if (!synced || !closed || std::rename(tmp.c_str(), dst.c_str()) != 0) {
+    const bool renamed =
+        synced && closed && std::rename(tmp.c_str(), dst.c_str()) == 0;
+    if (!renamed) {
       std::remove(tmp.c_str());
     }
+    disk_sync_flush_us_.store(
+        std::max<int64_t>(0, absl::ToInt64Microseconds(absl::Now() - start)),
+        std::memory_order_relaxed);
+    disk_sync_succeeded_.store(renamed ? 1 : 0, std::memory_order_release);
   });
   return true;
 #else  // defined(_WIN32)
@@ -3330,6 +3443,8 @@ bool SharedXnnpackState::FinishColdDiskCacheStream() {
     return disk_loaded_count_ > 0;
   }
   JoinDiskSyncThreadLocked();
+  disk_sync_flush_us_.store(-1, std::memory_order_relaxed);
+  disk_sync_succeeded_.store(-1, std::memory_order_relaxed);
   // Read on this thread: `std::getenv()` may race with environment updates.
   const bool log_timing = std::getenv("LRT_INIT_TIMING") != nullptr;
   disk_sync_thread_ = std::thread([this, handle = pending_handle,
@@ -3357,9 +3472,14 @@ bool SharedXnnpackState::FinishColdDiskCacheStream() {
       // Still mapped by another process; retried once this thread is joined.
       disk_sync_stale_path_ = std::move(stale_path);
     }
+    const absl::Duration flush_elapsed = absl::Now() - start;
+    disk_sync_flush_us_.store(
+        std::max<int64_t>(0, absl::ToInt64Microseconds(flush_elapsed)),
+        std::memory_order_relaxed);
+    disk_sync_succeeded_.store(renamed ? 1 : 0, std::memory_order_release);
     if (log_timing) {
       ABSL_LOG(INFO) << "LRT_INIT_TIMING xnn_disk_sync flush_ms="
-                     << absl::ToDoubleMilliseconds(absl::Now() - start)
+                     << absl::ToDoubleMilliseconds(flush_elapsed)
                      << " renamed=" << renamed;
     }
   });
@@ -3897,11 +4017,21 @@ void SharedXnnpackState::SaveWeightCacheIfNeeded() {
   // A streamed cold cache may still be syncing / renaming into
   // `weight_cache_path_`; finish it first so it can't overwrite this save.
   const absl::Time save_start = absl::Now();
+  struct SaveTimeGuard {
+    int64_t* target;
+    absl::Time start;
+    ~SaveTimeGuard() {
+      *target +=
+          std::max<int64_t>(0, absl::ToInt64Microseconds(absl::Now() - start));
+    }
+  } save_time_guard{&disk_save_us_, save_start};
   JoinDiskSyncThreadLocked();
+  const absl::Duration join_elapsed = absl::Now() - save_start;
+  disk_save_join_us_ +=
+      std::max<int64_t>(0, absl::ToInt64Microseconds(join_elapsed));
   if (std::getenv("LRT_INIT_TIMING") != nullptr) {
     ABSL_LOG(INFO) << "LRT_INIT_TIMING xnn_save entries=" << write_order.size()
-                   << " join_ms="
-                   << absl::ToDoubleMilliseconds(absl::Now() - save_start);
+                   << " join_ms=" << absl::ToDoubleMilliseconds(join_elapsed);
   }
 
   // Always write to a unique temporary file and atomically replace
@@ -3951,12 +4081,14 @@ void SharedXnnpackState::SaveWeightCacheIfNeeded() {
       stale_disk_cache_paths_.push_back(std::move(stale_path));
     }
     saved_entries_count_ = entry_ptrs_.size();
+    disk_saved_entries_ += write_order.size();
   } else {
     std::remove(tmp_path.c_str());
   }
 #else
   if (std::rename(tmp_path.c_str(), weight_cache_path_.c_str()) == 0) {
     saved_entries_count_ = entry_ptrs_.size();
+    disk_saved_entries_ += write_order.size();
   } else {
     std::remove(tmp_path.c_str());
   }
@@ -4020,6 +4152,7 @@ void SharedXnnpackState::InvalidateLoadedDiskCacheLocked() {
   prepacked_sentinels_.clear();
   sentinel_ptrs_.clear();
   disk_loaded_count_ = 0;
+  disk_loaded_bytes_ = 0;
   saved_entries_count_ = 0;
 }
 
@@ -4046,10 +4179,14 @@ void SharedXnnpackState::LoadWeightCacheFromDiskLocked(
         i);
     RecordCachedWeightNameLocked(meta.weight_name, use_model_token);
   }
+  const absl::Duration load_elapsed = absl::Now() - start;
+  disk_loaded_bytes_ = total_bytes;
+  disk_load_us_ += absl::ToInt64Microseconds(load_elapsed);
+  disk_preloaded_ = disk_preloaded_ || use_model_token;
   ABSL_LOG(INFO) << "XNNPACK weight cache loaded " << disk_loaded_count_
                  << " entries (" << static_cast<double>(total_bytes) / (1 << 20)
                  << " MB) from '" << weight_cache_path_ << "' in "
-                 << absl::ToDoubleMilliseconds(absl::Now() - start)
+                 << absl::ToDoubleMilliseconds(load_elapsed)
                  << " ms (preloaded=" << use_model_token << ")";
 }
 
@@ -5157,6 +5294,7 @@ xnn_status SharedXnnpackState::DeleteCache(void* context) {
   self->sentinel_min_packed_bytes_.clear();
   self->sentinel_miss_ = false;
   self->disk_loaded_count_ = 0;
+  self->disk_loaded_bytes_ = 0;
   self->saved_entries_count_ = 0;
   self->finalized_ = false;
   return xnn_status_success;

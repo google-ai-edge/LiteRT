@@ -75,6 +75,9 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+using ::testing::Not;
 
 // Keys / values of `seq_len` tokens of 2 heads of head_dim 2, [head, token,
 // dim], with value 100 * head + 10 * (first_token + token) + dim (+ 1000 for
@@ -5509,6 +5512,125 @@ TEST(SharedXnnpackStateTest,
                                      /*ptr=*/nullptr, /*size=*/0),
             offset_real_w);
   EXPECT_FALSE(state.ConsumeSentinelMiss());
+}
+
+TEST(XnnpackRuntimeBackendTest, PerformanceReportIsOptInAndOmitsWeightNames) {
+  StubFallbackConfig cfg;
+  cfg.hidden_size = 16;
+  std::vector<float> w_vals(cfg.hidden_size * cfg.hidden_size, 0.01f);
+  ::litert::tensor::examples::LazyTensorMapping weights;
+  ASSERT_OK(weights.Set(
+      "fc.weight", TensorHandle({.name = "secret_fc_tensor_name",
+                                 .type = Type::kFP32,
+                                 .shape = {cfg.hidden_size, cfg.hidden_size},
+                                 .buffer = w_vals})));
+
+  XnnpackRuntimeBackend<StubFallbackTraits> off_backend(
+      XnnpackBackendOptions{.num_threads = 1});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<ForwardPass> off_pass,
+      off_backend.Compile(cfg, weights, /*seq_len=*/1, /*cache_len=*/0,
+                          /*last_token_logits_only=*/false));
+  EXPECT_THAT(off_pass->PerformanceReportJson(), IsEmpty());
+
+  XnnpackRuntimeBackend<StubFallbackTraits> on_backend(
+      XnnpackBackendOptions{.num_threads = 2});
+  on_backend.SetPerformanceReporting(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<ForwardPass> on_pass,
+      on_backend.Compile(cfg, weights, /*seq_len=*/1, /*cache_len=*/0,
+                         /*last_token_logits_only=*/false));
+  const std::string json = on_pass->PerformanceReportJson();
+  EXPECT_THAT(json, HasSubstr(R"("schema_version":1)"));
+  EXPECT_THAT(json, HasSubstr(R"("backend":"xnnpack")"));
+  EXPECT_THAT(json, HasSubstr(R"("compile":{)"));
+  EXPECT_THAT(json, HasSubstr(R"("batch":false)"));
+  EXPECT_THAT(json, HasSubstr(R"("prepack":{)"));
+  EXPECT_THAT(json, HasSubstr(R"("weight_cache":{)"));
+  EXPECT_THAT(json, HasSubstr(R"("preloaded":false)"));
+  EXPECT_THAT(json, HasSubstr(R"("disk_sync_flush_us":null)"));
+  EXPECT_THAT(json, HasSubstr(R"("disk_sync_succeeded":null)"));
+  EXPECT_THAT(json, Not(HasSubstr("secret_fc_tensor_name")));
+  EXPECT_THAT(json, Not(HasSubstr("fc.weight")));
+
+  // Cold save followed by warm PreloadWeightCache sets `preloaded` to true.
+  const std::string cache_path =
+      absl::StrCat(::testing::TempDir(), "/perf_report_preload_test.xnwc");
+  std::remove(cache_path.c_str());
+  const absl::Cleanup remove_cache = [&cache_path]() {
+    std::remove(cache_path.c_str());
+  };
+  constexpr absl::string_view kToken = "perf-report-preload-token";
+  {
+    XnnpackRuntimeBackend<StubFallbackTraits> cold_backend(
+        XnnpackBackendOptions{.num_threads = 1,
+                              .weight_cache_path = cache_path,
+                              .weight_cache_model_token = std::string(kToken)});
+    ASSERT_OK(cold_backend
+                  .Compile(cfg, weights, /*seq_len=*/1, /*cache_len=*/0,
+                           /*last_token_logits_only=*/false)
+                  .status());
+  }
+  XnnpackRuntimeBackend<StubFallbackTraits> warm_backend(
+      XnnpackBackendOptions{.num_threads = 1,
+                            .weight_cache_path = cache_path,
+                            .weight_cache_model_token = std::string(kToken)});
+  warm_backend.SetPerformanceReporting(true);
+  warm_backend.PreloadWeightCache();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<ForwardPass> warm_pass,
+      warm_backend.Compile(cfg, weights, /*seq_len=*/1, /*cache_len=*/0,
+                           /*last_token_logits_only=*/false));
+  const std::string warm_json = warm_pass->PerformanceReportJson();
+  EXPECT_THAT(warm_json, HasSubstr(R"("preloaded":true)"));
+  EXPECT_THAT(warm_json, HasSubstr(R"("disk_sync_flush_us":null)"));
+  EXPECT_THAT(warm_json, HasSubstr(R"("disk_sync_succeeded":null)"));
+}
+
+TEST(SharedXnnpackStateTest, PrepackGraphWeightsRecordsStatsOnSingleWorker) {
+  constexpr int kDim = 8;
+  std::vector<float> w0_vals(kDim * kDim, 0.25f);
+  std::vector<float> w1_vals(kDim * kDim, -0.5f);
+  TensorHandle w0({.name = "w0",
+                   .type = Type::kFP32,
+                   .shape = {kDim, kDim},
+                   .buffer = w0_vals});
+  TensorHandle w1({.name = "w1",
+                   .type = Type::kFP32,
+                   .shape = {kDim, kDim},
+                   .buffer = w1_vals});
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kDim}});
+  TensorHandle out0(FullyConnected(x, Tensor<XnnpackMixinTag>(w0)));
+  TensorHandle out1(FullyConnected(x, Tensor<XnnpackMixinTag>(w1)));
+
+  // Two identical-config FCs: one runs in the warmup loop and one runs in the
+  // sequential single-worker branch.
+  SharedXnnpackState st;
+  ASSERT_OK(st.EnsureInitialized());
+  XnnpackPrepackStats stats;
+  ASSERT_OK(PrepackGraphWeights(
+      {out0, out1}, /*num_threads=*/1, &st, /*low_memory=*/true,
+      /*protected_tensor_name=*/"", /*release_streamed_fc_sources=*/false,
+      &stats));
+  EXPECT_EQ(stats.tasks, 2u);
+  EXPECT_EQ(stats.workers, 1u);
+  EXPECT_FALSE(stats.streamed_to_disk);
+  EXPECT_GE(stats.wall_us, 0);
+  EXPECT_GE(stats.sum_us, stats.max_task_us);
+  EXPECT_GE(stats.max_task_us, 0);
+
+  // Single FC under num_threads=1: skips warmup and takes the sequential path.
+  SharedXnnpackState single_st;
+  ASSERT_OK(single_st.EnsureInitialized());
+  XnnpackPrepackStats single_stats;
+  ASSERT_OK(PrepackGraphWeights(
+      {out0}, /*num_threads=*/1, &single_st, /*low_memory=*/true,
+      /*protected_tensor_name=*/"", /*release_streamed_fc_sources=*/false,
+      &single_stats));
+  EXPECT_EQ(single_stats.tasks, 1u);
+  EXPECT_EQ(single_stats.workers, 1u);
+  EXPECT_EQ(single_stats.sum_us, single_stats.max_task_us);
 }
 
 }  // namespace

@@ -329,15 +329,25 @@ absl::Status YnnpackRunner::CreateRuntime() {
       optimize_threadpool_ != nullptr
           ? optimize_threadpool_
           : (optimize_without_threadpool_ ? nullptr : active_pool);
+  // Runs `ynn_optimize_subgraph` and `ynn_create_runtime` and records their
+  // durations in `compile_timing_`.
   ynn_runtime* raw_runtime = nullptr;
+  CompileTiming timing;
   LRT_TENSOR_RETURN_IF_ERROR(internal::RunWithStackSize([&]() -> absl::Status {
+    const absl::Time t_opt = absl::Now();
     LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
         ynn_optimize_subgraph(sg, optimize_pool, /*flags=*/0),
         "ynn_optimize_subgraph"));
-    return YnnStatusToAbsl(
+    const absl::Time t_create = absl::Now();
+    LRT_TENSOR_RETURN_IF_ERROR(YnnStatusToAbsl(
         ynn_create_runtime(sg, active_pool, /*flags=*/0, &raw_runtime),
-        "ynn_create_runtime");
+        "ynn_create_runtime"));
+    const absl::Time t_done = absl::Now();
+    timing.optimize_subgraph_us = absl::ToInt64Microseconds(t_create - t_opt);
+    timing.create_runtime_us = absl::ToInt64Microseconds(t_done - t_create);
+    return absl::OkStatus();
   }));
+  compile_timing_ = timing;
   runtime_.reset(raw_runtime);
   // `ynn_runtime` retains a ref-counted pointer to `sg` and owns packed copies
   // of `packed_only` static filters (while still reading raw quantization

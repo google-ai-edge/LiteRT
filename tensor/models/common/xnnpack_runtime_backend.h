@@ -35,6 +35,7 @@ limitations under the License.
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -138,11 +139,64 @@ uint64_t ComputeModelCompatibilityHash(
 // cache path, packed entries are streamed straight to disk in transient memory
 // and single-use non-embedding FC source buffers in `output_handles` are
 // replaced with sentinel stubs immediately after packing.
+// Aggregate prepacking stats for a single compiled pass (never includes
+// tensor names).
+struct XnnpackPrepackStats {
+  size_t tasks = 0;
+  size_t workers = 0;
+  bool streamed_to_disk = false;
+  int64_t wall_us = 0;
+  int64_t sum_us = 0;
+  int64_t max_task_us = 0;
+  int64_t finish_stream_us = 0;
+};
+
+// Aggregate weight-cache stats across `SharedXnnpackState`.
+struct XnnpackWeightCacheStats {
+  size_t look_up_hits = 0;
+  size_t inserts = 0;
+  size_t disk_loaded_count = 0;
+  uint64_t disk_loaded_bytes = 0;
+  int64_t disk_load_us = 0;
+  bool preloaded = false;
+  size_t disk_saved_entries = 0;
+  int64_t disk_save_us = 0;
+  int64_t disk_save_join_us = 0;
+  // -1 while no background cold-stream flush has completed yet.
+  int64_t disk_sync_flush_us = -1;
+  // -1 while no background cold-stream flush has completed yet; 0/1 otherwise.
+  int disk_sync_succeeded = -1;
+};
+
+// Aggregate compile-phase timings for a single XNNPACK pass. When `batch` is
+// true, `finish_us` and `total_us` hold the shared batch wall time rather than
+// per-pass durations (do not sum them across passes in a batch).
+struct XnnpackCompileStats {
+  bool batch = false;
+  bool used_stubs = false;
+  bool retried_without_stubs = false;
+  int pass_threads = 1;
+  size_t num_values = 0;
+  int64_t build_us = 0;
+  int64_t prepack_us = 0;
+  int64_t create_us = 0;
+  int64_t prepare_us = 0;
+  int64_t finish_us = 0;
+  int64_t total_us = 0;
+  XnnpackPrepackStats prepack;
+};
+
+// Serializes `compile` and `cache` into a content-free JSON object for
+// `ForwardPass::PerformanceReportJson()`.
+std::string FormatXnnpackPerformanceReportJson(
+    const XnnpackCompileStats& compile, const XnnpackWeightCacheStats& cache);
+
 absl::Status PrepackGraphWeights(absl::Span<const TensorHandle> output_handles,
                                  int num_threads, SharedXnnpackState* state,
                                  bool low_memory = false,
                                  absl::string_view protected_tensor_name = "",
-                                 bool release_streamed_fc_sources = false);
+                                 bool release_streamed_fc_sources = false,
+                                 XnnpackPrepackStats* stats = nullptr);
 
 // Releases re-materializable lazy host weight payloads and transient `bf16`
 // scale caches for packed non-embedding `FullyConnected` weights reachable from
@@ -412,6 +466,13 @@ class SharedXnnpackState {
 
   size_t look_up_hits() const;
   size_t inserts() const;
+  void SetPerformanceReporting(bool enabled) {
+    performance_reporting_.store(enabled, std::memory_order_relaxed);
+  }
+  bool performance_reporting() const {
+    return performance_reporting_.load(std::memory_order_relaxed);
+  }
+  XnnpackWeightCacheStats SnapshotWeightCacheStats() const;
 
   int max_seq_len() const { return max_seq_len_; }
   int state_bank() const { return state_bank_; }
@@ -845,6 +906,16 @@ class SharedXnnpackState {
       cached_fused_component_stubs_;
   size_t look_up_hits_ ABSL_GUARDED_BY(mu_) = 0;
   size_t inserts_ ABSL_GUARDED_BY(mu_) = 0;
+  uint64_t disk_loaded_bytes_ ABSL_GUARDED_BY(mu_) = 0;
+  int64_t disk_load_us_ ABSL_GUARDED_BY(mu_) = 0;
+  bool disk_preloaded_ ABSL_GUARDED_BY(mu_) = false;
+  size_t disk_saved_entries_ ABSL_GUARDED_BY(mu_) = 0;
+  int64_t disk_save_us_ ABSL_GUARDED_BY(mu_) = 0;
+  int64_t disk_save_join_us_ ABSL_GUARDED_BY(mu_) = 0;
+  std::atomic<bool> performance_reporting_{false};
+  // Written by `disk_sync_thread_` without locking `mu_`.
+  std::atomic<int64_t> disk_sync_flush_us_{-1};
+  std::atomic<int> disk_sync_succeeded_{-1};
 
   // Backend-owned 64-byte aligned per-layer sequence state buffers.
   int max_seq_len_ = 0;
@@ -940,6 +1011,10 @@ class XnnpackRuntimeBackend
 
   absl::string_view Name() const override { return "xnnpack"; }
 
+  void SetPerformanceReporting(bool enabled) override {
+    state_->SetPerformanceReporting(enabled);
+  }
+
   void PreloadWeightCache() override { state_->PreloadWeightCache(); }
 
   bool HasPreloadedWeight(absl::string_view name) const override {
@@ -1003,13 +1078,19 @@ class XnnpackRuntimeBackend
           weight_session;
       int pass_threads = 1;
       pthreadpool_t pool = nullptr;
+      int64_t build_us = 0;
     };
+    const bool record_report = state_->performance_reporting();
+    const absl::Time batch_start =
+        record_report ? absl::Now() : absl::InfinitePast();
     std::vector<PreparedPass> prepared;
     prepared.reserve(specs.size());
     size_t shared_workspace_idx = 0;
     bool stub_missed = false;
     for (size_t i = 0; i < specs.size(); ++i) {
       const auto& spec = specs[i];
+      const absl::Time t_build =
+          record_report ? absl::Now() : absl::InfinitePast();
       auto weight_session =
           std::make_unique<xnnpack_internal::XnnpackCompileWeightSession>(
               state_.get(), &weights, spec.kv_only_prefix, /*use_stubs=*/true);
@@ -1049,6 +1130,9 @@ class XnnpackRuntimeBackend
           .weight_session = std::move(weight_session),
           .pass_threads = pass_threads,
           .pool = pool,
+          .build_us =
+              record_report ? absl::ToInt64Microseconds(absl::Now() - t_build)
+                            : 0,
       });
     }
     auto evict_reloadable = [&]() {
@@ -1076,6 +1160,8 @@ class XnnpackRuntimeBackend
     // workspace passes run concurrently on workers.
     std::vector<absl::StatusOr<XnnpackRunner>> runners(prepared.size());
     std::vector<size_t> value_counts(prepared.size(), 0);
+    std::vector<int64_t> create_us(record_report ? prepared.size() : 0, 0);
+    std::vector<int64_t> prepare_us(record_report ? prepared.size() : 0, 0);
     std::vector<size_t> shared_ws_indices;
     std::vector<size_t> private_ws_indices;
     for (size_t i = 0; i < prepared.size(); ++i) {
@@ -1092,6 +1178,8 @@ class XnnpackRuntimeBackend
     state_->SetRecordingPassOrder(false);
     state_->SetAllowCacheInserts(false);
     auto create_one = [&](size_t i) {
+      const absl::Time t_create =
+          record_report ? absl::Now() : absl::InfinitePast();
       absl::StatusOr<XnnpackRunner> runner =
           XnnpackRunner::Create(prepared[i].graph.output_handles);
       if (!runner.ok()) {
@@ -1110,14 +1198,22 @@ class XnnpackRuntimeBackend
         }
       }
       runner->SetWeightsCache(state_->weights_cache());
+      if (record_report) {
+        create_us[i] = absl::ToInt64Microseconds(absl::Now() - t_create);
+      }
       runners[i] = std::move(runner);
     };
     auto prepare_one = [&](size_t i, bool attach_shared_workspace) {
       if (!runners[i].ok()) return;
+      const absl::Time t_prepare =
+          record_report ? absl::Now() : absl::InfinitePast();
       if (attach_shared_workspace) {
         runners[i]->SetWorkspace(state_->workspace());
       }
       absl::Status prepare_status = runners[i]->PrepareRuntime();
+      if (record_report) {
+        prepare_us[i] = absl::ToInt64Microseconds(absl::Now() - t_prepare);
+      }
       if (!prepare_status.ok()) {
         runners[i] = std::move(prepare_status);
       }
@@ -1237,6 +1333,8 @@ class XnnpackRuntimeBackend
     }
     std::vector<std::unique_ptr<ForwardPass>> passes;
     passes.reserve(prepared.size());
+    const absl::Time t_finish =
+        record_report ? absl::Now() : absl::InfinitePast();
     for (size_t i = 0; i < prepared.size(); ++i) {
       if (prepared[i].weight_session != nullptr) {
         prepared[i].weight_session->Commit();
@@ -1251,11 +1349,35 @@ class XnnpackRuntimeBackend
       }
       xnnpack_internal::DetachCompiledGraphProducers(
           prepared[i].graph.output_handles);
-      passes.push_back(std::make_unique<Pass>(
-          std::move(prepared[i].layout), std::move(prepared[i].graph), state_,
-          *std::move(runners[i]), prepared[i].pass_threads));
     }
     state_->SaveWeightCacheIfNeeded();
+    const absl::Time batch_end =
+        record_report ? absl::Now() : absl::InfinitePast();
+    const int64_t finish_us =
+        record_report ? absl::ToInt64Microseconds(batch_end - t_finish) : 0;
+    const int64_t total_us =
+        record_report ? absl::ToInt64Microseconds(batch_end - batch_start) : 0;
+    for (size_t i = 0; i < prepared.size(); ++i) {
+      std::optional<xnnpack_internal::XnnpackCompileStats> stats;
+      if (record_report) {
+        stats = xnnpack_internal::XnnpackCompileStats{
+            .batch = true,
+            .used_stubs = true,
+            .retried_without_stubs = false,
+            .pass_threads = prepared[i].pass_threads,
+            .num_values = value_counts[i],
+            .build_us = prepared[i].build_us,
+            .prepack_us = 0,
+            .create_us = create_us[i],
+            .prepare_us = prepare_us[i],
+            .finish_us = finish_us,
+            .total_us = total_us,
+        };
+      }
+      passes.push_back(std::make_unique<Pass>(
+          std::move(prepared[i].layout), std::move(prepared[i].graph), state_,
+          *std::move(runners[i]), prepared[i].pass_threads, std::move(stats)));
+    }
     return passes;
   }
 
@@ -1300,7 +1422,8 @@ class XnnpackRuntimeBackend
       }
       return CompileOnce(config, weights, seq_len, cache_len,
                          last_token_logits_only, kv_only_prefix,
-                         /*use_stubs=*/false, &retry_without_stubs);
+                         /*use_stubs=*/false, &retry_without_stubs,
+                         /*retried_without_stubs=*/true);
     }
     return pass;
   }
@@ -1308,7 +1431,8 @@ class XnnpackRuntimeBackend
   absl::StatusOr<std::unique_ptr<ForwardPass>> CompileOnce(
       const Config& config, ::litert::tensor::examples::TensorMapping& weights,
       int seq_len, int cache_len, bool last_token_logits_only,
-      bool kv_only_prefix, bool use_stubs, bool* retry_without_stubs) {
+      bool kv_only_prefix, bool use_stubs, bool* retry_without_stubs,
+      bool retried_without_stubs = false) {
     *retry_without_stubs = false;
     const absl::Time t_start = absl::Now();
     state_->ClearCompilePassTracking();
@@ -1378,6 +1502,10 @@ class XnnpackRuntimeBackend
       state_->ReplaceCachedWarmFcWeightsWithSentinels(graph.output_handles,
                                                       graph.input_handles);
     }
+    const bool record_report = state_->performance_reporting();
+    xnnpack_internal::XnnpackPrepackStats prepack_stats;
+    xnnpack_internal::XnnpackPrepackStats* prepack_stats_ptr =
+        record_report ? &prepack_stats : nullptr;
     if (state_->CanStreamColdDiskCache()) {
       // Evict reloadable checkpoint weights (e.g. tied `token_embd.weight`
       // cached during runtime creation) before streaming prepack so each
@@ -1391,7 +1519,7 @@ class XnnpackRuntimeBackend
       LRT_TENSOR_RETURN_IF_ERROR(xnnpack_internal::PrepackGraphWeights(
           graph.output_handles, options_.num_threads, state_.get(),
           options_.low_memory, protected_name,
-          /*release_streamed_fc_sources=*/true));
+          /*release_streamed_fc_sources=*/true, prepack_stats_ptr));
       state_->RegisterSubgraphWeightAliases(
           graph.output_handles, /*skip_unmaterialized=*/options_.low_memory);
     } else {
@@ -1399,7 +1527,8 @@ class XnnpackRuntimeBackend
           graph.output_handles, /*skip_unmaterialized=*/options_.low_memory);
       LRT_TENSOR_RETURN_IF_ERROR(xnnpack_internal::PrepackGraphWeights(
           graph.output_handles, options_.num_threads, state_.get(),
-          options_.low_memory, protected_name));
+          options_.low_memory, protected_name,
+          /*release_streamed_fc_sources=*/false, prepack_stats_ptr));
     }
     const absl::Time t_prepacked = absl::Now();
     XnnpackBuildOptions build_options;
@@ -1470,6 +1599,8 @@ class XnnpackRuntimeBackend
     }
     xnnpack_internal::DetachCompiledGraphProducers(graph.output_handles);
     state_->SaveWeightCacheIfNeeded();
+    const size_t num_values = runner.graph().values().size();
+    const absl::Time t_done = absl::Now();
     if (std::getenv("LRT_INIT_TIMING") != nullptr) {
       const auto ms = [](absl::Time a, absl::Time b) {
         return absl::ToDoubleMilliseconds(b - a);
@@ -1479,23 +1610,50 @@ class XnnpackRuntimeBackend
                      << " prepack_ms=" << ms(t_built, t_prepacked)
                      << " create_ms=" << ms(t_prepacked, t_created)
                      << " prepare_ms=" << ms(t_created, t_prepared)
-                     << " finish_ms=" << ms(t_prepared, absl::Now());
+                     << " finish_ms=" << ms(t_prepared, t_done);
+    }
+    std::optional<xnnpack_internal::XnnpackCompileStats> compile_stats;
+    if (record_report) {
+      compile_stats = xnnpack_internal::XnnpackCompileStats{
+          .batch = false,
+          .used_stubs = use_stubs,
+          .retried_without_stubs = retried_without_stubs,
+          .pass_threads = pass_threads,
+          .num_values = num_values,
+          .build_us = absl::ToInt64Microseconds(t_built - t_start),
+          .prepack_us = absl::ToInt64Microseconds(t_prepacked - t_built),
+          .create_us = absl::ToInt64Microseconds(t_created - t_prepacked),
+          .prepare_us = absl::ToInt64Microseconds(t_prepared - t_created),
+          .finish_us = absl::ToInt64Microseconds(t_done - t_prepared),
+          .total_us = absl::ToInt64Microseconds(t_done - t_start),
+          .prepack = prepack_stats,
+      };
     }
     return std::make_unique<Pass>(std::move(layout), std::move(graph), state_,
-                                  std::move(runner), pass_threads);
+                                  std::move(runner), pass_threads,
+                                  std::move(compile_stats));
   }
   class Pass : public ForwardPass {
    public:
     Pass(DecoderLayout layout, ForwardGraph<XnnpackMixinTag> graph,
          std::shared_ptr<xnnpack_internal::SharedXnnpackState> state,
-         XnnpackRunner runner, int pass_threads = 1)
+         XnnpackRunner runner, int pass_threads = 1,
+         std::optional<xnnpack_internal::XnnpackCompileStats> compile_stats =
+             std::nullopt)
         : layout_(std::move(layout)),
           graph_(std::move(graph)),
           state_(std::move(state)),
           runner_(std::move(runner)),
           pass_threads_(pass_threads),
+          compile_stats_(std::move(compile_stats)),
           uniform_sliding_window_(layout_.UniformSlidingWindow()) {
       ReserveMasks();
+    }
+
+    std::string PerformanceReportJson() const override {
+      if (!compile_stats_.has_value()) return {};
+      return xnnpack_internal::FormatXnnpackPerformanceReportJson(
+          *compile_stats_, state_->SnapshotWeightCacheStats());
     }
 
     absl::StatusOr<ForwardOutputs> Run(const ForwardInputs& inputs) override {
@@ -1837,6 +1995,7 @@ class XnnpackRuntimeBackend
     std::shared_ptr<xnnpack_internal::SharedXnnpackState> state_;
     XnnpackRunner runner_;
     int pass_threads_ = 1;
+    std::optional<xnnpack_internal::XnnpackCompileStats> compile_stats_;
     int uniform_sliding_window_ = 0;
     bool has_reshaped_inputs_ = false;
     std::vector<float> zero_mask_;

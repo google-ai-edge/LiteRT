@@ -1499,6 +1499,9 @@ TextDecoderRuntime<T>::CreateInternal(
   LRT_TENSOR_RETURN_IF_ERROR(layout.Validate());
   std::vector<MemorySnapshot> memory_stages;
   memory_stages.push_back(runtime_internal::TakeMemorySnapshot("create_start"));
+  if (options.enable_performance_reporting) {
+    backend->SetPerformanceReporting(true);
+  }
   // Preload any persistent weight cache on disk before loading tensors so warm
   // starts can skip reading and re-quantizing checkpoint payload bytes.
   backend->PreloadWeightCache();
