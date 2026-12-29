@@ -100,9 +100,9 @@ LiteRT is designed for cross-platform deployment on a wide range of hardware.
 | Platform | CPU | GPU APIs | NPU / Hardware Accelerators |
 | :--- | :---: | :--- | :--- |
 | **🤖 Android** | ✅ | ✅ OpenCL <br>✅ OpenGL |✅ Broadcom, ✅ Google Tensor,<br> ✅ Intel ✅ MediaTek, ✅ [Qualcomm](https://github.com/google-ai-edge/LiteRT/blob/main/litert/vendors/qualcomm/README.md),<br> ✅ S.LSI |
-| **🍎 iOS** | ✅ | ✅ Metal | ANE\* |
+| **🍎 iOS** | ✅ | ✅ Metal | ANE |
 | **🐧 Linux** | ✅ | ✅ WebGPU | ✅ Broadcom,<br> ✅  Intel|
-| **🍎 macOS** | ✅ | ✅ WebGPU <br> ✅ Metal | ANE\* |
+| **🍎 macOS** | ✅ | ✅ WebGPU <br> ✅ Metal | ANE |
 | **💻 Windows** | ✅ | ✅ WebGPU | ✅  Intel |
 | **🌐 Web** | ✅ | ✅ WebGPU | WebNN\* |
 | **🧩 IoT** | ✅ | ✅ WebGPU |  Raspberry Pi\* |
