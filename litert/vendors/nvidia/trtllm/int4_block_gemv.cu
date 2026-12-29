@@ -28,6 +28,7 @@
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.cuh"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/moe_hidden_rotation.h"
+#include "litert/vendors/nvidia/trtllm/moe_stream_mailbox.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 
 namespace litert::nvidia::int4_block {
@@ -2258,10 +2259,14 @@ __global__ void __launch_bounds__(kMmaThreads)
   const int o0 = blockIdx.x * kMmaTile;
   const int valid = min(kMmaTile, shape.model_dim - o0);
   if (group.expert == kNoExpert) {
-    // The pair's partial is zero, as the pair's own block writes it.
-    float* dst =
-        partial + static_cast<size_t>(group.pairs[0]) * shape.model_dim + o0;
-    if (threadIdx.x < valid) dst[threadIdx.x] = 0.0f;
+    // Every pair in the group gets zero partial (covers both invalid experts
+    // and failed streamed pool loads without reading unpopulated weights).
+    if (threadIdx.x < valid) {
+      for (int r = 0; r < group.count; ++r) {
+        partial[static_cast<size_t>(group.pairs[r]) * shape.model_dim + o0 +
+                threadIdx.x] = 0.0f;
+      }
+    }
     return;
   }
   if (threadIdx.x < kMmaRows) {
@@ -3657,6 +3662,8 @@ struct StageHeader {
   // The row's routing from its logits (the logits launch).
   int32_t route_index[kMaxTopK];
   float route_weight[kMaxTopK];
+  // Dynamic pool streaming (§7): host pool slot for each stage slot to gather.
+  int32_t pool_slot_of[kLiteRtNvidiaMoeStageMaxSlots];
 };
 static_assert(std::is_standard_layout_v<StageHeader> &&
                   std::is_trivially_copyable_v<StageHeader>,
@@ -4080,6 +4087,385 @@ StagePieces LayoutStage(const LiteRtNvidiaMoeShape& shape,
   pieces.expert_major = arena.expert_major != 0 ? 1 : 0;
   *bytes = static_cast<size_t>(offset);
   return pieces;
+}
+
+// --- Dynamic storage-tier streaming kernels (§7) ----------------------------
+
+struct StreamedWorkspace {
+  MoeWorkspace base;
+  size_t wave_tile_experts = 0;      // i32 [max_tiles_128]
+  size_t wave_down = 0;              // bf16 [down_rows, model_dim]
+  size_t wave_hidden_row_scale = 0;  // f32 [down_rows]
+  size_t total = 0;
+};
+
+StreamedWorkspace LayoutStreamedWorkspace(const LiteRtNvidiaMoeShape& shape) {
+  StreamedWorkspace sw;
+  sw.base = LayoutWorkspace(shape);
+  sw.total = sw.base.total;
+  if (shape.rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
+    return sw;
+  }
+  const size_t pairs = static_cast<size_t>(shape.rows) * shape.top_k;
+  const size_t padded = static_cast<size_t>(MaxPaddedRows(shape));
+  const size_t max_tiles = padded / kGemmTile;
+  const size_t down_rows = shape.unique_rows != 0 ? pairs : padded;
+  auto take = [&sw](size_t bytes) {
+    const size_t at = sw.total;
+    sw.total += RoundUp256(bytes);
+    return at;
+  };
+  sw.wave_tile_experts = take(max_tiles * sizeof(int32_t));
+  sw.wave_down =
+      take(down_rows * static_cast<size_t>(shape.model_dim) * sizeof(uint16_t));
+  sw.wave_hidden_row_scale = take(down_rows * sizeof(float));
+  return sw;
+}
+
+struct PoolStagePieces {
+  StagePieces stage;
+  const uint8_t* pool_records;
+  uint64_t pool_slot_stride;
+  uint64_t piece_offsets[kStagePieces];
+  int32_t pool_slots;
+  int32_t unused;
+};
+
+// Plans a single row into the T0 device stage, then resolves any stage misses
+// against the T1 host pool / T2 storage session (§7). Pure T0 stage hits touch
+// neither host memory nor the mailbox; pure T1 pool hits record stat_bypassed
+// and ring no doorbell; misses list every pool-gathered expert (present or
+// missing) in mailbox->ids[], ring, and wait with the §6.3 bounded wait.
+__global__ void __launch_bounds__(kWarpSize)
+    MoePoolStagePlanRowKernel(const int32_t* indices,
+                              const float* per_expert_scale, int top_k,
+                              int experts, int stage_slots, int sticky,
+                              int pool_slots,
+                              const volatile int32_t* pool_slot,
+                              volatile LiteRtNvidiaMoePoolMailbox* mailbox,
+                              StageHeader* header) {
+  if (threadIdx.x != 0) return;
+  const uint64_t epoch = header->epoch + 1;
+  header->epoch = epoch;
+  uint64_t hits = header->hits;
+  uint64_t copies = header->copies;
+  uint64_t copy_mask = 0;
+  if (sticky == 0) {
+    for (int s = 0; s < stage_slots; ++s) header->tag[s] = 0;
+  }
+  for (int j = 0; j < top_k; ++j) {
+    const int expert = indices[j];
+    int slot = -1;
+    if (expert >= 0 && expert < experts) {
+      for (int s = 0; s < stage_slots; ++s) {
+        if (header->tag[s] == expert + 1) slot = s;
+      }
+    }
+    if (slot >= 0) header->age[slot] = epoch;
+    header->slot_of[j] = slot;
+  }
+  for (int j = 0; j < top_k; ++j) {
+    const int expert = indices[j];
+    if (expert < 0 || expert >= experts) continue;
+    int slot = header->slot_of[j];
+    if (slot < 0) {
+      for (int s = 0; s < stage_slots; ++s) {
+        if (header->tag[s] == expert + 1) slot = s;
+      }
+    }
+    if (slot >= 0) {
+      ++hits;
+    } else {
+      uint64_t least = ~0ULL;
+      for (int s = 0; s < stage_slots; ++s) {
+        if (header->age[s] != epoch && header->age[s] < least) {
+          least = header->age[s];
+          slot = s;
+        }
+      }
+      if (slot < 0) continue;
+      header->tag[slot] = expert + 1;
+      copy_mask |= 1ULL << slot;
+      ++copies;
+    }
+    header->age[slot] = epoch;
+    header->slot_of[j] = slot;
+    header->slot_scale[slot] = per_expert_scale[expert];
+  }
+
+  // Pure T0 stage hit: touch no host memory and no mailbox (§7).
+  if (copy_mask != 0ULL) {
+    int32_t need_ids[kMaxTopK];
+    uint32_t need_count = 0;
+    uint32_t missing_count = 0;
+    for (int s = 0; s < stage_slots; ++s) {
+      if (((copy_mask >> s) & 1ULL) == 0) continue;
+      const int32_t e = header->tag[s] - 1;
+      need_ids[need_count++] = e;
+      const int32_t ps = MoePoolLoadSlot(pool_slot, e);
+      if (ps < 0 || ps >= pool_slots) {
+        ++missing_count;
+      }
+    }
+    uint32_t err = kLiteRtNvidiaMoeStreamOk;
+    if (missing_count == 0u) {
+      // Check sticky errors before using pool bytes; bypass when healthy.
+      const uint32_t dev_stat =
+          MoeStreamLoadAcquireU32(&mailbox->device_status);
+      const uint32_t host_stat =
+          MoeStreamLoadAcquireU32(&mailbox->host_status);
+      if (dev_stat != 0u) {
+        err = MoeStreamStatusError(dev_stat);
+        if (err == 0u) err = kLiteRtNvidiaMoeStreamProtocol;
+      } else if (host_stat != 0u) {
+        err = kLiteRtNvidiaMoeStreamHostFailed;
+        MoePoolLatchDeviceError(mailbox, err, MoeStreamStatusSlot(host_stat));
+      } else {
+        MoePoolRecordBypass(mailbox);
+      }
+    } else {
+      err = MoePoolRingAndWait(mailbox, need_ids, need_count);
+    }
+    for (int s = 0; s < stage_slots; ++s) {
+      if (((copy_mask >> s) & 1ULL) == 0) continue;
+      const int32_t e = header->tag[s] - 1;
+      const int32_t ps = (err == kLiteRtNvidiaMoeStreamOk)
+                             ? MoePoolLoadSlot(pool_slot, e)
+                             : -1;
+      if (ps >= 0 && ps < pool_slots) {
+        header->pool_slot_of[s] = ps;
+      } else {
+        // Invariant I6: never fall back to slot 0; drop expert to contribute
+        // zeros and latch device_status.
+        copy_mask &= ~(1ULL << s);
+        header->tag[s] = 0;
+        header->pool_slot_of[s] = -1;
+        for (int j = 0; j < top_k; ++j) {
+          if (header->slot_of[j] == s) header->slot_of[j] = -1;
+        }
+        MoePoolLatchDeviceError(
+            mailbox,
+            err != kLiteRtNvidiaMoeStreamOk ? err
+                                            : kLiteRtNvidiaMoeStreamProtocol,
+            static_cast<uint32_t>(e));
+      }
+    }
+  }
+
+  header->copy_mask = copy_mask;
+  header->hits = hits;
+  header->copies = copies;
+}
+
+// Plans a verify wave of `count` (<= min(stage_slots, pool_slots)) MoeGroups
+// into T0 stage and resolves stage misses against T1 host pool / T2 storage.
+__global__ void __launch_bounds__(kWarpSize)
+    MoePoolStagePlanGroupsKernel(MoeGroup* groups, int count,
+                                 const float* per_expert_scale, int experts,
+                                 int stage_slots, int sticky, int pool_slots,
+                                 const volatile int32_t* pool_slot,
+                                 volatile LiteRtNvidiaMoePoolMailbox* mailbox,
+                                 StageHeader* header) {
+  __shared__ int32_t item_expert[kGroupMaxPairs];
+  __shared__ int32_t item_slot[kGroupMaxPairs];
+  const int lane = threadIdx.x;
+  for (int i = lane; i < count; i += kWarpSize) {
+    const MoeGroup g = groups[i];
+    item_expert[i] = (g.count > 0 && g.expert != kNoExpert)
+                         ? static_cast<int32_t>(g.expert)
+                         : -1;
+  }
+  __syncwarp();
+  StagePlanStep(item_expert, item_slot, count, per_expert_scale, experts,
+                stage_slots, sticky, header);
+  if (lane == 0) {
+    uint64_t copy_mask = header->copy_mask;
+    if (copy_mask != 0ULL) {
+      int32_t need_ids[kLiteRtNvidiaMoeStageMaxSlots];
+      uint32_t need_count = 0;
+      uint32_t missing_count = 0;
+      for (int s = 0; s < stage_slots; ++s) {
+        if (((copy_mask >> s) & 1ULL) == 0) continue;
+        const int32_t e = header->tag[s] - 1;
+        need_ids[need_count++] = e;
+        const int32_t ps = MoePoolLoadSlot(pool_slot, e);
+        if (ps < 0 || ps >= pool_slots) {
+          ++missing_count;
+        }
+      }
+      uint32_t err = kLiteRtNvidiaMoeStreamOk;
+      if (missing_count == 0u) {
+        const uint32_t dev_stat =
+            MoeStreamLoadAcquireU32(&mailbox->device_status);
+        const uint32_t host_stat =
+            MoeStreamLoadAcquireU32(&mailbox->host_status);
+        if (dev_stat != 0u) {
+          err = MoeStreamStatusError(dev_stat);
+          if (err == 0u) err = kLiteRtNvidiaMoeStreamProtocol;
+        } else if (host_stat != 0u) {
+          err = kLiteRtNvidiaMoeStreamHostFailed;
+          MoePoolLatchDeviceError(mailbox, err, MoeStreamStatusSlot(host_stat));
+        } else {
+          MoePoolRecordBypass(mailbox);
+        }
+      } else {
+        err = MoePoolRingAndWait(mailbox, need_ids, need_count);
+      }
+      for (int s = 0; s < stage_slots; ++s) {
+        if (((copy_mask >> s) & 1ULL) == 0) continue;
+        const int32_t e = header->tag[s] - 1;
+        const int32_t ps = (err == kLiteRtNvidiaMoeStreamOk)
+                               ? MoePoolLoadSlot(pool_slot, e)
+                               : -1;
+        if (ps >= 0 && ps < pool_slots) {
+          header->pool_slot_of[s] = ps;
+        } else {
+          copy_mask &= ~(1ULL << s);
+          header->tag[s] = 0;
+          header->pool_slot_of[s] = -1;
+          for (int i = 0; i < count; ++i) {
+            if (item_slot[i] == s) item_slot[i] = -1;
+          }
+          MoePoolLatchDeviceError(
+              mailbox,
+              err != kLiteRtNvidiaMoeStreamOk ? err
+                                              : kLiteRtNvidiaMoeStreamProtocol,
+              static_cast<uint32_t>(e));
+        }
+      }
+      header->copy_mask = copy_mask;
+    }
+  }
+  __syncwarp();
+  for (int i = lane; i < count; i += kWarpSize) {
+    if (item_expert[i] >= 0 && item_expert[i] < experts) {
+      const int32_t s = item_slot[i];
+      groups[i].expert =
+          s >= 0 ? static_cast<uint16_t>(s) : static_cast<uint16_t>(kNoExpert);
+    }
+  }
+}
+
+// Gathers each stage slot marked in `header->copy_mask` from its mapped host
+// pool slot `header->pool_slot_of[slot]` into the device stage buffer.
+__global__ void __launch_bounds__(kStageThreads)
+    MoePoolStageGatherKernel(PoolStagePieces pieces, uint8_t* buffer) {
+  const StageHeader* header = reinterpret_cast<const StageHeader*>(buffer);
+  const int slot = blockIdx.y;
+  if (((header->copy_mask >> slot) & 1ULL) == 0) return;
+  const int ps = header->pool_slot_of[slot];
+  if (ps < 0 || ps >= pieces.pool_slots) return;
+  const uint8_t* slot_base =
+      pieces.pool_records + static_cast<uint64_t>(ps) * pieces.pool_slot_stride;
+  uint4 words[kStageWordsPerThread];
+  uint8_t* targets[kStageWordsPerThread];
+#pragma unroll
+  for (int k = 0; k < kStageWordsPerThread; ++k) {
+    targets[k] = nullptr;
+    const uint32_t word =
+        blockIdx.x * kStageBlockWords + k * kStageThreads + threadIdx.x;
+    if (word >= pieces.stage.words) continue;
+    int p = 0;
+#pragma unroll
+    for (int i = 1; i < kStagePieces; ++i) {
+      if (pieces.stage.piece[i].expert_bytes != 0 &&
+          word >= pieces.stage.piece[i].first_word) {
+        p = i;
+      }
+    }
+    const StagePiece& piece = pieces.stage.piece[p];
+    const uint64_t at = static_cast<uint64_t>(word - piece.first_word) * 16;
+    const uint8_t* src = slot_base + pieces.piece_offsets[p] + at;
+    words[k] = *reinterpret_cast<const uint4*>(src);
+    targets[k] = buffer + piece.dest +
+                 static_cast<uint64_t>(slot) * piece.expert_bytes + at;
+  }
+#pragma unroll
+  for (int k = 0; k < kStageWordsPerThread; ++k) {
+    if (targets[k] != nullptr) *reinterpret_cast<uint4*>(targets[k]) = words[k];
+  }
+}
+
+// Plans one prefill wave covering experts [wave_start, wave_end) (at most
+// `pool_slots` experts): rings one doorbell if any active expert in the wave
+// is absent from T1 pool (listing every active expert in the wave so the host
+// never evicts one), bypasses if all are resident, and writes `pool_slot[e]`
+// into `wave_tile_experts[t]` for tiles in this wave and `-1` for tiles
+// outside the wave or failed (so blocks outside the wave return at entry).
+__global__ void __launch_bounds__(kMaxExperts)
+    MoePoolWavePlanKernel(const int32_t* tile_experts, int max_tiles,
+                          int wave_start, int wave_end, int pool_slots,
+                          const volatile int32_t* pool_slot,
+                          volatile LiteRtNvidiaMoePoolMailbox* mailbox,
+                          int32_t* wave_tile_experts) {
+  __shared__ uint8_t active_s[kMaxExperts];
+  __shared__ int32_t need_ids_s[kMaxExperts];
+  __shared__ uint32_t err_s;
+  const int tid = threadIdx.x;
+  active_s[tid] = 0;
+  __syncthreads();
+  for (int t = tid; t < max_tiles; t += kMaxExperts) {
+    const int e = tile_experts[t];
+    if (e >= wave_start && e < wave_end) {
+      active_s[e] = 1;
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    uint32_t need_count = 0;
+    uint32_t missing_count = 0;
+    for (int e = wave_start; e < wave_end; ++e) {
+      if (active_s[e] == 0) continue;
+      need_ids_s[need_count++] = e;
+      const int32_t ps = MoePoolLoadSlot(pool_slot, e);
+      if (ps < 0 || ps >= pool_slots) {
+        ++missing_count;
+      }
+    }
+    uint32_t err = kLiteRtNvidiaMoeStreamOk;
+    if (need_count > 0u) {
+      if (missing_count == 0u) {
+        const uint32_t dev_stat =
+            MoeStreamLoadAcquireU32(&mailbox->device_status);
+        const uint32_t host_stat =
+            MoeStreamLoadAcquireU32(&mailbox->host_status);
+        if (dev_stat != 0u) {
+          err = MoeStreamStatusError(dev_stat);
+          if (err == 0u) err = kLiteRtNvidiaMoeStreamProtocol;
+        } else if (host_stat != 0u) {
+          err = kLiteRtNvidiaMoeStreamHostFailed;
+          MoePoolLatchDeviceError(mailbox, err, MoeStreamStatusSlot(host_stat));
+        } else {
+          MoePoolRecordBypass(mailbox);
+        }
+      } else {
+        err = MoePoolRingAndWait(mailbox, need_ids_s, need_count);
+      }
+      if (err == kLiteRtNvidiaMoeStreamOk) {
+        for (uint32_t i = 0; i < need_count; ++i) {
+          const int32_t e = need_ids_s[i];
+          const int32_t ps = MoePoolLoadSlot(pool_slot, e);
+          if (ps < 0 || ps >= pool_slots) {
+            err = kLiteRtNvidiaMoeStreamProtocol;
+            MoePoolLatchDeviceError(mailbox, err, static_cast<uint32_t>(e));
+            break;
+          }
+        }
+      }
+    }
+    err_s = err;
+  }
+  __syncthreads();
+  const uint32_t err = err_s;
+  for (int t = tid; t < max_tiles; t += kMaxExperts) {
+    const int e = tile_experts[t];
+    if (err == kLiteRtNvidiaMoeStreamOk && e >= wave_start && e < wave_end) {
+      const int32_t ps = MoePoolLoadSlot(pool_slot, e);
+      wave_tile_experts[t] = (ps >= 0 && ps < pool_slots) ? ps : -1;
+    } else {
+      wave_tile_experts[t] = -1;
+    }
+  }
 }
 
 }  // namespace
@@ -4559,6 +4945,530 @@ extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStaged(
                          logits, logits_offset, logits_stride, renormalize,
                          select_bf16_prob, logits_fp32, per_expert_scale,
                          workspace, output, stream);
+}
+
+namespace {
+
+LiteRtNvidiaMoeArena PoolProbeArena(const LiteRtNvidiaMoePool& pool) {
+  LiteRtNvidiaMoeArena arena = {};
+  arena.gate = pool.pool_records + pool.piece_offsets[0];
+  arena.up = pool.pool_records + pool.piece_offsets[1];
+  arena.down = pool.pool_records + pool.piece_offsets[2];
+  arena.gate_scales = pool.pool_records + pool.piece_offsets[3];
+  arena.up_scales = pool.pool_records + pool.piece_offsets[4];
+  arena.down_scales = pool.pool_records + pool.piece_offsets[5];
+  if (pool.compact_scales != 0) {
+    arena.gate_scale_max = pool.pool_records + pool.piece_offsets[6];
+    arena.up_scale_max = pool.pool_records + pool.piece_offsets[7];
+    arena.down_scale_max = pool.pool_records + pool.piece_offsets[8];
+  }
+  arena.compact_scales = pool.compact_scales;
+  arena.expert_major = 1;
+  arena.group_rows = pool.group_rows;
+  arena.host_memory = 1;
+  arena.hidden_rot_q2 = pool.hidden_rot_q2;
+  arena.hidden_rot_q1 = pool.hidden_rot_q1;
+  arena.hidden_rot_d = pool.hidden_rot_d;
+  arena.weight_bits = pool.weight_bits == 0 ? 4 : pool.weight_bits;
+  arena.centered = pool.centered;
+  return arena;
+}
+
+cudaError_t LaunchMoeStreamed(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoePool* pool,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const int32_t* top_indices, const float* top_weights, const void* logits,
+    int32_t logits_offset, int32_t logits_stride, int renormalize,
+    int select_bf16_prob, int logits_fp32, const float* per_expert_scale,
+    void* workspace, void* output, cudaStream_t stream) {
+  using namespace litert::nvidia::int4_block;
+  if (!LiteRtNvidiaMoeStreamedSupports(shape, pool, stage) ||
+      activation == nullptr || per_expert_scale == nullptr ||
+      workspace == nullptr || output == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  if (logits == nullptr) {
+    if (top_indices == nullptr || top_weights == nullptr) {
+      return cudaErrorInvalidValue;
+    }
+  } else if (logits_offset < 0 || logits_stride < shape->experts ||
+             logits_offset > logits_stride - shape->experts) {
+    return cudaErrorInvalidValue;
+  }
+
+  auto* const mb = static_cast<volatile LiteRtNvidiaMoePoolMailbox*>(
+      pool->mailbox);
+  const LiteRtNvidiaMoeArena probe_arena = PoolProbeArena(*pool);
+  char* const ws_bytes = static_cast<char*>(workspace);
+
+  if (shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
+    size_t stage_bytes = 0;
+    StagePieces stage_pieces =
+        LayoutStage(*shape, probe_arena, stage->slots, &stage_bytes);
+    if (stage_bytes == 0) return cudaErrorInvalidValue;
+
+    PoolStagePieces pool_pieces = {};
+    pool_pieces.stage = stage_pieces;
+    pool_pieces.pool_records = pool->pool_records;
+    pool_pieces.pool_slot_stride = pool->pool_slot_stride;
+    for (int p = 0; p < kStagePieces; ++p) {
+      pool_pieces.piece_offsets[p] = pool->piece_offsets[p];
+    }
+    pool_pieces.pool_slots = pool->pool_slots;
+
+    char* const buffer = static_cast<char*>(stage->buffer);
+    auto* const header = reinterpret_cast<StageHeader*>(buffer);
+    const auto* const slot_of = reinterpret_cast<const int32_t*>(
+        buffer + offsetof(StageHeader, slot_of));
+    const auto* const slot_scale = reinterpret_cast<const float*>(
+        buffer + offsetof(StageHeader, slot_scale));
+    auto* const route_index = reinterpret_cast<int32_t*>(
+        buffer + offsetof(StageHeader, route_index));
+    auto* const route_weight = reinterpret_cast<float*>(
+        buffer + offsetof(StageHeader, route_weight));
+
+    LiteRtNvidiaMoeArena view = {};
+    const auto piece_at = [&](int p) {
+      return stage_pieces.piece[p].expert_bytes != 0
+                 ? static_cast<const void*>(buffer + stage_pieces.piece[p].dest)
+                 : nullptr;
+    };
+    view.gate = static_cast<const uint8_t*>(piece_at(0));
+    view.up = static_cast<const uint8_t*>(piece_at(1));
+    view.down = static_cast<const uint8_t*>(piece_at(2));
+    view.gate_scales = piece_at(3);
+    view.up_scales = piece_at(4);
+    view.down_scales = piece_at(5);
+    view.gate_scale_max = piece_at(6);
+    view.up_scale_max = piece_at(7);
+    view.down_scale_max = piece_at(8);
+    view.compact_scales = probe_arena.compact_scales;
+    view.expert_major = 1;
+    view.hidden_rot_q2 = pool->hidden_rot_q2;
+    view.hidden_rot_q1 = pool->hidden_rot_q1;
+    view.hidden_rot_d = pool->hidden_rot_d;
+    view.weight_bits = probe_arena.weight_bits;
+    view.centered = probe_arena.centered;
+
+    const dim3 gather_grid(
+        (stage_pieces.words + kStageBlockWords - 1) / kStageBlockWords,
+        stage->slots);
+
+    // Verify (2..8 rows) with group_rows enabled: runs the exact grouped MMA
+    // kernels over the stage in waves of at most min(stage->slots, pool_slots)
+    // unique experts so output matches resident device MoePlugin bit-for-bit.
+    if (GroupsRows(*shape, probe_arena)) {
+      const MoeWorkspace w = LayoutWorkspace(*shape);
+      auto* route_indices = reinterpret_cast<int32_t*>(ws_bytes + w.top_indices);
+      auto* route_weights = reinterpret_cast<float*>(ws_bytes + w.top_weights);
+      auto* groups = reinterpret_cast<MoeGroup*>(ws_bytes + w.logits);
+      auto* hidden_hi = reinterpret_cast<__nv_bfloat16*>(ws_bytes + w.hidden);
+      const int pairs = shape->rows * shape->top_k;
+      __nv_bfloat16* hidden_lo =
+          hidden_hi + static_cast<size_t>(pairs) * shape->hidden_dim;
+      auto* partial = reinterpret_cast<float*>(ws_bytes + w.partial);
+      const auto* typed_act = static_cast<const __nv_bfloat16*>(activation);
+      auto* typed_out = static_cast<__nv_bfloat16*>(output);
+
+      const int effective_stride =
+          logits_stride > 0 ? logits_stride : shape->experts;
+      const int32_t* eff_indices =
+          logits != nullptr ? route_indices : top_indices;
+      const float* eff_weights =
+          logits != nullptr ? route_weights : top_weights;
+
+      LaunchRouteGroupKernel(
+          /*prologue_blocks=*/1, logits, logits_fp32, renormalize,
+          logits_offset, effective_stride, select_bf16_prob, route_indices,
+          route_weights, eff_indices, typed_act, /*norm_scale=*/nullptr, 0.0f,
+          *shape, groups, /*hi=*/nullptr, /*lo=*/nullptr, /*factors=*/nullptr,
+          MoeDecodeOptEnabled() ? 1 : 0, stream);
+      cudaError_t status = cudaPeekAtLastError();
+      if (status != cudaSuccess) return status;
+
+      LiteRtNvidiaMoeShape view_shape = *shape;
+      view_shape.experts = stage->slots;
+      const int hidden_mma_tiles = (shape->hidden_dim + kMmaTile - 1) / kMmaTile;
+      const int model_mma_tiles = (shape->model_dim + kMmaTile - 1) / kMmaTile;
+      const int step = std::min(stage->slots, pool->pool_slots);
+      for (int g0 = 0; g0 < pairs; g0 += step) {
+        const int n = std::min(step, pairs - g0);
+        MoePoolStagePlanGroupsKernel<<<1, kWarpSize, 0, stream>>>(
+            groups + g0, n, per_expert_scale, shape->experts, stage->slots,
+            stage->sticky, pool->pool_slots, pool->pool_slot, mb, header);
+        MoePoolStageGatherKernel<<<gather_grid, kStageThreads, 0, stream>>>(
+            pool_pieces, static_cast<uint8_t*>(stage->buffer));
+        const dim3 hidden_mma_grid(hidden_mma_tiles, n);
+        const dim3 down_mma_grid(model_mma_tiles, n);
+        MoeHiddenGroupedKernel<false>
+            <<<hidden_mma_grid, kMmaThreads, 0, stream>>>(
+                typed_act, groups + g0, nullptr, nullptr, nullptr, view,
+                view_shape, hidden_hi, hidden_lo);
+        MoeDownGroupedKernel<4><<<down_mma_grid, kMmaThreads, 0, stream>>>(
+            hidden_hi, hidden_lo, groups + g0, eff_weights, slot_scale, view,
+            view_shape, partial);
+        status = cudaPeekAtLastError();
+        if (status != cudaSuccess) return status;
+      }
+      constexpr int kCombineThreads = 256;
+      MoeCombineKernel<<<dim3((shape->model_dim + kCombineThreads - 1) /
+                                  kCombineThreads,
+                              shape->rows),
+                         kCombineThreads, 0, stream>>>(
+          partial, shape->top_k, shape->model_dim, typed_out);
+      return cudaPeekAtLastError();
+    }
+
+    // Decode (rows == 1) or non-grouped verify: row-by-row over the stage.
+    LiteRtNvidiaMoeShape row_shape = *shape;
+    row_shape.rows = 1;
+    row_shape.experts = stage->slots;
+    if (LayoutWorkspace(row_shape).total > LayoutWorkspace(*shape).total) {
+      return cudaErrorInvalidValue;
+    }
+    const size_t row_bytes =
+        static_cast<size_t>(shape->model_dim) * sizeof(uint16_t);
+    for (int r = 0; r < shape->rows; ++r) {
+      const int32_t* indices = nullptr;
+      const float* weights = nullptr;
+      if (logits != nullptr) {
+        const size_t first = static_cast<size_t>(r) * logits_stride;
+        const void* row_logits =
+            logits_fp32 != 0
+                ? static_cast<const void*>(static_cast<const float*>(logits) +
+                                           first)
+                : static_cast<const void*>(
+                      static_cast<const uint16_t*>(logits) + first);
+        LaunchRouteSelectKernel(row_logits, logits_fp32, /*rows=*/1,
+                                shape->experts, shape->top_k, renormalize,
+                                logits_offset, logits_stride, select_bf16_prob,
+                                route_index, route_weight, stream);
+        indices = route_index;
+        weights = route_weight;
+      } else {
+        indices = top_indices + static_cast<size_t>(r) * shape->top_k;
+        weights = top_weights + static_cast<size_t>(r) * shape->top_k;
+      }
+      MoePoolStagePlanRowKernel<<<1, kWarpSize, 0, stream>>>(
+          indices, per_expert_scale, shape->top_k, shape->experts, stage->slots,
+          stage->sticky, pool->pool_slots, pool->pool_slot, mb, header);
+      MoePoolStageGatherKernel<<<gather_grid, kStageThreads, 0, stream>>>(
+          pool_pieces, static_cast<uint8_t*>(stage->buffer));
+      cudaError_t status = cudaPeekAtLastError();
+      if (status != cudaSuccess) return status;
+      status = LaunchMoeChecked(
+          &row_shape, &view,
+          static_cast<const char*>(activation) + r * row_bytes, slot_of,
+          weights, slot_scale, /*norm_scale=*/nullptr, 0.0f, workspace,
+          static_cast<char*>(output) + r * row_bytes, stream);
+      if (status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+  }
+
+  // Prefill (rows > 8): waves of at most `pool->pool_slots` experts per wave;
+  // blocks outside the wave return at entry (wave_tile_experts[t] == -1).
+  const StreamedWorkspace sw = LayoutStreamedWorkspace(*shape);
+  const MoeWorkspace& w = sw.base;
+  auto* route_indices = reinterpret_cast<int32_t*>(ws_bytes + w.top_indices);
+  auto* route_weights = reinterpret_cast<float*>(ws_bytes + w.top_weights);
+  const int32_t* eff_indices = top_indices;
+  const float* eff_weights = top_weights;
+  if (logits != nullptr) {
+    cudaError_t status = LaunchRouteKernel(
+        logits, logits_fp32, shape->rows, shape->experts, shape->top_k,
+        renormalize, logits_offset, logits_stride, select_bf16_prob,
+        route_indices, route_weights, stream);
+    if (status != cudaSuccess) return status;
+    eff_indices = route_indices;
+    eff_weights = route_weights;
+  }
+
+  const int pairs = shape->rows * shape->top_k;
+  const PrefillPlan prefill = PlanPrefill(*shape, probe_arena);
+  const int tile_shift = prefill.tile_shift;
+  const int tile_rows = 1 << tile_shift;
+  const int max_tiles = prefill.max_tiles;
+  const int padded = max_tiles * tile_rows;
+  int32_t* counts = reinterpret_cast<int32_t*>(ws_bytes + w.counts);
+  int32_t* offsets = reinterpret_cast<int32_t*>(ws_bytes + w.offsets);
+  int32_t* cursors = reinterpret_cast<int32_t*>(ws_bytes + w.cursors);
+  int32_t* grouped = reinterpret_cast<int32_t*>(ws_bytes + w.grouped);
+  int32_t* tile_offsets = reinterpret_cast<int32_t*>(ws_bytes + w.tile_offsets);
+  int32_t* tile_experts = reinterpret_cast<int32_t*>(ws_bytes + w.tile_experts);
+  int32_t* row_source = reinterpret_cast<int32_t*>(ws_bytes + w.row_source);
+  int32_t* row_self = reinterpret_cast<int32_t*>(ws_bytes + w.row_self);
+  int32_t* pair_row = reinterpret_cast<int32_t*>(ws_bytes + w.pair_row);
+  float* x_row_scale = reinterpret_cast<float*>(ws_bytes + w.row_scale);
+  void* scaled_x = ws_bytes + w.scaled_x;
+  auto* gemm_hidden =
+      reinterpret_cast<__nv_bfloat16*>(ws_bytes + w.gemm_hidden);
+  void* scaled_hidden = ws_bytes + w.scaled_hidden;
+  int32_t* wave_tile_experts =
+      reinterpret_cast<int32_t*>(ws_bytes + sw.wave_tile_experts);
+  auto* wave_down =
+      reinterpret_cast<__nv_bfloat16*>(ws_bytes + sw.wave_down);
+  float* hidden_row_scale =
+      reinterpret_cast<float*>(ws_bytes + sw.wave_hidden_row_scale);
+
+  const bool unique_rows = shape->unique_rows != 0;
+  cudaError_t status = cudaSuccess;
+  if (prefill.fused_route) {
+    MoeRouteTileKernel<<<1, kMaxExperts, 0, stream>>>(
+        eff_indices, pairs, shape->experts, shape->top_k, max_tiles, tile_shift,
+        unique_rows ? 1 : 0, tile_experts, row_source, row_self, pair_row);
+  } else {
+    status =
+        cudaMemsetAsync(counts, 0, shape->experts * sizeof(int32_t), stream);
+    if (status != cudaSuccess) return status;
+    constexpr int kRouteThreads = 256;
+    const int route_blocks = (pairs + kRouteThreads - 1) / kRouteThreads;
+    MoeCountKernel<<<route_blocks, kRouteThreads, 0, stream>>>(
+        eff_indices, pairs, shape->experts, counts);
+    MoeScanKernel<<<1, kMaxExperts, 0, stream>>>(counts, shape->experts,
+                                                 offsets, cursors);
+    MoeFillKernel<<<route_blocks, kRouteThreads, 0, stream>>>(
+        eff_indices, pairs, shape->experts, cursors, grouped);
+    MoeTileScanKernel<<<1, kMaxExperts, 0, stream>>>(counts, shape->experts,
+                                                     tile_shift, tile_offsets);
+    MoeTileFillKernel<<<shape->experts + 1, tile_rows, 0, stream>>>(
+        counts, offsets, grouped, tile_offsets, shape->experts, shape->top_k,
+        max_tiles, tile_shift, unique_rows ? 1 : 0, tile_experts, row_source,
+        row_self, pair_row);
+  }
+  status = cudaPeekAtLastError();
+  if (status != cudaSuccess) return status;
+
+  // Zero gemm_hidden and wave_down once so non-wave rows stay finite and
+  // failed/missing experts contribute exact zeros (Invariant I6).
+  const size_t down_rows =
+      static_cast<size_t>(unique_rows ? pairs : padded);
+  status = cudaMemsetAsync(
+      gemm_hidden, 0,
+      down_rows * static_cast<size_t>(shape->hidden_dim) * sizeof(uint16_t),
+      stream);
+  if (status != cudaSuccess) return status;
+  status = cudaMemsetAsync(
+      wave_down, 0,
+      down_rows * static_cast<size_t>(shape->model_dim) * sizeof(uint16_t),
+      stream);
+  if (status != cudaSuccess) return status;
+
+  // Scale input activations once; kept intact across all waves.
+  status = unique_rows
+               ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                     activation, shape->rows, shape->model_dim, nullptr, 0.0f,
+                     1.0f, x_row_scale, scaled_x, stream)
+               : LiteRtNvidiaLaunchGemmScaleRowsNormed(
+                     activation, row_source, padded, shape->model_dim, nullptr,
+                     0.0f, 1.0f, x_row_scale, scaled_x, stream);
+  if (status != cudaSuccess) return status;
+
+  const uint64_t model_row_bytes = static_cast<uint64_t>(shape->model_dim) / 2;
+  const uint64_t model_scales = static_cast<uint64_t>(shape->model_dim) / kBlock;
+  const uint64_t hidden_row_bytes =
+      static_cast<uint64_t>(shape->hidden_dim) / 2;
+  const uint64_t hidden_scales =
+      static_cast<uint64_t>(shape->hidden_dim) / kBlock;
+  const uint64_t scale_expert_stride =
+      pool->compact_scales != 0 ? pool->pool_slot_stride
+                                : pool->pool_slot_stride / 2;
+  const uint64_t max_expert_stride = pool->pool_slot_stride / 2;
+
+  const LiteRtNvidiaGroupedGemmWeights gate_up = {
+      probe_arena.gate,
+      probe_arena.up,
+      probe_arena.gate_scales,
+      probe_arena.up_scales,
+      model_row_bytes,
+      model_scales,
+      pool->pool_slot_stride,
+      scale_expert_stride,
+      wave_tile_experts,
+      probe_arena.gate_scale_max,
+      probe_arena.up_scale_max,
+      /*max_channel_stride=*/1,
+      max_expert_stride,
+      pool->compact_scales,
+      row_source,
+      /*host_memory=*/1,
+      unique_rows ? 1 : 0,
+      unique_rows ? row_self : nullptr,
+      tile_rows,
+      /*weight_bits=*/4,
+      /*centered=*/0,
+      shape->gate_softcap,
+      shape->up_softcap};
+  const LiteRtNvidiaGemmShape gate_shape = {padded, shape->model_dim,
+                                            shape->hidden_dim, shape->gate, 32};
+
+  const LiteRtNvidiaGroupedGemmWeights down_weights = {
+      probe_arena.down,
+      nullptr,
+      probe_arena.down_scales,
+      nullptr,
+      hidden_row_bytes,
+      hidden_scales,
+      pool->pool_slot_stride,
+      scale_expert_stride,
+      wave_tile_experts,
+      probe_arena.down_scale_max,
+      nullptr,
+      /*max_channel_stride=*/1,
+      max_expert_stride,
+      pool->compact_scales,
+      unique_rows ? row_self : row_source,
+      /*host_memory=*/1,
+      unique_rows ? 1 : 0,
+      unique_rows ? row_self : nullptr,
+      tile_rows,
+      /*weight_bits=*/4,
+      /*centered=*/0};
+  const LiteRtNvidiaGemmShape down_shape = {
+      padded, shape->hidden_dim, shape->model_dim, kLiteRtNvidiaGemmGateNone,
+      32};
+
+  for (int wave_start = 0; wave_start < shape->experts;
+       wave_start += pool->pool_slots) {
+    const int wave_end = std::min(shape->experts, wave_start + pool->pool_slots);
+    MoePoolWavePlanKernel<<<1, kMaxExperts, 0, stream>>>(
+        tile_experts, max_tiles, wave_start, wave_end, pool->pool_slots,
+        pool->pool_slot, mb, wave_tile_experts);
+    status = cudaPeekAtLastError();
+    if (status != cudaSuccess) return status;
+
+    status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+        &gate_shape, &gate_up, scaled_x, x_row_scale, gemm_hidden, stream);
+    if (status != cudaSuccess) return status;
+
+    bool hidden_scaled = false;
+    if (unique_rows && pool->hidden_rot_q2 != nullptr &&
+        pool->hidden_rot_q1 != nullptr && MoeRotationScaleFusedEnabled()) {
+      status = LiteRtNvidiaLaunchMoeHiddenRotationScaled(
+          gemm_hidden, pairs, shape->hidden_dim, pool->hidden_rot_d,
+          pool->hidden_rot_q2, pool->hidden_rot_q1, hidden_row_scale,
+          scaled_hidden, stream);
+      if (status == cudaSuccess) {
+        hidden_scaled = true;
+      } else if (status != cudaErrorNotSupported) {
+        return status;
+      }
+    }
+    if (!hidden_scaled) {
+      if (pool->hidden_rot_q2 != nullptr) {
+        status = LiteRtNvidiaLaunchMoeHiddenRotation(
+            gemm_hidden, kLiteRtNvidiaMoeHiddenBf16,
+            unique_rows ? pairs : padded, shape->hidden_dim, pool->hidden_rot_d,
+            pool->hidden_rot_q2, pool->hidden_rot_q1, stream);
+        if (status != cudaSuccess) return status;
+      }
+      status = unique_rows
+                   ? LiteRtNvidiaLaunchGemmScaleSourceRowsNormed(
+                         gemm_hidden, pairs, shape->hidden_dim, nullptr, 0.0f,
+                         1.0f, hidden_row_scale, scaled_hidden, stream)
+                   : LiteRtNvidiaLaunchGemmScaleRows(
+                         gemm_hidden, row_self, padded, shape->hidden_dim,
+                         hidden_row_scale, scaled_hidden, stream);
+      if (status != cudaSuccess) return status;
+    }
+
+    status = LiteRtNvidiaLaunchBf16Int4GroupedGemm(
+        &down_shape, &down_weights, scaled_hidden, hidden_row_scale, wave_down,
+        stream);
+    if (status != cudaSuccess) return status;
+  }
+
+  auto* typed_output = static_cast<__nv_bfloat16*>(output);
+  if (VectorCombines(wave_down, typed_output)) {
+    MoeGatherCombineVecKernel<<<shape->rows, kCombineVecThreads, 0, stream>>>(
+        wave_down, pair_row, eff_indices, eff_weights, per_expert_scale,
+        shape->top_k, shape->experts, shape->model_dim, typed_output);
+    return cudaPeekAtLastError();
+  }
+  constexpr int kCombineThreads = 256;
+  MoeGatherCombineKernel<<<dim3((shape->model_dim + kCombineThreads - 1) /
+                                    kCombineThreads,
+                                shape->rows),
+                           kCombineThreads, 0, stream>>>(
+      wave_down, pair_row, eff_indices, eff_weights, per_expert_scale,
+      shape->top_k, shape->experts, shape->model_dim, typed_output);
+  return cudaPeekAtLastError();
+}
+
+}  // namespace
+
+extern "C" bool LiteRtNvidiaMoeStreamedSupports(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoePool* pool,
+    const LiteRtNvidiaMoeStage* stage) {
+  using namespace litert::nvidia::int4_block;
+  if (!LiteRtNvidiaMoeSupports(shape) || pool == nullptr ||
+      pool->mailbox == nullptr || pool->pool_slot == nullptr ||
+      pool->pool_records == nullptr || pool->pool_slots < shape->top_k ||
+      pool->pool_slots > shape->experts || pool->pool_slot_stride < 4096 ||
+      (pool->pool_slot_stride % 16) != 0 ||
+      (reinterpret_cast<uintptr_t>(pool->pool_records) % 16) != 0 ||
+      (pool->weight_bits != 0 && pool->weight_bits != 4) ||
+      pool->centered != 0) {
+    return false;
+  }
+  const int piece_count = pool->compact_scales != 0 ? 9 : 6;
+  for (int p = 0; p < piece_count; ++p) {
+    if ((pool->piece_offsets[p] % 16) != 0 ||
+        pool->piece_offsets[p] >= pool->pool_slot_stride) {
+      return false;
+    }
+  }
+  if ((pool->hidden_rot_q1 != nullptr && pool->hidden_rot_q2 == nullptr) ||
+      (pool->hidden_rot_q2 != nullptr &&
+       !LiteRtNvidiaMoeHiddenRotationSupports(shape->hidden_dim,
+                                              pool->hidden_rot_d))) {
+    return false;
+  }
+  if (shape->rows <= kLiteRtNvidiaInt4BlockGemvMaxRows) {
+    if (stage == nullptr || stage->buffer == nullptr ||
+        (reinterpret_cast<uintptr_t>(stage->buffer) % 256) != 0) {
+      return false;
+    }
+    const LiteRtNvidiaMoeArena probe_arena = PoolProbeArena(*pool);
+    if (LiteRtNvidiaMoeStageBytes(shape, &probe_arena, stage->slots) == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+extern "C" size_t LiteRtNvidiaMoeStreamedWorkspaceBytes(
+    const LiteRtNvidiaMoeShape* shape) {
+  if (!LiteRtNvidiaMoeSupports(shape)) return 0;
+  return litert::nvidia::int4_block::LayoutStreamedWorkspace(*shape).total;
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockStreamed(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoePool* pool,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const int32_t* top_indices, const float* top_weights,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream) {
+  if (top_indices == nullptr || top_weights == nullptr) {
+    return cudaErrorInvalidValue;
+  }
+  return LaunchMoeStreamed(shape, pool, stage, activation, top_indices,
+                           top_weights, /*logits=*/nullptr, 0, 0, 0, 0, 0,
+                           per_expert_scale, workspace, output, stream);
+}
+
+extern "C" cudaError_t LiteRtNvidiaLaunchMoeInt4BlockLogitsStreamed(
+    const LiteRtNvidiaMoeShape* shape, const LiteRtNvidiaMoePool* pool,
+    const LiteRtNvidiaMoeStage* stage, const void* activation,
+    const void* logits, int32_t logits_offset, int32_t logits_stride,
+    int renormalize, int select_bf16_prob, int logits_fp32,
+    const float* per_expert_scale, void* workspace, void* output,
+    cudaStream_t stream) {
+  if (logits == nullptr) return cudaErrorInvalidValue;
+  return LaunchMoeStreamed(shape, pool, stage, activation, nullptr, nullptr,
+                           logits, logits_offset, logits_stride, renormalize,
+                           select_bf16_prob, logits_fp32, per_expert_scale,
+                           workspace, output, stream);
 }
 
 extern "C" cudaError_t LiteRtNvidiaMoeStageCounters(

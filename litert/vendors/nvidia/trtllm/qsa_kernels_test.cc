@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -6925,6 +6926,288 @@ TEST(QsaAttentionTest, TiledSkipsUnseenChunksBitForBit) {
       EXPECT_NE(std::memcmp(on1.data(), on2.data(), out_bytes), 0);
     }
     cudaStreamDestroy(stream);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The order of the tiles of a tensor-core launch
+// ---------------------------------------------------------------------------
+
+// The bytes a launch leaves in its output and its workspace, each overwritten
+// with a known byte before the launch.
+struct TileLaunch {
+  std::vector<uint8_t> out;
+  std::vector<uint8_t> workspace;
+};
+
+constexpr int kOutPoison = 0xff;
+constexpr int kWorkspacePoison = 0xa5;
+
+// RunAttention from an overwritten output and workspace.
+TileLaunch RunTileLaunch(const AttentionCase& c,
+                         const LiteRtNvidiaQsaRows* rows) {
+  const auto& s = c.shape;
+  LiteRtNvidiaQsaAttentionParams params = {};
+  params.rows = s.rows;
+  params.q_heads = s.q_heads;
+  params.kv_heads = s.kv_heads;
+  params.head_dim = s.head_dim;
+  params.cache_len = s.cache_len;
+  params.block_topk = s.block_topk;
+  params.q_type = c.q_type;
+  params.cache_type = c.cache_type;
+  params.value_columns = s.value_columns ? 1 : 0;
+  params.mask_type = rows != nullptr ? kLiteRtNvidiaQsaMaskRows
+                     : c.bool_mask   ? kLiteRtNvidiaQsaMaskBool
+                                     : kLiteRtNvidiaQsaMaskFloat;
+  params.scale = s.scale;
+  params.k_scale = c.k_scale;
+  params.v_scale = c.v_scale;
+  params.int8_tiled = c.int8_tiled;
+  EXPECT_TRUE(LiteRtNvidiaQsaAttentionSupports(&params));
+  const Typed q = AsType(c.q, c.q_type);
+  const Typed k = AsCache(c.k, c.cache_type, c.k_scale);
+  const Typed v = AsCache(c.v, c.cache_type, c.v_scale);
+  Device q_d = Upload(q.bytes), k_d = Upload(k.bytes), v_d = Upload(v.bytes);
+  Device topk_d = Upload(c.topk);
+  Device mask_d = rows != nullptr ? Allocate(4) : c.mask.Upload(c.bool_mask);
+  const size_t width = c.q_type == kLiteRtNvidiaQsaFloat32 ? 4 : 2;
+  const size_t out_bytes =
+      static_cast<size_t>(s.rows) * s.q_heads * s.head_dim * width;
+  Device out_d = Allocate(out_bytes);
+  const size_t work_bytes = LiteRtNvidiaQsaAttentionWorkspaceBytes(&params);
+  Device work_d = work_bytes != 0 ? Allocate(work_bytes) : nullptr;
+  EXPECT_EQ(cudaMemset(out_d.get(), kOutPoison, out_bytes), cudaSuccess);
+  if (work_bytes != 0) {
+    EXPECT_EQ(cudaMemset(work_d.get(), kWorkspacePoison, work_bytes),
+              cudaSuccess);
+  }
+  EXPECT_EQ(LiteRtNvidiaLaunchQsaAttention(
+                &params, q_d.get(), k_d.get(), v_d.get(),
+                static_cast<const int32_t*>(topk_d.get()), mask_d.get(), rows,
+                out_d.get(), work_d.get(), nullptr),
+            cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  TileLaunch launch;
+  launch.out = Download<uint8_t>(out_d, out_bytes);
+  if (work_bytes != 0) {
+    launch.workspace = Download<uint8_t>(work_d, work_bytes);
+  }
+  return launch;
+}
+
+// A launch of the tensor-core kernel: row r is at position pos0 + r and sees
+// the keys up to its own, the rows from `valid` on see nothing, and every row
+// selects blocks at random among the complete ones before it.
+struct TileConfig {
+  const char* name;
+  int32_t rows;
+  int32_t q_heads;
+  int32_t kv_heads;
+  int32_t head_dim;
+  int32_t cache_len;
+  int32_t block_topk;
+  int32_t q_type;
+  int32_t cache_type;
+  int32_t int8_tiled;
+  int32_t pos0;
+  int32_t valid;
+  uint32_t seed;
+};
+
+AttentionCase MakeTileCase(const TileConfig& cfg) {
+  ref::AttentionShape shape;
+  shape.rows = cfg.rows;
+  shape.q_heads = cfg.q_heads;
+  shape.kv_heads = cfg.kv_heads;
+  shape.head_dim = cfg.head_dim;
+  shape.cache_len = cfg.cache_len;
+  shape.block_topk = cfg.block_topk;
+  shape.scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+  shape.value_columns = false;
+  AttentionCase c = MakeAttentionCase(shape, cfg.seed);
+  c.q_type = cfg.q_type;
+  c.cache_type = cfg.cache_type;
+  if (cfg.cache_type == kLiteRtNvidiaQsaCacheInt8) {
+    c.k_scale = 0.0073f;
+    c.v_scale = 0.0131f;
+    c.int8_tiled = cfg.int8_tiled;
+  }
+  c.mask.Causal(cfg.pos0, cfg.valid);
+  SelectRandomBlocks(c, cfg.pos0, cfg.seed + 1000);
+  return c;
+}
+
+// Chunks at the start of a context, whose rows list every block before them,
+// and far into one, whose rows select a few; FP16 and INT8 caches; chunks of
+// enough tiles for one split and steps of a few rows, which split their
+// lists.
+std::vector<TileConfig> TileLptOrderConfigs() {
+  return {
+      {"start_r256_h4_g6_d256_fp16_cache", 256, 24, 4, 256, 4096, 64,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaFloat16, 0, 0, 256, 2101},
+      {"start_r512_h2_g8_d256_int8_hp_bf16", 512, 16, 2, 256, 4096, 128,
+       kLiteRtNvidiaQsaBFloat16, kLiteRtNvidiaQsaCacheInt8, 2, 0, 512, 2102},
+      {"far_r256_h4_g6_d256_fp16_cache_bf16", 256, 24, 4, 256, 8192, 32,
+       kLiteRtNvidiaQsaBFloat16, kLiteRtNvidiaQsaFloat16, 0, 8192 - 256 - 3,
+       255, 2103},
+      {"far_r256_h4_g6_d256_int8_fast", 256, 24, 4, 256, 8192, 32,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaCacheInt8, 1, 8192 - 256 - 3,
+       256, 2104},
+      {"far_r64_h12_g16_d64_fp16_cache", 64, 192, 12, 64, 4096, 12,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaFloat16, 0, 4096 - 64 - 3, 64,
+       2105},
+      {"step_r16_h2_g8_d128_int8_hp", 16, 16, 2, 128, 4096, 32,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaCacheInt8, 2, 4096 - 16 - 3, 16,
+       2106},
+      {"step_r8_h2_g8_d256_int8_hp", 8, 16, 2, 256, 4096, 32,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaCacheInt8, 2, 4096 - 8 - 3, 8,
+       2107},
+      {"step_r16_h4_g6_d256_fp16_cache", 16, 24, 4, 256, 4096, 24,
+       kLiteRtNvidiaQsaBFloat16, kLiteRtNvidiaQsaFloat16, 0, 4096 - 16 - 3, 15,
+       2108},
+  };
+}
+
+using TileCaseFn = std::function<void(const char* name, const AttentionCase& c,
+                                      const LiteRtNvidiaQsaRows* rows)>;
+
+// Holds the launches of TileLptOrderConfigs and a step of the row model over
+// two slots to the reference, and hands each to `run`.
+void ForEachTileLptOrderCase(const TileCaseFn& run) {
+  for (const TileConfig& cfg : TileLptOrderConfigs()) {
+    SCOPED_TRACE(cfg.name);
+    const AttentionCase c = MakeTileCase(cfg);
+    CheckAttention(c, cfg.name);
+    run(cfg.name, c, nullptr);
+  }
+
+  // The row model: rows 0..2 in slot 0, 3..5 in slot 1, each a linear chain
+  // of its own; slot 1's caches follow slot 0's in the same buffers.
+  {
+    const char* name = "row_model_two_slots_r6_h2_g4_d256_fp16_cache";
+    SCOPED_TRACE(name);
+    ref::AttentionShape shape;
+    shape.rows = 6;
+    shape.q_heads = 8;
+    shape.kv_heads = 2;
+    shape.head_dim = 256;
+    shape.cache_len = 256;
+    shape.block_topk = 8;
+    shape.scale = 0.1f;
+    const int context = 101;
+    AttentionCase c = MakeAttentionCase(shape, 2201);
+    c.cache_type = kLiteRtNvidiaQsaFloat16;
+    c.k = AsType(c.k, c.cache_type).held;
+    c.v = AsType(c.v, c.cache_type).held;
+    c.mask.Causal(context, 6);
+    SelectRandomBlocks(c, context, 2202);
+    AttentionCase slots = c;
+    const size_t per_slot =
+        static_cast<size_t>(shape.kv_heads) * shape.cache_len * shape.head_dim;
+    Random random(2203);
+    const std::vector<float> k1 =
+        AsType(random.Values(per_slot, -1.0f, 1.0f), c.cache_type).held;
+    const std::vector<float> v1 =
+        AsType(random.Values(per_slot, -1.0f, 1.0f), c.cache_type).held;
+    slots.k.insert(slots.k.end(), k1.begin(), k1.end());
+    slots.v.insert(slots.v.end(), v1.begin(), v1.end());
+    const std::vector<int32_t> slot_of = {0, 0, 0, 1, 1, 1};
+    const std::vector<int32_t> slot_context = {context, context, context,
+                                               60,      60,      60};
+    const std::vector<int32_t> slot_write = {context, context + 1, context + 2,
+                                             60,      61,          62};
+    Device slot_d = Upload(slot_of), slot_context_d = Upload(slot_context);
+    Device slot_write_d = Upload(slot_write);
+    LiteRtNvidiaQsaRows slot_rows = {};
+    slot_rows.context_len = static_cast<const int32_t*>(slot_context_d.get());
+    slot_rows.write_index = static_cast<const int32_t*>(slot_write_d.get());
+    slot_rows.slot = static_cast<const int32_t*>(slot_d.get());
+    slot_rows.slot_stride = static_cast<int64_t>(per_slot);
+    const std::vector<float> got = RunAttention(slots, &slot_rows);
+    const size_t slot_elements =
+        static_cast<size_t>(3) * shape.q_heads * shape.head_dim;
+    for (int slot = 0; slot < 2; ++slot) {
+      AttentionCase one = c;
+      one.shape.rows = 3;
+      one.q.clear();
+      for (int h = 0; h < shape.q_heads; ++h) {
+        for (int r = 0; r < 3; ++r) {
+          const float* row =
+              c.q.data() +
+              (static_cast<size_t>(h) * 6 + slot * 3 + r) * shape.head_dim;
+          one.q.insert(one.q.end(), row, row + shape.head_dim);
+        }
+      }
+      one.topk.assign(c.topk.begin() + slot * 3 * shape.block_topk,
+                      c.topk.begin() + (slot * 3 + 3) * shape.block_topk);
+      if (slot == 1) {
+        one.k = k1;
+        one.v = v1;
+      }
+      const int base = slot_context[slot * 3];
+      const auto want = ref::SparseAttention(
+          one.shape, one.q, one.k, one.v, one.topk,
+          [&](int row, int token) { return token <= base + row; });
+      const std::vector<float> slice(got.begin() + slot * slot_elements,
+                                     got.begin() + (slot + 1) * slot_elements);
+      ExpectClose(slice, want, 2e-3f, "slot " + std::to_string(slot));
+    }
+    run(name, slots, &slot_rows);
+  }
+}
+
+struct ScopedQsaTileLptOrder {
+  explicit ScopedQsaTileLptOrder(int32_t enabled) {
+    LiteRtNvidiaSetQsaTileLptOrder(enabled);
+  }
+  ~ScopedQsaTileLptOrder() { LiteRtNvidiaSetQsaTileLptOrder(-1); }
+};
+
+// A tensor-core launch that starts its last tile first leaves the bits of
+// one that starts its tiles in ascending order, in the output and in the
+// whole workspace.
+TEST(QsaAttentionTest, TileLptOrderMatchesAscendingBitForBit) {
+  const auto compare = [](const char* name, const AttentionCase& c,
+                          const LiteRtNvidiaQsaRows* rows) {
+    SCOPED_TRACE(name);
+    TileLaunch lpt, ascending;
+    {
+      ScopedQsaTileLptOrder on(1);
+      lpt = RunTileLaunch(c, rows);
+    }
+    {
+      ScopedQsaTileLptOrder off(0);
+      ascending = RunTileLaunch(c, rows);
+    }
+    ASSERT_FALSE(lpt.out.empty());
+    EXPECT_EQ(lpt.out, ascending.out);
+    EXPECT_EQ(lpt.workspace, ascending.workspace);
+    // The launch wrote every row.
+    const std::vector<float> values = FromType(lpt.out, c.q_type);
+    for (const float value : values) {
+      ASSERT_TRUE(std::isfinite(value));
+    }
+  };
+  ForEachTileLptOrderCase(compare);
+  // More chunks of one split: a whole prompt chunk at the start of a context
+  // and one far into it, a tile count that is not a multiple of anything, a
+  // padded tail, and the three head sizes.
+  const TileConfig more[] = {
+      {"start_r1024_h4_g6_d256_fp16_cache", 1024, 24, 4, 256, 4096, 256,
+       kLiteRtNvidiaQsaBFloat16, kLiteRtNvidiaQsaFloat16, 0, 0, 1024, 2301},
+      {"far_r1024_h2_g8_d256_int8_hp_padded", 1024, 16, 2, 256, 8192, 64,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaCacheInt8, 2, 8192 - 1024 - 3,
+       1011, 2302},
+      {"start_r437_h4_g6_d256_int8_fast", 437, 24, 4, 256, 2048, 128,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaCacheInt8, 1, 0, 437, 2303},
+      {"start_r256_h12_g16_d64_fp16_cache", 256, 192, 12, 64, 2048, 64,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaFloat16, 0, 0, 256, 2304},
+      {"start_r512_h4_g6_d128_int8_hp", 512, 24, 4, 128, 2048, 128,
+       kLiteRtNvidiaQsaFloat16, kLiteRtNvidiaQsaCacheInt8, 2, 0, 512, 2305},
+  };
+  for (const TileConfig& cfg : more) {
+    compare(cfg.name, MakeTileCase(cfg), nullptr);
   }
 }
 
