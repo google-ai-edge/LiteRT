@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <deque>
 #include <initializer_list>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -46,6 +48,7 @@
 #include "litert/vendors/nvidia/cache_layout.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_test_graph.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
+#include "litert/vendors/nvidia/trtllm/tiled_attention.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
@@ -56,6 +59,36 @@ constexpr int32_t kQueryHeads = 8;
 constexpr int32_t kTokens = 128;
 constexpr int32_t kDepth = 128;
 constexpr int32_t kSeq = 32768;  // 128 * 32768 = 4 MiB exact threshold.
+
+// Largest |bounds - BOOL| difference of an FP16 attention output accepted
+// while Split-K is on.
+//
+// Both engines attend to the same keys, but the bounds-mask kernel also clips
+// each block's key-tile range to the union of its rows' [lo, hi) bounds before
+// Split-K partitions that range. Its partitions therefore start at different
+// tiles than the BOOL engine's, every partition restarts the online softmax,
+// and the FP16-rounded probabilities accumulate in a different order. The two
+// results are equally valid roundings that differ by the order of 1e-4. The
+// bound is absolute because an output near zero turns such a difference into
+// hundreds of FP16 ULPs, and 2.5e-3 is the FP16 bound that
+// prefill_bounded_attention_test uses between Split-K and single-pass launches.
+// With Split-K off both engines walk the same tiles in the same order and must
+// stay bit-identical.
+constexpr float kSplitKMaxAbsDiff = 2.5e-3f;
+
+// Forces prefill Split-K on or off, and restores the
+// LITERT_NVIDIA_PREFILL_SPLIT_K setting on destruction. The kernel caches the
+// environment variable, so it cannot be toggled through the environment.
+class ScopedPrefillSplitK {
+ public:
+  explicit ScopedPrefillSplitK(bool enabled) {
+    LiteRtNvidiaSetPrefillBiasAttentionSplitK(enabled ? 1 : 0);
+  }
+  ~ScopedPrefillSplitK() { LiteRtNvidiaSetPrefillBiasAttentionSplitK(-1); }
+
+  ScopedPrefillSplitK(const ScopedPrefillSplitK&) = delete;
+  ScopedPrefillSplitK& operator=(const ScopedPrefillSplitK&) = delete;
+};
 
 class ScopedEnvVar {
  public:
@@ -113,6 +146,59 @@ uint16_t FloatToHalfBits(float value) {
     ++half;
   }
   return static_cast<uint16_t>(sign | half);
+}
+
+float HalfBitsToFloat(uint16_t half) {
+  const uint32_t sign = static_cast<uint32_t>(half & 0x8000u) << 16;
+  const uint32_t exponent = (half >> 10) & 0x1fu;
+  const uint32_t mantissa = half & 0x3ffu;
+  if (exponent == 0) {
+    const float mag = std::ldexp(static_cast<float>(mantissa), -24);
+    return (half & 0x8000u) ? -mag : mag;
+  }
+  const uint32_t bits =
+      exponent == 31 ? sign | 0x7f800000u | (mantissa << 13)
+                     : sign | ((exponent + 112) << 23) | (mantissa << 13);
+  float value = 0.0f;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+// How two FP16 outputs of the same size differ.
+struct OutputDiff {
+  size_t n_diff = 0;          // Elements whose bits differ.
+  int64_t first_diff = -1;    // Flat index of the first of them, or -1.
+  size_t nonfinite = 0;       // Elements that are Inf or NaN in either output.
+  float max_abs_diff = 0.0f;  // Over the elements finite in both outputs.
+};
+
+std::ostream& operator<<(std::ostream& os, const OutputDiff& diff) {
+  return os << "max_abs_diff=" << ::testing::PrintToString(diff.max_abs_diff)
+            << " n_diff=" << diff.n_diff << " first_diff=" << diff.first_diff
+            << " nonfinite=" << diff.nonfinite;
+}
+
+OutputDiff DiffHalfOutputs(const std::vector<uint16_t>& a,
+                           const std::vector<uint16_t>& b) {
+  OutputDiff diff;
+  const size_t count = std::min(a.size(), b.size());
+  for (size_t i = 0; i < count; ++i) {
+    if (a[i] != b[i]) {
+      if (diff.n_diff == 0) {
+        diff.first_diff = static_cast<int64_t>(i);
+      }
+      ++diff.n_diff;
+    }
+    const float a_value = HalfBitsToFloat(a[i]);
+    const float b_value = HalfBitsToFloat(b[i]);
+    if (!std::isfinite(a_value) || !std::isfinite(b_value)) {
+      ++diff.nonfinite;
+      continue;
+    }
+    diff.max_abs_diff =
+        std::max(diff.max_abs_diff, std::fabs(a_value - b_value));
+  }
+  return diff;
 }
 
 struct TestBuffer {
@@ -377,189 +463,229 @@ TEST_F(BoundsMaskDispatchTest,
       bool_built->engine.data(), bool_built->engine.size());
   ASSERT_TRUE(bool_bc.HasValue()) << bool_bc.Error().Message();
 
-  LiteRtMemBuffer bounds_mem{};
-  bounds_mem.fd = -1;
-  bounds_mem.base_addr = bounds_bc->data();
-  bounds_mem.size = bounds_bc->size();
-  LiteRtMemBuffer bool_mem{};
-  bool_mem.fd = -1;
-  bool_mem.base_addr = bool_bc->data();
-  bool_mem.size = bool_bc->size();
-  LiteRtDispatchInvocationContext bounds_ctx = nullptr;
-  LiteRtDispatchInvocationContext bool_ctx = nullptr;
-  ASSERT_EQ(interface_->invocation_context_create(
-                &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
-                &bounds_mem, "prefill_bounds", 9, 3, &bounds_ctx),
-            kLiteRtStatusOk);
-  ASSERT_EQ(interface_->invocation_context_create(
-                &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
-                &bool_mem, "prefill_bool", 9, 3, &bool_ctx),
-            kLiteRtStatusOk);
+  // The shape must select Split-K, or the Split-K pass below would only repeat
+  // the single-pass comparison.
+  ASSERT_GT(
+      LiteRtNvidiaPrefillBiasAttentionSplits(
+          kKvHeads, (kQueryHeads / kKvHeads) * kTokens, kTokens, kSeq, kDepth),
+      1);
 
-  // Bounds-mask input must request HostMemory only (0 B GPU VRAM), while the
-  // baseline BOOL input prefers CUDA.
-  LiteRtRankedTensorType mask_type{};
-  mask_type.element_type = kLiteRtElementTypeBool;
-  mask_type.layout.rank = 4;
-  mask_type.layout.dimensions[0] = 1;
-  mask_type.layout.dimensions[1] = 1;
-  mask_type.layout.dimensions[2] = kTokens;
-  mask_type.layout.dimensions[3] = kSeq;
+  for (const bool split_k : {false, true}) {
+    SCOPED_TRACE(split_k ? "split_k=on" : "split_k=off");
+    // TensorRT-RTX can capture a CUDA graph at a context's second invoke, which
+    // fixes the Split-K launch configuration. Each mode therefore gets its own
+    // contexts, created and destroyed while the override is in place.
+    const ScopedPrefillSplitK scoped_split_k(split_k);
 
-  LiteRtTensorBufferRequirements bounds_req = nullptr;
-  ASSERT_EQ(interface_->get_input_requirements(bounds_ctx, 8, &mask_type,
-                                               &bounds_req),
-            kLiteRtStatusOk);
-  int num_types = 0;
-  LiteRtTensorBufferType first_type = kLiteRtTensorBufferTypeUnknown;
-  ASSERT_EQ(LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes(
-                bounds_req, &num_types),
-            kLiteRtStatusOk);
-  ASSERT_EQ(LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(
-                bounds_req, 0, &first_type),
-            kLiteRtStatusOk);
-  EXPECT_EQ(num_types, 1);
-  EXPECT_EQ(first_type, kLiteRtTensorBufferTypeHostMemory);
-  LiteRtDestroyTensorBufferRequirements(bounds_req);
-
-  LiteRtTensorBufferRequirements bool_req = nullptr;
-  ASSERT_EQ(
-      interface_->get_input_requirements(bool_ctx, 8, &mask_type, &bool_req),
-      kLiteRtStatusOk);
-  ASSERT_EQ(LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(
-                bool_req, 0, &first_type),
-            kLiteRtStatusOk);
-  EXPECT_EQ(first_type, kNvidiaCudaTensorBufferType);
-  LiteRtDestroyTensorBufferRequirements(bool_req);
-
-  // Undersized host mask buffer must be rejected at attach_input.
-  TestBuffer* undersized_mask =
-      AddHostBuffer(kLiteRtElementTypeBool, {1, 1, kTokens, kSeq},
-                    static_cast<size_t>(kTokens) * kSeq - 1);
-  EXPECT_NE(interface_->attach_input(bounds_ctx, 8, undersized_mask->handle),
-            kLiteRtStatusOk);
-
-  // Allocate shared inputs and per-context caches/outputs.
-  TestBuffer* q = AddCudaBuffer(kLiteRtElementTypeFloat16,
-                                {1, kQueryHeads, kTokens, kDepth});
-  TestBuffer* k =
-      AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kTokens, kDepth});
-  TestBuffer* v =
-      AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kTokens, kDepth});
-  TestBuffer* params = AddCudaBuffer(kLiteRtElementTypeInt32, {1, 1, 1, 7});
-  TestBuffer* k_start = AddCudaBuffer(kLiteRtElementTypeInt32, {4});
-  TestBuffer* v_start = AddCudaBuffer(kLiteRtElementTypeInt32, {4});
-  TestBuffer* host_mask =
-      AddHostBuffer(kLiteRtElementTypeBool, {1, 1, kTokens, kSeq});
-
-  TestBuffer* k_cache_a =
-      AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kSeq, kDepth});
-  TestBuffer* v_cache_a = AddCudaBuffer(
-      kLiteRtElementTypeFloat16, {1, kKvHeads, kDepth, kSeq},
-      /*transposed_strides=*/true);
-  TestBuffer* out_a = AddCudaBuffer(kLiteRtElementTypeFloat16,
-                                    {1, kQueryHeads, kTokens, kDepth});
-
-  TestBuffer* k_cache_b =
-      AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kSeq, kDepth});
-  TestBuffer* v_cache_b = AddCudaBuffer(
-      kLiteRtElementTypeFloat16, {1, kKvHeads, kDepth, kSeq},
-      /*transposed_strides=*/true);
-  TestBuffer* out_b = AddCudaBuffer(kLiteRtElementTypeFloat16,
-                                    {1, kQueryHeads, kTokens, kDepth});
-
-  auto attach_all = [&](LiteRtDispatchInvocationContext ctx, TestBuffer* kc,
-                        TestBuffer* vc, TestBuffer* out) {
-    ASSERT_EQ(interface_->attach_input(ctx, 0, q->handle), kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 1, k->handle), kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 2, v->handle), kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 3, params->handle),
+    LiteRtMemBuffer bounds_mem{};
+    bounds_mem.fd = -1;
+    bounds_mem.base_addr = bounds_bc->data();
+    bounds_mem.size = bounds_bc->size();
+    LiteRtMemBuffer bool_mem{};
+    bool_mem.fd = -1;
+    bool_mem.base_addr = bool_bc->data();
+    bool_mem.size = bool_bc->size();
+    LiteRtDispatchInvocationContext bounds_ctx = nullptr;
+    LiteRtDispatchInvocationContext bool_ctx = nullptr;
+    ASSERT_EQ(interface_->invocation_context_create(
+                  &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                  &bounds_mem, "prefill_bounds", 9, 3, &bounds_ctx),
               kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 4, kc->handle), kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 5, vc->handle), kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 6, k_start->handle),
+    ASSERT_EQ(interface_->invocation_context_create(
+                  &runtime_, device_, kLiteRtDispatchExecutableTypeMlModel,
+                  &bool_mem, "prefill_bool", 9, 3, &bool_ctx),
               kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 7, v_start->handle),
+
+    // Bounds-mask input must request HostMemory only (0 B GPU VRAM), while the
+    // baseline BOOL input prefers CUDA.
+    LiteRtRankedTensorType mask_type{};
+    mask_type.element_type = kLiteRtElementTypeBool;
+    mask_type.layout.rank = 4;
+    mask_type.layout.dimensions[0] = 1;
+    mask_type.layout.dimensions[1] = 1;
+    mask_type.layout.dimensions[2] = kTokens;
+    mask_type.layout.dimensions[3] = kSeq;
+
+    LiteRtTensorBufferRequirements bounds_req = nullptr;
+    ASSERT_EQ(interface_->get_input_requirements(bounds_ctx, 8, &mask_type,
+                                                 &bounds_req),
               kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_input(ctx, 8, host_mask->handle),
+    int num_types = 0;
+    LiteRtTensorBufferType first_type = kLiteRtTensorBufferTypeUnknown;
+    ASSERT_EQ(LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes(
+                  bounds_req, &num_types),
               kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_output(ctx, 0, out->handle), kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_output(ctx, 1, kc->handle), kLiteRtStatusOk);
-    ASSERT_EQ(interface_->attach_output(ctx, 2, vc->handle), kLiteRtStatusOk);
-  };
-  attach_all(bounds_ctx, k_cache_a, v_cache_a, out_a);
-  attach_all(bool_ctx, k_cache_b, v_cache_b, out_b);
+    ASSERT_EQ(LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(
+                  bounds_req, 0, &first_type),
+              kLiteRtStatusOk);
+    EXPECT_EQ(num_types, 1);
+    EXPECT_EQ(first_type, kLiteRtTensorBufferTypeHostMemory);
+    LiteRtDestroyTensorBufferRequirements(bounds_req);
 
-  // Seed deterministic FP16 Q/K/V values.
-  uint32_t state = 0x13579bdfu;
-  auto make_fp16 = [&](size_t count, float scale) {
-    std::vector<uint16_t> vals(count);
-    for (uint16_t& x : vals) {
-      state = state * 1664525u + 1013904223u;
-      const float raw =
-          static_cast<float>((state >> 8) & 0xffffu) / 32768.0f - 1.0f;
-      x = FloatToHalfBits(raw * scale);
+    LiteRtTensorBufferRequirements bool_req = nullptr;
+    ASSERT_EQ(
+        interface_->get_input_requirements(bool_ctx, 8, &mask_type, &bool_req),
+        kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(
+                  bool_req, 0, &first_type),
+              kLiteRtStatusOk);
+    EXPECT_EQ(first_type, kNvidiaCudaTensorBufferType);
+    LiteRtDestroyTensorBufferRequirements(bool_req);
+
+    // Undersized host mask buffer must be rejected at attach_input.
+    TestBuffer* undersized_mask =
+        AddHostBuffer(kLiteRtElementTypeBool, {1, 1, kTokens, kSeq},
+                      static_cast<size_t>(kTokens) * kSeq - 1);
+    EXPECT_NE(interface_->attach_input(bounds_ctx, 8, undersized_mask->handle),
+              kLiteRtStatusOk);
+
+    // Allocate shared inputs and per-context caches/outputs.
+    TestBuffer* q = AddCudaBuffer(kLiteRtElementTypeFloat16,
+                                  {1, kQueryHeads, kTokens, kDepth});
+    TestBuffer* k = AddCudaBuffer(kLiteRtElementTypeFloat16,
+                                  {1, kKvHeads, kTokens, kDepth});
+    TestBuffer* v = AddCudaBuffer(kLiteRtElementTypeFloat16,
+                                  {1, kKvHeads, kTokens, kDepth});
+    TestBuffer* params = AddCudaBuffer(kLiteRtElementTypeInt32, {1, 1, 1, 7});
+    TestBuffer* k_start = AddCudaBuffer(kLiteRtElementTypeInt32, {4});
+    TestBuffer* v_start = AddCudaBuffer(kLiteRtElementTypeInt32, {4});
+    TestBuffer* host_mask =
+        AddHostBuffer(kLiteRtElementTypeBool, {1, 1, kTokens, kSeq});
+
+    TestBuffer* k_cache_a =
+        AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kSeq, kDepth});
+    TestBuffer* v_cache_a =
+        AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kDepth, kSeq},
+                      /*transposed_strides=*/true);
+    TestBuffer* out_a = AddCudaBuffer(kLiteRtElementTypeFloat16,
+                                      {1, kQueryHeads, kTokens, kDepth});
+
+    TestBuffer* k_cache_b =
+        AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kSeq, kDepth});
+    TestBuffer* v_cache_b =
+        AddCudaBuffer(kLiteRtElementTypeFloat16, {1, kKvHeads, kDepth, kSeq},
+                      /*transposed_strides=*/true);
+    TestBuffer* out_b = AddCudaBuffer(kLiteRtElementTypeFloat16,
+                                      {1, kQueryHeads, kTokens, kDepth});
+
+    auto attach_all = [&](LiteRtDispatchInvocationContext ctx, TestBuffer* kc,
+                          TestBuffer* vc, TestBuffer* out) {
+      ASSERT_EQ(interface_->attach_input(ctx, 0, q->handle), kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 1, k->handle), kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 2, v->handle), kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 3, params->handle),
+                kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 4, kc->handle), kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 5, vc->handle), kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 6, k_start->handle),
+                kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 7, v_start->handle),
+                kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_input(ctx, 8, host_mask->handle),
+                kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_output(ctx, 0, out->handle),
+                kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_output(ctx, 1, kc->handle), kLiteRtStatusOk);
+      ASSERT_EQ(interface_->attach_output(ctx, 2, vc->handle), kLiteRtStatusOk);
+    };
+    attach_all(bounds_ctx, k_cache_a, v_cache_a, out_a);
+    attach_all(bool_ctx, k_cache_b, v_cache_b, out_b);
+
+    // Seed deterministic FP16 Q/K/V values.
+    uint32_t state = 0x13579bdfu;
+    auto make_fp16 = [&](size_t count, float scale) {
+      std::vector<uint16_t> vals(count);
+      for (uint16_t& x : vals) {
+        state = state * 1664525u + 1013904223u;
+        const float raw =
+            static_cast<float>((state >> 8) & 0xffffu) / 32768.0f - 1.0f;
+        x = FloatToHalfBits(raw * scale);
+      }
+      return vals;
+    };
+    UploadCuda(q, make_fp16(q->bytes / 2, 0.35f));
+    UploadCuda(k, make_fp16(k->bytes / 2, 0.35f));
+    UploadCuda(v, make_fp16(v->bytes / 2, 0.75f));
+
+    // Split-K off: every step must be bit-identical. Split-K on: every step
+    // must be finite and within kSplitKMaxAbsDiff, and `bit_exact` steps must
+    // still be bit-identical.
+    auto run_step = [&](int32_t start, int32_t valid, int32_t active,
+                        const char* label, bool bit_exact) {
+      UploadCuda(params, std::vector<int32_t>{start, start + valid, active,
+                                              valid, 0, 0, 0});
+      UploadCuda(k_start, std::vector<int32_t>{0, 0, start, 0});
+      UploadCuda(v_start, std::vector<int32_t>{0, 0, 0, start});
+      ASSERT_EQ(interface_->invoke(bounds_ctx), kLiteRtStatusOk) << label;
+      ASSERT_EQ(interface_->invoke(bool_ctx), kLiteRtStatusOk) << label;
+      const std::vector<uint16_t> bounds_out = DownloadCuda<uint16_t>(out_a);
+      const std::vector<uint16_t> bool_out = DownloadCuda<uint16_t>(out_b);
+      if (bit_exact) {
+        EXPECT_EQ(bounds_out, bool_out) << label;
+      }
+      if (split_k) {
+        ASSERT_EQ(bounds_out.size(), bool_out.size()) << label;
+        const OutputDiff diff = DiffHalfOutputs(bounds_out, bool_out);
+        EXPECT_EQ(diff.nonfinite, 0u) << label << " " << diff;
+        EXPECT_LE(diff.max_abs_diff, kSplitKMaxAbsDiff) << label << " " << diff;
+      }
+    };
+
+    // Step 0: Contiguous causal chunk at [0, 128).
+    std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(),
+              0u);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      for (int32_t j = 0; j <= t; ++j) {
+        host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
     }
-    return vals;
-  };
-  UploadCuda(q, make_fp16(q->bytes / 2, 0.35f));
-  UploadCuda(k, make_fp16(k->bytes / 2, 0.35f));
-  UploadCuda(v, make_fp16(v->bytes / 2, 0.75f));
+    run_step(/*start=*/0, /*valid=*/128, /*active=*/128, "contiguous_chunk_0",
+             /*bit_exact=*/!split_k);
 
-  auto run_step = [&](int32_t start, int32_t valid, int32_t active,
-                      const char* label) {
-    UploadCuda(params, std::vector<int32_t>{start, start + valid, active, valid,
-                                            0, 0, 0});
-    UploadCuda(k_start, std::vector<int32_t>{0, 0, start, 0});
-    UploadCuda(v_start, std::vector<int32_t>{0, 0, 0, start});
-    ASSERT_EQ(interface_->invoke(bounds_ctx), kLiteRtStatusOk) << label;
-    ASSERT_EQ(interface_->invoke(bool_ctx), kLiteRtStatusOk) << label;
-    EXPECT_EQ(DownloadCuda<uint16_t>(out_a), DownloadCuda<uint16_t>(out_b))
-        << label;
-  };
-
-  // Step 0: Contiguous causal chunk at [0, 128).
-  std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(), 0u);
-  for (int32_t t = 0; t < kTokens; ++t) {
-    for (int32_t j = 0; j <= t; ++j) {
-      host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
+    // Step 1: Contiguous partial chunk (37 valid rows, 91 padded zero rows).
+    std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(),
+              0u);
+    for (int32_t t = 0; t < 37; ++t) {
+      for (int32_t j = 0; j <= 128 + t; ++j) {
+        host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
     }
+    run_step(/*start=*/128, /*valid=*/37, /*active=*/165, "contiguous_partial",
+             /*bit_exact=*/!split_k);
+
+    // Step 2: Disjoint non-contiguous mask (triggers transient fallback path).
+    // The fallback skips the bounds clip, so both engines partition the same
+    // tile range and stay bit-identical in either mode.
+    std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(),
+              0u);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      for (int32_t j = 0; j < 19; ++j) {
+        host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+      for (int32_t j = 100; j < 150; ++j) {
+        host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    run_step(/*start=*/165, /*valid=*/128, /*active=*/293, "disjoint_fallback",
+             /*bit_exact=*/true);
+
+    // Step 3: Return to contiguous fast path on the same context/graph.
+    std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(),
+              0u);
+    for (int32_t t = 0; t < kTokens; ++t) {
+      for (int32_t j = 64; j <= 293 + t; ++j) {
+        host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
+      }
+    }
+    run_step(/*start=*/293, /*valid=*/128, /*active=*/421,
+             "contiguous_after_fb",
+             /*bit_exact=*/!split_k);
+
+    EXPECT_EQ(interface_->invocation_context_destroy(bounds_ctx),
+              kLiteRtStatusOk);
+    EXPECT_EQ(interface_->invocation_context_destroy(bool_ctx),
+              kLiteRtStatusOk);
   }
-  run_step(/*start=*/0, /*valid=*/128, /*active=*/128, "contiguous_chunk_0");
-
-  // Step 1: Contiguous partial chunk (37 valid rows, 91 padded zero rows).
-  std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(), 0u);
-  for (int32_t t = 0; t < 37; ++t) {
-    for (int32_t j = 0; j <= 128 + t; ++j) {
-      host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
-    }
-  }
-  run_step(/*start=*/128, /*valid=*/37, /*active=*/165, "contiguous_partial");
-
-  // Step 2: Disjoint non-contiguous mask (triggers transient fallback path).
-  std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(), 0u);
-  for (int32_t t = 0; t < kTokens; ++t) {
-    for (int32_t j = 0; j < 19; ++j) {
-      host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
-    }
-    for (int32_t j = 100; j < 150; ++j) {
-      host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
-    }
-  }
-  run_step(/*start=*/165, /*valid=*/128, /*active=*/293, "disjoint_fallback");
-
-  // Step 3: Return to contiguous fast path on the same context/graph.
-  std::fill(host_mask->host_storage.begin(), host_mask->host_storage.end(), 0u);
-  for (int32_t t = 0; t < kTokens; ++t) {
-    for (int32_t j = 64; j <= 293 + t; ++j) {
-      host_mask->host_storage[static_cast<size_t>(t) * kSeq + j] = 1u;
-    }
-  }
-  run_step(/*start=*/293, /*valid=*/128, /*active=*/421, "contiguous_after_fb");
-
-  EXPECT_EQ(interface_->invocation_context_destroy(bounds_ctx),
-            kLiteRtStatusOk);
-  EXPECT_EQ(interface_->invocation_context_destroy(bool_ctx), kLiteRtStatusOk);
 }
 
 TEST_F(BoundsMaskDispatchTest, SmallMaskAndMixedConsumersStayBool) {

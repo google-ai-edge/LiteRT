@@ -154,6 +154,14 @@ extern "C" void LiteRtNvidiaSetQsaDecodeFast(int32_t enabled);
 // < 0 restores the environment variable (default on).
 extern "C" void LiteRtNvidiaSetQsaInt8DecodeRow(int32_t enabled);
 
+// Overrides LITERT_NVIDIA_QSA_TILE_LPT_ORDER for tests: 0 starts the tiles of
+// a tensor-core launch of one split in ascending order, > 0 starts its last
+// tile first where the kernel takes it (heads of 256 over FP16 caches: the
+// longest tile of a prefill chunk whose rows list every block before them),
+// < 0 restores the environment variable (default on, bit-identical to the
+// ascending order).
+extern "C" void LiteRtNvidiaSetQsaTileLptOrder(int32_t enabled);
+
 // Overrides the INT8 tiled fetch path for tests:
 //   0: default (4 helper warps, fast exact INT8->FP16 unpack, cp.async staging)
 //   1: legacy (2 helper warps, scalar INT8->FP16 unpack)
