@@ -1,0 +1,106 @@
+@version 1
+@flag _litert_converter_flags.fold_fp16_casts_into_fully_connected True
+@flag allow_reuse_intermediates False
+@flag delete_in_memory_params False
+@flag lightweight_conversion False
+@flag strict_export False
+@flag use_v2 True
+@case decode_t1 model=decode_t1.tflite signature=decode mixers=1 seq_len=1 hidden=64 heads=8 head_dim=16 state_size=16 groups=2 conv_kernel=4 chunk_size=8 time_step_min=0.0 time_step_max=inf runs=step0,step1,step2,step3
+@input decode_t1 hidden hidden_states float32 1x1x64
+@input decode_t1 conv_state_in_0 kv_cache_c_0 float32 1x3x192
+@input decode_t1 ssm_state_in_0 kv_cache_r_0 float32 1x8x16x16
+@output decode_t1 output mixer_output float32 1x1x64
+@output decode_t1 conv_state_out_0 kv_cache_c_0 float32 1x3x192
+@output decode_t1 ssm_state_out_0 kv_cache_r_0 float32 1x8x16x16
+@case prefill_t16 model=prefill_t16.tflite signature=prefill_16 mixers=1 seq_len=16 hidden=64 heads=8 head_dim=16 state_size=16 groups=2 conv_kernel=4 chunk_size=8 time_step_min=0.0 time_step_max=inf runs=valid16,valid11
+@input prefill_t16 hidden hidden_states float32 1x16x64
+@input prefill_t16 conv_state_in_0 kv_cache_c_0 float32 1x3x192
+@input prefill_t16 ssm_state_in_0 kv_cache_r_0 float32 1x8x16x16
+@input prefill_t16 mask valid_mask bool 1x16
+@output prefill_t16 output mixer_output float32 1x16x64
+@output prefill_t16 conv_state_out_0 kv_cache_c_0 float32 1x3x192
+@output prefill_t16 ssm_state_out_0 kv_cache_r_0 float32 1x8x16x16
+@case prefill_t24_limited model=prefill_t24_limited.tflite signature=prefill_24 mixers=1 seq_len=24 hidden=64 heads=8 head_dim=16 state_size=16 groups=2 conv_kernel=4 chunk_size=8 time_step_min=0.001 time_step_max=0.5 runs=valid13
+@input prefill_t24_limited hidden hidden_states float32 1x24x64
+@input prefill_t24_limited conv_state_in_0 kv_cache_c_0 float32 1x3x192
+@input prefill_t24_limited ssm_state_in_0 kv_cache_r_0 float32 1x8x16x16
+@input prefill_t24_limited mask valid_mask bool 1x24
+@output prefill_t24_limited output mixer_output float32 1x24x64
+@output prefill_t24_limited conv_state_out_0 kv_cache_c_0 float32 1x3x192
+@output prefill_t24_limited ssm_state_out_0 kv_cache_r_0 float32 1x8x16x16
+@case chain2_decode_t1 model=chain2_decode_t1.tflite signature=decode mixers=2 seq_len=1 hidden=64 heads=8 head_dim=16 state_size=16 groups=2 conv_kernel=4 chunk_size=8 time_step_min=0.0 time_step_max=inf runs=step0,step1
+@input chain2_decode_t1 hidden hidden_states float32 1x1x64
+@input chain2_decode_t1 conv_state_in_0 kv_cache_c_0 float32 1x3x192
+@input chain2_decode_t1 ssm_state_in_0 kv_cache_r_0 float32 1x8x16x16
+@input chain2_decode_t1 conv_state_in_1 kv_cache_c_1 float32 1x3x192
+@input chain2_decode_t1 ssm_state_in_1 kv_cache_r_1 float32 1x8x16x16
+@output chain2_decode_t1 output mixer_output float32 1x1x64
+@output chain2_decode_t1 conv_state_out_0 kv_cache_c_0 float32 1x3x192
+@output chain2_decode_t1 ssm_state_out_0 kv_cache_r_0 float32 1x8x16x16
+@output chain2_decode_t1 conv_state_out_1 kv_cache_c_1 float32 1x3x192
+@output chain2_decode_t1 ssm_state_out_1 kv_cache_r_1 float32 1x8x16x16
+decode_t1 step0/hidden 1x1x64 decode_t1.step0.hidden.bin
+decode_t1 step0/conv_state_in_0 1x3x192 decode_t1.step0.conv_state_in_0.bin
+decode_t1 step0/ssm_state_in_0 1x8x16x16 decode_t1.step0.ssm_state_in_0.bin
+decode_t1 step0/output 1x1x64 decode_t1.step0.output.bin
+decode_t1 step0/conv_state_out_0 1x3x192 decode_t1.step0.conv_state_out_0.bin
+decode_t1 step0/ssm_state_out_0 1x8x16x16 decode_t1.step0.ssm_state_out_0.bin
+decode_t1 step1/hidden 1x1x64 decode_t1.step1.hidden.bin
+decode_t1 step1/conv_state_in_0 1x3x192 decode_t1.step1.conv_state_in_0.bin
+decode_t1 step1/ssm_state_in_0 1x8x16x16 decode_t1.step1.ssm_state_in_0.bin
+decode_t1 step1/output 1x1x64 decode_t1.step1.output.bin
+decode_t1 step1/conv_state_out_0 1x3x192 decode_t1.step1.conv_state_out_0.bin
+decode_t1 step1/ssm_state_out_0 1x8x16x16 decode_t1.step1.ssm_state_out_0.bin
+decode_t1 step2/hidden 1x1x64 decode_t1.step2.hidden.bin
+decode_t1 step2/conv_state_in_0 1x3x192 decode_t1.step2.conv_state_in_0.bin
+decode_t1 step2/ssm_state_in_0 1x8x16x16 decode_t1.step2.ssm_state_in_0.bin
+decode_t1 step2/output 1x1x64 decode_t1.step2.output.bin
+decode_t1 step2/conv_state_out_0 1x3x192 decode_t1.step2.conv_state_out_0.bin
+decode_t1 step2/ssm_state_out_0 1x8x16x16 decode_t1.step2.ssm_state_out_0.bin
+decode_t1 step3/hidden 1x1x64 decode_t1.step3.hidden.bin
+decode_t1 step3/conv_state_in_0 1x3x192 decode_t1.step3.conv_state_in_0.bin
+decode_t1 step3/ssm_state_in_0 1x8x16x16 decode_t1.step3.ssm_state_in_0.bin
+decode_t1 step3/output 1x1x64 decode_t1.step3.output.bin
+decode_t1 step3/conv_state_out_0 1x3x192 decode_t1.step3.conv_state_out_0.bin
+decode_t1 step3/ssm_state_out_0 1x8x16x16 decode_t1.step3.ssm_state_out_0.bin
+prefill_t16 valid16/hidden 1x16x64 prefill_t16.valid16.hidden.bin
+prefill_t16 valid16/conv_state_in_0 1x3x192 prefill_t16.valid16.conv_state_in_0.bin
+prefill_t16 valid16/ssm_state_in_0 1x8x16x16 prefill_t16.valid16.ssm_state_in_0.bin
+prefill_t16 valid16/mask 1x16 prefill_t16.valid16.mask.bin
+prefill_t16 valid16/output 1x16x64 prefill_t16.valid16.output.bin
+prefill_t16 valid16/conv_state_out_0 1x3x192 prefill_t16.valid16.conv_state_out_0.bin
+prefill_t16 valid16/ssm_state_out_0 1x8x16x16 prefill_t16.valid16.ssm_state_out_0.bin
+prefill_t16 valid11/hidden 1x16x64 prefill_t16.valid11.hidden.bin
+prefill_t16 valid11/conv_state_in_0 1x3x192 prefill_t16.valid11.conv_state_in_0.bin
+prefill_t16 valid11/ssm_state_in_0 1x8x16x16 prefill_t16.valid11.ssm_state_in_0.bin
+prefill_t16 valid11/mask 1x16 prefill_t16.valid11.mask.bin
+prefill_t16 valid11/output 1x16x64 prefill_t16.valid11.output.bin
+prefill_t16 valid11/conv_state_out_0 1x3x192 prefill_t16.valid11.conv_state_out_0.bin
+prefill_t16 valid11/ssm_state_out_0 1x8x16x16 prefill_t16.valid11.ssm_state_out_0.bin
+prefill_t24_limited valid13/hidden 1x24x64 prefill_t24_limited.valid13.hidden.bin
+prefill_t24_limited valid13/conv_state_in_0 1x3x192 prefill_t24_limited.valid13.conv_state_in_0.bin
+prefill_t24_limited valid13/ssm_state_in_0 1x8x16x16 prefill_t24_limited.valid13.ssm_state_in_0.bin
+prefill_t24_limited valid13/mask 1x24 prefill_t24_limited.valid13.mask.bin
+prefill_t24_limited valid13/output 1x24x64 prefill_t24_limited.valid13.output.bin
+prefill_t24_limited valid13/conv_state_out_0 1x3x192 prefill_t24_limited.valid13.conv_state_out_0.bin
+prefill_t24_limited valid13/ssm_state_out_0 1x8x16x16 prefill_t24_limited.valid13.ssm_state_out_0.bin
+chain2_decode_t1 step0/hidden 1x1x64 chain2_decode_t1.step0.hidden.bin
+chain2_decode_t1 step0/conv_state_in_0 1x3x192 chain2_decode_t1.step0.conv_state_in_0.bin
+chain2_decode_t1 step0/ssm_state_in_0 1x8x16x16 chain2_decode_t1.step0.ssm_state_in_0.bin
+chain2_decode_t1 step0/conv_state_in_1 1x3x192 chain2_decode_t1.step0.conv_state_in_1.bin
+chain2_decode_t1 step0/ssm_state_in_1 1x8x16x16 chain2_decode_t1.step0.ssm_state_in_1.bin
+chain2_decode_t1 step0/output 1x1x64 chain2_decode_t1.step0.output.bin
+chain2_decode_t1 step0/conv_state_out_0 1x3x192 chain2_decode_t1.step0.conv_state_out_0.bin
+chain2_decode_t1 step0/ssm_state_out_0 1x8x16x16 chain2_decode_t1.step0.ssm_state_out_0.bin
+chain2_decode_t1 step0/conv_state_out_1 1x3x192 chain2_decode_t1.step0.conv_state_out_1.bin
+chain2_decode_t1 step0/ssm_state_out_1 1x8x16x16 chain2_decode_t1.step0.ssm_state_out_1.bin
+chain2_decode_t1 step1/hidden 1x1x64 chain2_decode_t1.step1.hidden.bin
+chain2_decode_t1 step1/conv_state_in_0 1x3x192 chain2_decode_t1.step1.conv_state_in_0.bin
+chain2_decode_t1 step1/ssm_state_in_0 1x8x16x16 chain2_decode_t1.step1.ssm_state_in_0.bin
+chain2_decode_t1 step1/conv_state_in_1 1x3x192 chain2_decode_t1.step1.conv_state_in_1.bin
+chain2_decode_t1 step1/ssm_state_in_1 1x8x16x16 chain2_decode_t1.step1.ssm_state_in_1.bin
+chain2_decode_t1 step1/output 1x1x64 chain2_decode_t1.step1.output.bin
+chain2_decode_t1 step1/conv_state_out_0 1x3x192 chain2_decode_t1.step1.conv_state_out_0.bin
+chain2_decode_t1 step1/ssm_state_out_0 1x8x16x16 chain2_decode_t1.step1.ssm_state_out_0.bin
+chain2_decode_t1 step1/conv_state_out_1 1x3x192 chain2_decode_t1.step1.conv_state_out_1.bin
+chain2_decode_t1 step1/ssm_state_out_1 1x8x16x16 chain2_decode_t1.step1.ssm_state_out_1.bin

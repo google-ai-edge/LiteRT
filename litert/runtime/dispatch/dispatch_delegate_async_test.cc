@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -35,6 +36,7 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/litert_tensor_buffer.h"
+#include "litert/runtime/dispatch/dispatch_delegate_kernel.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
 #include "litert/vendors/c/litert_dispatch.h"
@@ -739,6 +741,41 @@ TEST_F(DispatchDelegateAsyncTest, AsyncRunsOnlyAttachUnsignaledInputEvents) {
   LITERT_ASSERT_OK(compiled_model.RunAsync(inputs, outputs, async, nullptr));
   EXPECT_TRUE(outputs[0].HasEvent());
   EXPECT_EQ(NumInputEventAttaches(), num_attaches + 1);
+}
+
+// An asynchronous run allocates and attaches its buffers every time: the
+// buffers that a run replaced are released by the events of the runs in
+// flight. Synchronous runs of the same kernel bind their buffers once.
+TEST_F(DispatchDelegateAsyncTest, OnlySynchronousRunsKeepTheirBuffersBound) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto compiled_model, CreateOneMulModel());
+  LITERT_ASSERT_OK_AND_ASSIGN(auto buffers,
+                              CreateOneMulBuffers(compiled_model));
+  auto& [inputs, outputs] = buffers;
+  LITERT_ASSERT_OK(Fill(inputs[0], 2.0f));
+  LITERT_ASSERT_OK(Fill(inputs[1], 3.0f));
+  const auto binding_passes = [] {
+    return internal::DispatchDelegateKernel::NumBindingPassesForTesting();
+  };
+
+  LITERT_ASSERT_OK(compiled_model.Run(inputs, outputs));
+  LITERT_ASSERT_OK(compiled_model.Run(inputs, outputs));
+  uint64_t passes = binding_passes();
+  LITERT_ASSERT_OK(compiled_model.Run(inputs, outputs));
+  LITERT_ASSERT_OK_AND_ASSIGN(auto output, ReadAll(outputs[0]));
+  EXPECT_THAT(output, ::testing::Each(::testing::FloatEq(6.0f)));
+  EXPECT_EQ(binding_passes(), passes);
+
+  bool async = true;
+  for (int run = 0; run < 3; ++run) {
+    LITERT_ASSERT_OK(compiled_model.RunAsync(inputs, outputs, async, nullptr));
+    EXPECT_TRUE(outputs[0].HasEvent());
+    LITERT_ASSERT_OK(outputs[0].ClearEvent());
+    EXPECT_EQ(binding_passes(), ++passes);
+  }
+
+  // A synchronous run after them has nothing left to bind.
+  LITERT_ASSERT_OK(compiled_model.Run(inputs, outputs));
+  EXPECT_EQ(binding_passes(), passes);
 }
 
 #endif  // !defined(LITERT_WINDOWS_OS) && !defined(__APPLE__)

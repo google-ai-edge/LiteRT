@@ -297,8 +297,19 @@ Expected<void> CompilationCache::SaveModel(
 
   // Case 1 Cleanup: Limit configurations per model content.
   std::vector<CacheEntry> same_model_content_entries;
-  std::string current_model_id =
-      model_name.empty() ? "mem" : std::string(model_name);
+  const absl::string_view current_model_id =
+      model_name.empty() ? absl::string_view("mem") : model_name;
+  auto is_current_entry = [&](const CacheEntry& entry) {
+    return entry.model_id == current_model_id &&
+           entry.content_hash == cache_key.content_hash &&
+           entry.config_hash == cache_key.config_hash;
+  };
+  auto eviction_order = [&](const CacheEntry& a, const CacheEntry& b) {
+    // Always order the entry just saved last so coarse timestamp ties cannot
+    // cause SaveModel to evict the file it just wrote.
+    return std::make_pair(is_current_entry(a), a.last_modified) <
+           std::make_pair(is_current_entry(b), b.last_modified);
+  };
 
   for (const auto& entry : inventory) {
     if (entry.model_id == current_model_id &&
@@ -309,10 +320,7 @@ Expected<void> CompilationCache::SaveModel(
 
   if (same_model_content_entries.size() > max_configs_per_model_) {
     std::sort(same_model_content_entries.begin(),
-              same_model_content_entries.end(),
-              [](const CacheEntry& a, const CacheEntry& b) {
-                return a.last_modified < b.last_modified;
-              });
+              same_model_content_entries.end(), eviction_order);
 
     size_t num_to_remove =
         same_model_content_entries.size() - max_configs_per_model_;
@@ -344,10 +352,7 @@ Expected<void> CompilationCache::SaveModel(
     }
 
     if (total_size > max_total_size_) {
-      std::sort(inventory.begin(), inventory.end(),
-                [](const CacheEntry& a, const CacheEntry& b) {
-                  return a.last_modified < b.last_modified;
-                });
+      std::sort(inventory.begin(), inventory.end(), eviction_order);
 
       for (const auto& entry : inventory) {
         if (total_size <= max_total_size_) {

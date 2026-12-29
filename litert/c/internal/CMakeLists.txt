@@ -37,6 +37,7 @@ set(LITERT_C_INTERNAL_HEADERS
     internal/litert_scheduling_info.h
     internal/litert_tensor_buffer_registry.h
     internal/litert_toml_parser.h
+    internal/litert_weight_stream_sources.h
 )
 
 set(LITERT_C_INTERNAL_SOURCES

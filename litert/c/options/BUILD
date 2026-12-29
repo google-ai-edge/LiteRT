@@ -351,6 +351,33 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "litert_weight_streaming_options",
+    srcs = ["litert_weight_streaming_options.cc"],
+    hdrs = ["litert_weight_streaming_options.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_options_encoder",
+        "//litert/c/internal:litert_options_helper",
+        "//litert/c/internal:litert_toml_parser",
+        "//litert/cc:litert_macros",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "litert_weight_streaming_options_test",
+    srcs = ["litert_weight_streaming_options_test.cc"],
+    deps = [
+        ":litert_weight_streaming_options",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/test:matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # copybara:uncomment_begin(google-only)
 # cc_library(
 #     name = "litert_fabric_options",
