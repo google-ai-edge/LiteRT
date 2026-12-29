@@ -16,6 +16,26 @@
 
 #include <cstring>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <atomic>
+#include <chrono>  // NOLINT(build/c++11)
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "litert/runtime/accelerators/xnnpack/windows_cpu_topology.h"
+#include "pthreadpool.h"  // from @pthreadpool
+#endif  // defined(_WIN32)
+
 #include "litert/c/internal/litert_accelerator_def.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
@@ -34,6 +54,186 @@ namespace litert {
 namespace {
 
 constexpr const char kCpuAcceleratorName[] = "CpuAccelerator";
+
+#if defined(_WIN32)
+// Process-wide Win32 thread-placement and EcoQoS controls for XNNPACK worker
+// pools. Entry points are resolved dynamically from kernel32.dll so builds
+// targeting older Windows SDKs continue to compile and load cleanly.
+class WindowsXnnpackThreadRuntime {
+ public:
+  struct PowerThrottlingState {
+    ULONG version;
+    ULONG control_mask;
+    ULONG state_mask;
+  };
+  static constexpr ULONG kPowerThrottlingVersion = 1;
+  static constexpr ULONG kPowerThrottlingExecutionSpeed = 0x1;
+
+  using SetProcessInfoFn = BOOL(WINAPI*)(HANDLE, PROCESS_INFORMATION_CLASS,
+                                         LPVOID, DWORD);
+  using SetThreadInfoFn = BOOL(WINAPI*)(HANDLE, THREAD_INFORMATION_CLASS,
+                                        LPVOID, DWORD);
+  using GetSystemCpuSetsFn = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG,
+                                           PULONG, HANDLE, ULONG);
+  using SetThreadCpuSetsFn = BOOL(WINAPI*)(HANDLE, const ULONG*, ULONG);
+  using SetThreadIdealProcessorExFn = BOOL(WINAPI*)(HANDLE, PPROCESSOR_NUMBER,
+                                                    PPROCESSOR_NUMBER);
+
+  static const WindowsXnnpackThreadRuntime& Get() {
+    static const WindowsXnnpackThreadRuntime* instance =
+        new WindowsXnnpackThreadRuntime();
+    return *instance;
+  }
+
+  void DisableThreadEcoQos() const {
+    if (set_thread_info_ == nullptr) return;
+    PowerThrottlingState state{kPowerThrottlingVersion,
+                               kPowerThrottlingExecutionSpeed, 0};
+    (void)set_thread_info_(GetCurrentThread(), ThreadPowerThrottling, &state,
+                           sizeof(state));
+  }
+
+  void ApplyThreadPlacement(size_t thread_id, size_t num_threads) const {
+    DisableThreadEcoQos();
+    // Apply P-core CPU set preferences only to delegate-owned worker threads
+    // (thread_id > 0) so we do not alter the caller thread's CPU set policy.
+    if (thread_id > 0 && set_thread_cpu_sets_ != nullptr &&
+        plan_.HasHybridPCores() && num_threads <= plan_.physical_p_cores) {
+      static_assert(sizeof(ULONG) == sizeof(uint32_t),
+                    "Windows ULONG must match uint32_t");
+      (void)set_thread_cpu_sets_(
+          GetCurrentThread(),
+          reinterpret_cast<const ULONG*>(plan_.p_core_cpu_set_ids.data()),
+          static_cast<ULONG>(plan_.p_core_cpu_set_ids.size()));
+    }
+    if (set_thread_ideal_processor_ex_ != nullptr &&
+        !plan_.physical_cores.empty()) {
+      const internal::PhysicalCoreSlot& slot =
+          plan_.physical_cores[thread_id % plan_.physical_cores.size()];
+      PROCESSOR_NUMBER ideal{};
+      ideal.Group = slot.group;
+      ideal.Number = slot.logical_processor_index;
+      ideal.Reserved = 0;
+      (void)set_thread_ideal_processor_ex_(GetCurrentThread(), &ideal, nullptr);
+    }
+  }
+
+ private:
+  WindowsXnnpackThreadRuntime() {
+    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+    if (kernel32 == nullptr) return;
+    set_process_info_ = reinterpret_cast<SetProcessInfoFn>(
+        GetProcAddress(kernel32, "SetProcessInformation"));
+    set_thread_info_ = reinterpret_cast<SetThreadInfoFn>(
+        GetProcAddress(kernel32, "SetThreadInformation"));
+    get_sys_cpu_sets_ = reinterpret_cast<GetSystemCpuSetsFn>(
+        GetProcAddress(kernel32, "GetSystemCpuSetInformation"));
+    set_thread_cpu_sets_ = reinterpret_cast<SetThreadCpuSetsFn>(
+        GetProcAddress(kernel32, "SetThreadSelectedCpuSets"));
+    set_thread_ideal_processor_ex_ =
+        reinterpret_cast<SetThreadIdealProcessorExFn>(
+            GetProcAddress(kernel32, "SetThreadIdealProcessorEx"));
+
+    if (set_process_info_ != nullptr) {
+      PowerThrottlingState state{kPowerThrottlingVersion,
+                                 kPowerThrottlingExecutionSpeed, 0};
+      (void)set_process_info_(GetCurrentProcess(), ProcessPowerThrottling,
+                              &state, sizeof(state));
+    }
+
+    if (get_sys_cpu_sets_ == nullptr) return;
+    ULONG needed_bytes = 0;
+    (void)get_sys_cpu_sets_(nullptr, 0, &needed_bytes, GetCurrentProcess(), 0);
+    if (needed_bytes == 0) return;
+
+    std::vector<uint64_t> buffer((needed_bytes + sizeof(uint64_t) - 1) /
+                                 sizeof(uint64_t));
+    if (!get_sys_cpu_sets_(
+            reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()),
+            needed_bytes, &needed_bytes, GetCurrentProcess(), 0)) {
+      return;
+    }
+
+    std::vector<internal::CpuSetDescriptor> descriptors;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(buffer.data());
+    for (ULONG off = 0; off + sizeof(DWORD) * 2 <= needed_bytes;) {
+      const auto* info =
+          reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(bytes + off);
+      if (info->Size == 0 || off + info->Size > needed_bytes) break;
+      if (info->Type == CpuSetInformation) {
+        descriptors.push_back(internal::CpuSetDescriptor{
+            static_cast<uint32_t>(info->CpuSet.Id),
+            static_cast<uint16_t>(info->CpuSet.Group),
+            static_cast<uint8_t>(info->CpuSet.LogicalProcessorIndex),
+            static_cast<uint8_t>(info->CpuSet.CoreIndex),
+            static_cast<uint8_t>(info->CpuSet.EfficiencyClass),
+        });
+      }
+      off += info->Size;
+    }
+    plan_ = internal::BuildWindowsCpuTopologyPlan(descriptors);
+  }
+
+  SetProcessInfoFn set_process_info_ = nullptr;
+  SetThreadInfoFn set_thread_info_ = nullptr;
+  GetSystemCpuSetsFn get_sys_cpu_sets_ = nullptr;
+  SetThreadCpuSetsFn set_thread_cpu_sets_ = nullptr;
+  SetThreadIdealProcessorExFn set_thread_ideal_processor_ex_ = nullptr;
+  internal::WindowsCpuTopologyPlan plan_;
+};
+
+// Configures each worker thread in the XNNPACK delegate's pthreadpool to opt
+// out of EcoQoS power throttling and hint distinct physical cores via
+// SetThreadIdealProcessorEx (plus P-core CPU sets on hybrid CPUs). This
+// prevents Windows 10 ThreadSeed shifts from co-scheduling pool workers onto
+// SMT siblings when earlier threads were spawned before engine creation.
+void ConfigureWindowsXnnpackThreadPool(TfLiteDelegate* delegate) {
+  if (delegate == nullptr) return;
+  pthreadpool_t pool =
+      static_cast<pthreadpool_t>(TfLiteXNNPackDelegateGetThreadPool(delegate));
+  if (pool == nullptr) return;
+  const size_t num_threads = pthreadpool_get_threads_count(pool);
+  if (num_threads <= 1) return;
+
+  struct WorkerInitCtx {
+    const WindowsXnnpackThreadRuntime* rt;
+    size_t num_threads;
+    std::chrono::steady_clock::time_point deadline;
+    std::unique_ptr<std::atomic<uint8_t>[]> seen;
+    std::atomic<size_t> arrived{0};
+  };
+
+  auto seen = std::make_unique<std::atomic<uint8_t>[]>(num_threads);
+  for (size_t i = 0; i < num_threads; ++i) {
+    seen[i].store(0, std::memory_order_relaxed);
+  }
+  WorkerInitCtx ctx{
+      &WindowsXnnpackThreadRuntime::Get(),
+      num_threads,
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(10),
+      std::move(seen),
+  };
+
+  pthreadpool_parallelize_1d_with_thread(
+      pool,
+      [](void* raw, size_t thread_id, size_t /*item*/) {
+        auto* c = static_cast<WorkerInitCtx*>(raw);
+        if (thread_id >= c->num_threads ||
+            c->seen[thread_id].exchange(1, std::memory_order_acq_rel) != 0) {
+          return;
+        }
+        c->rt->ApplyThreadPlacement(thread_id, c->num_threads);
+        c->arrived.fetch_add(1, std::memory_order_acq_rel);
+        // Yield briefly so sibling workers pick up their own item instead of
+        // one fast thread stealing all items.
+        while (c->arrived.load(std::memory_order_acquire) < c->num_threads &&
+               std::chrono::steady_clock::now() < c->deadline) {
+          SwitchToThread();
+        }
+      },
+      &ctx, num_threads, /*flags=*/0);
+}
+#endif  // defined(_WIN32)
 
 struct CpuAcceleratorVersion {
   static constexpr int kMajor = 1;
@@ -103,6 +303,11 @@ class CpuAccelerator final
     LITERT_RETURN_IF_ERROR(xnnpack_delegate != nullptr,
                            ErrorStatusBuilder(kLiteRtStatusErrorRuntimeFailure))
         << "XNNPack delegate failed to be created.";
+
+#if defined(_WIN32)
+    ConfigureWindowsXnnpackThreadPool(
+        reinterpret_cast<TfLiteDelegate*>(xnnpack_delegate));
+#endif  // defined(_WIN32)
 
     const bool use_single_delegate_hint =
         parsed_options.hint_fully_delegated_to_single_delegate &&
