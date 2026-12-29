@@ -44,6 +44,11 @@ struct LiteRtRuntimeOptionsT {
   // active.
   std::vector<std::string> selected_signature_keys;
 
+  // If true, creating a compiled model fails when the compiler plugins fail,
+  // instead of running the model without compiler plugins (see
+  // litert::internal::CheckFallbackAfterPluginFailure).
+  bool fail_on_compiler_plugin_error = false;
+
   static const char* Identifier() { return "runtime_options_string"; }
 };
 

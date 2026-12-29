@@ -30,6 +30,8 @@
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/nvidia/cache_layout.h"
+#include "litert/vendors/nvidia/dispatch/page_lock_test_answers.h"
+#include "litert/vendors/nvidia/upload_buffer.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 
 namespace litert::nvidia {
@@ -534,6 +536,9 @@ TEST_F(TopKCandidatesCApiTest, FusedTopKSwitchMatchesDirectAcrossShapes) {
 }
 
 constexpr char kZeroCopyUpload[] = "LITERT_NVIDIA_DISPATCH_ZEROCOPY_UPLOAD";
+// "0" makes the host results pageable memory, as they are where the driver
+// gives out no page-locked memory for them, memory the device maps included.
+constexpr char kPinnedUploadBuffers[] = "LITERT_NVIDIA_PINNED_UPLOAD_BUFFERS";
 
 using Selector =
     std::unique_ptr<void, decltype(&LiteRtDispatchNvidiaTopKCandidatesDestroy)>;
@@ -547,6 +552,9 @@ Selector NewSelector(const char* mode) {
 }
 
 // These selectors only see direct calls: there is no producing invocation.
+// Their tests create them with LITERT_NVIDIA_DISPATCH_FUSED_TOPK=0: a selector
+// that fuses registers the logits it reads, and counts each later call that
+// finds no invocation's candidates as a fallback.
 void DestroyAndCheckCounts(Selector& selector, unsigned long long calls,
                            unsigned long long zero_copy) {
   testing::internal::CaptureStderr();
@@ -592,6 +600,8 @@ TEST_F(TopKCandidatesCApiTest, ZeroCopyMatchesCopiesAcrossResultBufferGrowth) {
     int rows;
     int k;
   } kShapes[] = {{1, 1}, {1, 64}, {5, 64}, {5, 819}, {5, 820}, {1, 64}};
+  // The mapped results below are page-locked memory.
+  ScopedEnvVar page_locked(kPinnedUploadBuffers, "1");
   ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
   for (const char* tiled : {"0", "1"}) {
     ScopedEnvVar tiling("LITERT_NVIDIA_DISPATCH_TILED_TOPK", tiled);
@@ -636,6 +646,8 @@ TEST_F(TopKCandidatesCApiTest, ZeroCopyMatchesCopiesAcrossResultBufferGrowth) {
 }
 
 TEST_F(TopKCandidatesCApiTest, ZeroCopyMatchesCopiesWithANanRow) {
+  // The mapped results below are page-locked memory.
+  ScopedEnvVar page_locked(kPinnedUploadBuffers, "1");
   ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
   auto mapped = NewSelector("1");
   auto copied = NewSelector("0");
@@ -663,10 +675,13 @@ TEST_F(TopKCandidatesCApiTest, ZeroCopyMatchesCopiesWithANanRow) {
 }
 
 TEST_F(TopKCandidatesCApiTest, ZeroCopySwitchRespectsExistingResultBuffers) {
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
   std::mt19937 gen(53);
   const auto values = RandomLogits(4096, gen);
   SetLogits(values, 1, /*fp16=*/false);
   ASSERT_FALSE(HasFatalFailure());
+  // The mapped results below are page-locked memory.
+  ScopedEnvVar page_locked(kPinnedUploadBuffers, "1");
   const auto expected = OrderedTopK(values.data(), 4096, 64);
   const auto check = [&](const Selector& selector, const char* mode) {
     const auto result =
@@ -706,6 +721,219 @@ TEST_F(TopKCandidatesCApiTest, RepeatedlyCreatesAndDestroysZeroCopySelectors) {
   }
   EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+}
+
+// Selects with the zero-copy upload as `mode` says and host buffers that are
+// allocated, when the call allocates them, as page-locked memory or, with
+// `pageable`, as pageable memory: what they are where the driver gives out no
+// page-locked memory for them.
+Selection SelectWith(const Selector& selector, const char* mode, bool pageable,
+                     LiteRtTensorBuffer logits, int rows, int vocab, int k) {
+  ScopedEnvVar buffers(kPinnedUploadBuffers, pageable ? "0" : "1");
+  return SelectWithMode(selector, mode, logits, rows, vocab, k);
+}
+
+// DestroyAndCheckCounts, and whether the selector said that its host results
+// were pageable memory with no device addresses.
+void DestroyAndCheckKind(Selector& selector, unsigned long long calls,
+                         unsigned long long zero_copy, bool pageable) {
+  testing::internal::CaptureStderr();
+  selector.reset();
+  const std::string log = testing::internal::GetCapturedStderr();
+  std::fputs(log.c_str(), stderr);
+  constexpr char kPrefix[] = "NVIDIA CUDA top-k candidate selection completed ";
+  const size_t pos = log.find(kPrefix);
+  ASSERT_NE(pos, std::string::npos) << log;
+  unsigned long long actual_calls, actual_zero_copy;
+  const int parsed = std::sscanf(
+      log.c_str() + pos + sizeof(kPrefix) - 1,
+      "%llu calls (fused top-k: 0 taken, 0 fallbacks), %llu zero-copy",
+      &actual_calls, &actual_zero_copy);
+  ASSERT_EQ(parsed, 2) << log;
+  EXPECT_EQ(actual_calls, calls);
+  EXPECT_EQ(actual_zero_copy, zero_copy);
+  EXPECT_EQ(log.find("the host results are pageable memory", pos) !=
+                std::string::npos,
+            pageable)
+      << log;
+}
+
+// Host results in pageable memory hold the candidates page-locked ones hold,
+// across the growth of the result buffers. They are pageable also where the
+// zero-copy upload would have them be host memory the device maps, which is
+// page-locked as well: the candidates are then copied to them.
+TEST_F(TopKCandidatesCApiTest, PageableResultsMatchPageLockedAcrossGrowth) {
+  constexpr struct {
+    int rows;
+    int k;
+  } kShapes[] = {{1, 1}, {1, 64}, {5, 64}, {5, 820}, {1, 64}};
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+  for (const char* tiled : {"0", "1"}) {
+    ScopedEnvVar tiling("LITERT_NVIDIA_DISPATCH_TILED_TOPK", tiled);
+    for (bool fp16 : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "tiled=" << tiled << " fp16=" << fp16);
+      std::mt19937 gen(56);
+      auto locked = NewSelector("0");
+      auto pageable = NewSelector("1");
+      for (auto [rows, k] : kShapes) {
+        SCOPED_TRACE(testing::Message() << "rows=" << rows << " k=" << k);
+        auto values = RandomLogits(rows * kVocab, gen);
+        if (fp16) {
+          for (float& value : values) {
+            value = __half2float(__float2half_rn(value));
+          }
+        }
+        SetLogits(values, rows, fp16);
+        ASSERT_FALSE(HasFatalFailure());
+
+        const auto a = SelectWith(locked, "0", /*pageable=*/false,
+                                  logits_.handle(), rows, kVocab, k);
+        const auto b = SelectWith(pageable, "1", /*pageable=*/true,
+                                  logits_.handle(), rows, kVocab, k);
+        ASSERT_EQ(a.status, kLiteRtStatusOk);
+        ASSERT_EQ(b.status, kLiteRtStatusOk);
+        EXPECT_EQ(b.ids, a.ids);
+        EXPECT_EQ(b.values, a.values);
+        EXPECT_EQ(b.flags, a.flags);
+        EXPECT_EQ(b.flags, std::vector<int32_t>(rows, 0));
+        for (int row = 0; row < rows; ++row) {
+          EXPECT_EQ(Row(b.ids, b.values, row, k),
+                    OrderedTopK(values.data() + row * kVocab, kVocab, k))
+              << "row=" << row;
+        }
+      }
+      DestroyAndCheckKind(locked, /*calls=*/5, /*zero_copy=*/0,
+                          /*pageable=*/false);
+      DestroyAndCheckKind(pageable, /*calls=*/5, /*zero_copy=*/0,
+                          /*pageable=*/true);
+    }
+  }
+}
+
+// Result buffers that grow are replaced by ones of the kind the driver gives
+// then, and each set is freed as the kind it is: host memory the device maps,
+// pageable memory, mapped memory again, and the other way around.
+TEST_F(TopKCandidatesCApiTest, ResultsChangeKindOfHostMemoryAsTheyGrow) {
+  constexpr int kCandidates[] = {1, 8, 64};
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+  std::mt19937 gen(57);
+  const auto values = RandomLogits(4096, gen);
+  SetLogits(values, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  for (const bool pageable_first : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "pageable_first=" << pageable_first);
+    auto selector = NewSelector("1");
+    bool pageable = pageable_first;
+    for (const int k : kCandidates) {
+      SCOPED_TRACE(testing::Message() << "k=" << k);
+      const auto result = SelectWith(selector, "1", pageable, logits_.handle(),
+                                     1, 4096, k);
+      ASSERT_EQ(result.status, kLiteRtStatusOk);
+      EXPECT_EQ(result.flags, std::vector<int32_t>{0});
+      EXPECT_EQ(Row(result.ids, result.values, 0, k),
+                OrderedTopK(values.data(), 4096, k));
+      pageable = !pageable;
+    }
+    // The mapped results were written in place; the last ones tell the kind.
+    DestroyAndCheckKind(selector, /*calls=*/3,
+                        /*zero_copy=*/pageable_first ? 1 : 2,
+                        /*pageable=*/pageable_first);
+  }
+}
+
+// A driver that refuses page-locked memory for one of the three host
+// results, the first, the second or the third, with either status a refusal
+// comes with: all three are pageable memory and hold the right candidates,
+// the error of the refusal is not left behind, and the driver is not asked
+// again, not for larger results and not for another selector's, which would
+// have been host memory the device maps.
+TEST_F(TopKCandidatesCApiTest, PageLockRefusalLeavesTheHostResultsPageable) {
+  ScopedEnvVar page_locked(kPinnedUploadBuffers, "1");
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+  std::mt19937 gen(58);
+  const auto values = RandomLogits(4096, gen);
+  SetLogits(values, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  for (const int status :
+       {kCudaErrorMemoryAllocation, kCudaErrorAlreadyMapped}) {
+    for (const int refused : {0, 1, 2}) {
+      SCOPED_TRACE(testing::Message()
+                   << "status=" << status << " refused=" << refused);
+      ScopedPageLockAnswers driver(status, /*first_answered=*/refused);
+      auto selector = NewSelector("0");
+      for (const int k : {8, 64}) {
+        SCOPED_TRACE(testing::Message() << "k=" << k);
+        const auto result =
+            SelectWithMode(selector, "0", logits_.handle(), 1, 4096, k);
+        ASSERT_EQ(result.status, kLiteRtStatusOk);
+        EXPECT_EQ(result.flags, std::vector<int32_t>{0});
+        EXPECT_EQ(Row(result.ids, result.values, 0, k),
+                  OrderedTopK(values.data(), 4096, k));
+      }
+      // The refusal left its error behind, and the selector took it away.
+      EXPECT_TRUE(driver.left_error());
+      EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+      // Asked for the results up to the one that was refused: the ones after
+      // it and the larger ones are pageable unasked.
+      EXPECT_EQ(driver.requests(), refused + 1);
+      EXPECT_EQ(driver.driver_failures(), 0);
+      EXPECT_TRUE(PinnedUploadBuffersRefused().load());
+
+      auto mapped = NewSelector("1");
+      const auto result =
+          SelectWithMode(mapped, "1", logits_.handle(), 1, 4096, 8);
+      ASSERT_EQ(result.status, kLiteRtStatusOk);
+      EXPECT_EQ(Row(result.ids, result.values, 0, 8),
+                OrderedTopK(values.data(), 4096, 8));
+      EXPECT_EQ(driver.requests(), refused + 1);
+      DestroyAndCheckKind(selector, /*calls=*/2, /*zero_copy=*/0,
+                          /*pageable=*/true);
+      DestroyAndCheckKind(mapped, /*calls=*/1, /*zero_copy=*/0,
+                          /*pageable=*/true);
+    }
+  }
+}
+
+// Any other error of cudaMallocHost, for the first, the second or the third
+// host result, fails the call and is not taken for a refusal: the results
+// that were page-locked before it are released, nothing is remembered, and
+// the call after it asks the driver, is given page-locked memory and
+// succeeds.
+TEST_F(TopKCandidatesCApiTest,
+       AnotherPageLockErrorFailsTheCallAndIsNotRemembered) {
+  ScopedEnvVar page_locked(kPinnedUploadBuffers, "1");
+  ScopedEnvVar direct("LITERT_NVIDIA_DISPATCH_FUSED_TOPK", "0");
+  std::mt19937 gen(59);
+  const auto values = RandomLogits(4096, gen);
+  SetLogits(values, 1, /*fp16=*/false);
+  ASSERT_FALSE(HasFatalFailure());
+  for (const int failed : {0, 1, 2}) {
+    SCOPED_TRACE(testing::Message() << "failed=" << failed);
+    ScopedPageLockAnswers driver(static_cast<int>(cudaErrorInvalidValue),
+                                 /*first_answered=*/failed);
+    auto selector = NewSelector("0");
+    const auto refused =
+        SelectWithMode(selector, "0", logits_.handle(), 1, 4096, 8);
+    EXPECT_EQ(refused.status, kLiteRtStatusErrorRuntimeFailure);
+    EXPECT_EQ(driver.requests(), failed + 1);
+    EXPECT_EQ(driver.driver_failures(), 0);
+    EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+    // The error the failing call left behind is this test's to take away.
+    static_cast<void>(cudaGetLastError());
+
+    driver.AskTheDriver();
+    const auto result =
+        SelectWithMode(selector, "0", logits_.handle(), 1, 4096, 8);
+    ASSERT_EQ(result.status, kLiteRtStatusOk);
+    EXPECT_EQ(result.flags, std::vector<int32_t>{0});
+    EXPECT_EQ(Row(result.ids, result.values, 0, 8),
+              OrderedTopK(values.data(), 4096, 8));
+    EXPECT_EQ(driver.requests(), 3);
+    EXPECT_EQ(driver.driver_failures(), 0);
+    EXPECT_FALSE(PinnedUploadBuffersRefused().load());
+    DestroyAndCheckKind(selector, /*calls=*/1, /*zero_copy=*/0,
+                        /*pageable=*/false);
+  }
 }
 
 TEST_F(TopKCandidatesCApiTest, ReportsTopKResultTimingWhenRequested) {

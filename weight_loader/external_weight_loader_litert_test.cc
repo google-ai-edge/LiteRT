@@ -27,10 +27,12 @@
 #include <cstring>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>  // NOLINT(build/c++11)
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -58,6 +60,7 @@
 #include "litert/c/litert_model_types.h"
 #include "litert/cc/internal/scoped_file.h"
 #include "litert/cc/internal/scoped_weight_source.h"
+#include "weight_loader/weight_file_range.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace weight_loader {
@@ -1326,6 +1329,8 @@ TEST(WeightLoaderAbiTest, VirtualMethodsReturnAbiStableTypes) {
       kReturnsAbiStableType<&WeightLoader::DiscardExternalWeightByBuffer>);
   static_assert(
       kReturnsAbiStableType<&WeightLoader::ReleaseExternalWeightByBuffer>);
+  static_assert(
+      kReturnsAbiStableType<&WeightLoader::GetExternalWeightFileRange>);
 #if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
   static_assert(kReturnsAbiStableType<&WeightLoader::UploadWeightsOnWeb>);
 #endif  // defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
@@ -1346,6 +1351,9 @@ TEST(WeightLoaderAbiTest, VirtualMethodsReturnAbiStableTypes) {
                      LiteRtStatus>);
   static_assert(
       std::is_same_v<ReturnTypeOf<&WeightLoader::ReleaseExternalWeightByBuffer>,
+                     LiteRtStatus>);
+  static_assert(
+      std::is_same_v<ReturnTypeOf<&WeightLoader::GetExternalWeightFileRange>,
                      LiteRtStatus>);
 #if defined(__EMSCRIPTEN__) && LITERT_HAS_WEBGPU_SUPPORT
   static_assert(std::is_same_v<ReturnTypeOf<&WeightLoader::UploadWeightsOnWeb>,
@@ -1403,6 +1411,658 @@ TEST(WeightLoaderAbiTest, ReportsErrorsAsLiteRtStatusThroughInterface) {
             kLiteRtStatusOk);
   EXPECT_EQ(loader->ReleaseExternalWeightByBuffer(kExternalBufferId),
             kLiteRtStatusOk);
+}
+
+// --- GetExternalWeightFileRange ---------------------------------------------
+
+// Offsets that are multiples of 64: a buffer that is mapped must be aligned.
+constexpr uint64_t kRangeFirstOffset = 64;
+constexpr uint64_t kRangeFirstLength = 8;
+constexpr uint64_t kRangeSecondOffset = 192;
+constexpr uint64_t kRangeSecondLength = 16;
+
+// A model with two external buffers in one group: bytes [64, 72) and
+// [192, 208).
+ModelBuffer BuildFileRangeModel(absl::string_view group_name) {
+  return BuildModelWithTwoExternalBuffers(group_name, kRangeFirstOffset,
+                                          kRangeFirstLength, kRangeSecondOffset,
+                                          kRangeSecondLength);
+}
+
+// The position of an open file, and a way to set it.
+int64_t GetFilePosition(ScopedFile::PlatformFile file) {
+#if defined(_WIN32)
+  LARGE_INTEGER zero;
+  zero.QuadPart = 0;
+  LARGE_INTEGER position;
+  position.QuadPart = -1;
+  SetFilePointerEx(file, zero, &position, FILE_CURRENT);
+  return position.QuadPart;
+#else
+  return lseek(file, 0, SEEK_CUR);
+#endif
+}
+
+void SetFilePosition(ScopedFile::PlatformFile file, int64_t position) {
+#if defined(_WIN32)
+  LARGE_INTEGER target;
+  target.QuadPart = position;
+  ASSERT_TRUE(SetFilePointerEx(file, target, nullptr, FILE_BEGIN));
+#else
+  ASSERT_EQ(lseek(file, position, SEEK_SET), position);
+#endif
+}
+
+// A loader whose group is the section [section_offset, section_offset +
+// section_length) of a scoped file. `*platform_file` is the loader's
+// descriptor or handle of that file.
+std::unique_ptr<WeightLoader> CreateScopedFileRangeLoader(
+    const ModelBuffer& model, absl::string_view group_name,
+    const std::string& file_path, uint64_t section_offset,
+    uint64_t section_length, ScopedFile::PlatformFile* platform_file) {
+  auto scoped_file_or = ScopedFile::Open(file_path);
+  EXPECT_TRUE(scoped_file_or.ok());
+  if (!scoped_file_or.ok()) {
+    return nullptr;
+  }
+  *platform_file = scoped_file_or->file();
+  ScopedWeightSource::SectionMap sections;
+  sections.emplace(
+      std::string(group_name),
+      ScopedWeightSection{.offset = section_offset, .length = section_length});
+  return CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), model.model(), /*model_directory=*/std::nullopt,
+      std::make_unique<ScopedWeightSource>(std::move(*scoped_file_or),
+                                           std::move(sections)));
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeForScopedSource) {
+  constexpr absl::string_view kGroupName = "range_scoped_group";
+  constexpr uint64_t kSectionOffset = 4096 + 128;
+  std::string section(256, '\0');
+  for (size_t i = 0; i < section.size(); ++i) {
+    section[i] = static_cast<char>('!' + i % 90);
+  }
+  const std::string contents =
+      std::string(kSectionOffset, '.') + section + "trailing bytes";
+  const std::string path = WriteWeightsFile("range_scoped.bin", contents);
+  auto model = BuildFileRangeModel(kGroupName);
+
+  ScopedFile::PlatformFile platform_file = ScopedFile::kInvalidPlatformFile;
+  auto loader = CreateScopedFileRangeLoader(
+      model, kGroupName, path, kSectionOffset, section.size(), &platform_file);
+  ASSERT_NE(loader, nullptr);
+  // The loader's descriptor has a position of its own, which must survive.
+  ASSERT_NO_FATAL_FAILURE(SetFilePosition(platform_file, 7));
+
+  WeightFileRange first;
+  ASSERT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &first),
+            kLiteRtStatusOk);
+  EXPECT_EQ(first.struct_size, sizeof(WeightFileRange));
+  // offset == section offset + buffer offset.
+  EXPECT_EQ(first.offset, kSectionOffset + kRangeFirstOffset);
+  EXPECT_EQ(first.length, kRangeFirstLength);
+  ASSERT_NE(first.path, nullptr);
+  EXPECT_STREQ(first.path, "");
+
+  WeightFileRange second;
+  ASSERT_EQ(
+      loader->GetExternalWeightFileRange(kDuplicateExternalBufferId, &second),
+      kLiteRtStatusOk);
+  EXPECT_EQ(second.offset, kSectionOffset + kRangeSecondOffset);
+  EXPECT_EQ(second.length, kRangeSecondLength);
+
+#if defined(_WIN32)
+  // The loader's handle is returned.
+  EXPECT_EQ(first.fd, -1);
+  EXPECT_EQ(first.os_file_handle, platform_file);
+  EXPECT_EQ(second.os_file_handle, platform_file);
+#else
+  // The loader's descriptor is returned, not a duplicate.
+  EXPECT_EQ(first.fd, platform_file);
+  EXPECT_EQ(first.os_file_handle, nullptr);
+  EXPECT_EQ(second.fd, platform_file);
+  // The bytes at the range are the buffer's.
+  std::string bytes(kRangeFirstLength, '\0');
+  ASSERT_EQ(pread(first.fd, bytes.data(), first.length, first.offset),
+            static_cast<ssize_t>(first.length));
+  EXPECT_EQ(bytes, section.substr(kRangeFirstOffset, kRangeFirstLength));
+  bytes.assign(kRangeSecondLength, '\0');
+  ASSERT_EQ(pread(second.fd, bytes.data(), second.length, second.offset),
+            static_cast<ssize_t>(second.length));
+  EXPECT_EQ(bytes, section.substr(kRangeSecondOffset, kRangeSecondLength));
+#endif
+
+  // The file position of the loader's descriptor is unchanged.
+  EXPECT_EQ(GetFilePosition(platform_file), 7);
+  // Nothing was mapped to answer.
+  EXPECT_EQ(loader->GetExternalWeightByBuffer(kExternalBufferId), nullptr);
+  EXPECT_EQ(loader->GetExternalWeightByBuffer(kDuplicateExternalBufferId),
+            nullptr);
+
+  // The answer is the same once the buffer is mapped, and after it is
+  // released.
+  WeightAccessRequest request;
+  request.cpu = true;
+  ASSERT_EQ(loader->PrepareAccessForBuffer(kExternalBufferId, request,
+                                           /*env=*/nullptr),
+            kLiteRtStatusOk);
+  WeightFileRange again;
+  ASSERT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &again),
+            kLiteRtStatusOk);
+  EXPECT_EQ(again.offset, first.offset);
+  EXPECT_EQ(again.length, first.length);
+  EXPECT_EQ(again.fd, first.fd);
+  EXPECT_EQ(again.os_file_handle, first.os_file_handle);
+  ASSERT_EQ(loader->ReleaseExternalWeightByBuffer(kExternalBufferId),
+            kLiteRtStatusOk);
+  ASSERT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &again),
+            kLiteRtStatusOk);
+  EXPECT_EQ(again.offset, first.offset);
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeForGroupPath) {
+  constexpr absl::string_view kGroupName = "range_weights.bin";
+  auto model = BuildFileRangeModel(kGroupName);
+  const std::string directory = ::testing::TempDir();
+  const char last = directory.empty() ? '/' : directory.back();
+  const std::string expected_path = directory +
+                                    (last == '/' || last == '\\' ? "" : "/") +
+                                    std::string(kGroupName);
+
+  // The file does not have to exist: the loader neither opens nor reads it.
+  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
+                                         /*model_directory=*/directory,
+                                         /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(loader, nullptr);
+  WeightFileRange first;
+  ASSERT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &first),
+            kLiteRtStatusOk);
+  EXPECT_EQ(first.struct_size, sizeof(WeightFileRange));
+  EXPECT_EQ(first.fd, -1);
+  EXPECT_EQ(first.os_file_handle, nullptr);
+  ASSERT_NE(first.path, nullptr);
+  EXPECT_EQ(std::string(first.path), expected_path);
+  EXPECT_EQ(first.offset, kRangeFirstOffset);
+  EXPECT_EQ(first.length, kRangeFirstLength);
+
+  WeightFileRange second;
+  ASSERT_EQ(
+      loader->GetExternalWeightFileRange(kDuplicateExternalBufferId, &second),
+      kLiteRtStatusOk);
+  EXPECT_EQ(second.offset, kRangeSecondOffset);
+  EXPECT_EQ(second.length, kRangeSecondLength);
+  // One string per group, owned by the loader: the pointer is stable.
+  EXPECT_EQ(second.path, first.path);
+  WeightFileRange again;
+  ASSERT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &again),
+            kLiteRtStatusOk);
+  EXPECT_EQ(again.path, first.path);
+  EXPECT_EQ(loader->GetExternalWeightByBuffer(kExternalBufferId), nullptr);
+
+  // Without a model directory the group name is the path.
+  auto bare_loader =
+      CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
+                               /*model_directory=*/std::nullopt,
+                               /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(bare_loader, nullptr);
+  WeightFileRange bare;
+  ASSERT_EQ(bare_loader->GetExternalWeightFileRange(kExternalBufferId, &bare),
+            kLiteRtStatusOk);
+  EXPECT_STREQ(bare.path, "range_weights.bin");
+
+  // An absolute group name is the path, whatever the model directory.
+  auto absolute_model = BuildFileRangeModel(expected_path);
+  auto absolute_loader = CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), absolute_model.model(),
+      /*model_directory=*/std::string("some/other/directory"),
+      /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(absolute_loader, nullptr);
+  WeightFileRange absolute;
+  ASSERT_EQ(
+      absolute_loader->GetExternalWeightFileRange(kExternalBufferId, &absolute),
+      kLiteRtStatusOk);
+  EXPECT_EQ(std::string(absolute.path), expected_path);
+
+  // A scoped source that does not have the group leaves it a file path.
+  const std::string other_path = WriteWeightsFile("range_other.bin", "0123");
+  ScopedFile::PlatformFile platform_file = ScopedFile::kInvalidPlatformFile;
+  auto mixed_loader = CreateScopedFileRangeLoader(
+      model, "some_other_group", other_path, 0, 4, &platform_file);
+  ASSERT_NE(mixed_loader, nullptr);
+  WeightFileRange mixed;
+  ASSERT_EQ(mixed_loader->GetExternalWeightFileRange(kExternalBufferId, &mixed),
+            kLiteRtStatusOk);
+  EXPECT_EQ(mixed.fd, -1);
+  EXPECT_EQ(mixed.os_file_handle, nullptr);
+  EXPECT_STREQ(mixed.path, "range_weights.bin");
+  EXPECT_EQ(mixed.offset, kRangeFirstOffset);
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeUnsupportedForHostMemory) {
+  constexpr absl::string_view kGroupName = "range_memory_group";
+  const std::string payload(64, 'm');
+  auto model = BuildFileRangeModel(kGroupName);
+  WeightInMemoryMap group_map;
+  group_map[std::string(kGroupName)] = absl::MakeConstSpan(
+      reinterpret_cast<const std::byte*>(payload.data()), payload.size());
+
+  // Also with a model directory: the group is in memory, not in that file.
+  for (const bool with_directory : {false, true}) {
+    auto loader = CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), model.model(),
+        with_directory ? std::optional<std::string>(::testing::TempDir())
+                       : std::nullopt,
+        /*scoped_weight_source=*/nullptr, &group_map);
+    ASSERT_NE(loader, nullptr);
+    WeightFileRange range;
+    range.fd = 123;
+    range.offset = 456;
+    range.length = 789;
+    EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &range),
+              kLiteRtStatusErrorUnsupported);
+    EXPECT_EQ(
+        loader->GetExternalWeightFileRange(kDuplicateExternalBufferId, &range),
+        kLiteRtStatusErrorUnsupported);
+    // A failed call leaves the range as it was.
+    EXPECT_EQ(range.fd, 123);
+    EXPECT_EQ(range.offset, 456);
+    EXPECT_EQ(range.length, 789);
+    EXPECT_STREQ(range.path, "");
+  }
+
+  // A memory map that does not have the group does not hide its file.
+  WeightInMemoryMap other_map;
+  other_map["some_other_group"] = absl::MakeConstSpan(
+      reinterpret_cast<const std::byte*>(payload.data()), payload.size());
+  auto loader = CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), model.model(), /*model_directory=*/std::nullopt,
+      /*scoped_weight_source=*/nullptr, &other_map);
+  ASSERT_NE(loader, nullptr);
+  WeightFileRange range;
+  EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &range),
+            kLiteRtStatusOk);
+  EXPECT_STREQ(range.path, "range_memory_group");
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeUnknownIdIsNotFound) {
+  constexpr absl::string_view kGroupName = "range_unknown.bin";
+  constexpr uint32_t kUnknownExternalBufferId = 1234;
+  auto model = BuildFileRangeModel(kGroupName);
+  auto loader = CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), model.model(),
+      /*model_directory=*/std::string(::testing::TempDir()),
+      /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(loader, nullptr);
+
+  WeightFileRange range;
+  range.offset = 456;
+  EXPECT_EQ(
+      loader->GetExternalWeightFileRange(kUnknownExternalBufferId, &range),
+      kLiteRtStatusErrorNotFound);
+  EXPECT_EQ(loader->GetExternalWeightFileRange(0, &range),
+            kLiteRtStatusErrorNotFound);
+  EXPECT_EQ(loader->GetExternalWeightFileRange(0xFFFFFFFFu, &range),
+            kLiteRtStatusErrorNotFound);
+  EXPECT_EQ(range.offset, 456);
+
+  // A null range is an invalid argument, for a known and for an unknown id.
+  EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, nullptr),
+            kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(
+      loader->GetExternalWeightFileRange(kUnknownExternalBufferId, nullptr),
+      kLiteRtStatusErrorInvalidArgument);
+  // So is a range too small to hold even its own size.
+  WeightFileRange empty;
+  empty.struct_size = 0;
+  EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &empty),
+            kLiteRtStatusErrorInvalidArgument);
+
+  // The known ids are found.
+  EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &range),
+            kLiteRtStatusOk);
+  EXPECT_EQ(
+      loader->GetExternalWeightFileRange(kDuplicateExternalBufferId, &range),
+      kLiteRtStatusOk);
+
+  // A model with no external buffer knows no id.
+  auto plain_model = BuildModelWithoutExternalWeights();
+  auto plain_loader = CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), plain_model.model(),
+      /*model_directory=*/std::nullopt, /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(plain_loader, nullptr);
+  EXPECT_EQ(plain_loader->GetExternalWeightFileRange(kExternalBufferId, &range),
+            kLiteRtStatusErrorNotFound);
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeRejectsSliceBeyondSection) {
+  constexpr absl::string_view kGroupName = "range_short_group";
+  constexpr uint64_t kSectionOffset = 100;
+  const std::string contents(1024, 's');
+  const std::string path = WriteWeightsFile("range_short.bin", contents);
+  auto model = BuildFileRangeModel(kGroupName);
+
+  // The buffers end at bytes 72 and 208 of their section.
+  struct Case {
+    uint64_t section_length;
+    LiteRtStatus first;
+    LiteRtStatus second;
+  };
+  const LiteRtStatus kBad = kLiteRtStatusErrorInvalidArgument;
+  const Case cases[] = {
+      {0, kBad, kBad},
+      {63, kBad, kBad},
+      {64, kBad, kBad},
+      {71, kBad, kBad},
+      {72, kLiteRtStatusOk, kBad},
+      {192, kLiteRtStatusOk, kBad},
+      {207, kLiteRtStatusOk, kBad},
+      {208, kLiteRtStatusOk, kLiteRtStatusOk},
+      {209, kLiteRtStatusOk, kLiteRtStatusOk},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.section_length);
+    ScopedFile::PlatformFile platform_file = ScopedFile::kInvalidPlatformFile;
+    auto loader =
+        CreateScopedFileRangeLoader(model, kGroupName, path, kSectionOffset,
+                                    c.section_length, &platform_file);
+    ASSERT_NE(loader, nullptr);
+    WeightFileRange first;
+    first.offset = 456;
+    EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &first),
+              c.first);
+    EXPECT_EQ(first.offset, c.first == kLiteRtStatusOk
+                                ? kSectionOffset + kRangeFirstOffset
+                                : 456);
+    WeightFileRange second;
+    second.offset = 456;
+    EXPECT_EQ(
+        loader->GetExternalWeightFileRange(kDuplicateExternalBufferId, &second),
+        c.second);
+    EXPECT_EQ(second.offset, c.second == kLiteRtStatusOk
+                                 ? kSectionOffset + kRangeSecondOffset
+                                 : 456);
+  }
+
+  // Sections at the very end of the 64-bit offset range. Neither the offset
+  // of a buffer in the file (section offset + buffer offset) nor its end
+  // (that offset + its length) may wrap around.
+  const uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  struct WrapCase {
+    uint64_t section_offset;
+    LiteRtStatus first;   // the buffer at [64, 72) of the section
+    LiteRtStatus second;  // the buffer at [192, 208) of the section
+  };
+  const WrapCase wrap_cases[] = {
+      // section offset + 64 wraps.
+      {kMax - 4, kBad, kBad},
+      {kMax - 63, kBad, kBad},
+      // section offset + 64 fits, the end of the first buffer wraps.
+      {kMax - 64, kBad, kBad},
+      {kMax - 68, kBad, kBad},
+      {kMax - 71, kBad, kBad},
+      // The first buffer ends exactly at the last offset.
+      {kMax - 72, kLiteRtStatusOk, kBad},
+      // The second buffer: offset fits, end wraps; then ends at the last
+      // offset.
+      {kMax - 200, kLiteRtStatusOk, kBad},
+      {kMax - 207, kLiteRtStatusOk, kBad},
+      {kMax - 208, kLiteRtStatusOk, kLiteRtStatusOk},
+  };
+  for (const WrapCase& c : wrap_cases) {
+    SCOPED_TRACE(kMax - c.section_offset);
+    ScopedFile::PlatformFile platform_file = ScopedFile::kInvalidPlatformFile;
+    auto loader = CreateScopedFileRangeLoader(
+        model, kGroupName, path, c.section_offset, 256, &platform_file);
+    ASSERT_NE(loader, nullptr);
+    WeightFileRange first;
+    EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &first),
+              c.first);
+    if (c.first == kLiteRtStatusOk) {
+      EXPECT_EQ(first.offset, c.section_offset + kRangeFirstOffset);
+      EXPECT_LE(first.offset, kMax - first.length);
+    }
+    WeightFileRange second;
+    EXPECT_EQ(
+        loader->GetExternalWeightFileRange(kDuplicateExternalBufferId, &second),
+        c.second);
+    if (c.second == kLiteRtStatusOk) {
+      EXPECT_EQ(second.offset, c.section_offset + kRangeSecondOffset);
+      EXPECT_LE(second.offset, kMax - second.length);
+    }
+  }
+
+  // The same for a group that is a file of its own, where the offset and the
+  // length of a buffer are whatever the model says: [2^64 - 5, +8) wraps,
+  // [2^64 - 9, +8) ends at the last offset.
+  auto wrapping_model = BuildModelWithTwoExternalBuffers(
+      "range_wrap.bin", kMax - 4, 8, kMax - 8, 8);
+  auto wrapping_loader = CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), wrapping_model.model(),
+      /*model_directory=*/std::nullopt, /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(wrapping_loader, nullptr);
+  WeightFileRange range;
+  range.offset = 456;
+  EXPECT_EQ(
+      wrapping_loader->GetExternalWeightFileRange(kExternalBufferId, &range),
+      kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(range.offset, 456);
+  EXPECT_EQ(wrapping_loader->GetExternalWeightFileRange(
+                kDuplicateExternalBufferId, &range),
+            kLiteRtStatusOk);
+  EXPECT_EQ(range.offset, kMax - 8);
+  EXPECT_EQ(range.length, 8);
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeUnsupportedForUnnamedGroup) {
+  // A group with an empty name is not a file, with or without a model
+  // directory: the range must not come back empty-handed with an OK.
+  auto model = BuildFileRangeModel("");
+  for (const bool with_directory : {false, true}) {
+    auto loader = CreateLiteRtWeightLoader(
+        LrtGetRuntimeContext(), model.model(),
+        with_directory ? std::optional<std::string>(::testing::TempDir())
+                       : std::nullopt,
+        /*scoped_weight_source=*/nullptr);
+    ASSERT_NE(loader, nullptr);
+    WeightFileRange range;
+    range.offset = 456;
+    EXPECT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &range),
+              kLiteRtStatusErrorUnsupported);
+    EXPECT_EQ(range.offset, 456);
+    EXPECT_STREQ(range.path, "");
+  }
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeHonorsCallerStructSize) {
+  constexpr absl::string_view kGroupName = "range_sized.bin";
+  auto model = BuildFileRangeModel(kGroupName);
+  auto loader = CreateLiteRtWeightLoader(LrtGetRuntimeContext(), model.model(),
+                                         /*model_directory=*/std::nullopt,
+                                         /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(loader, nullptr);
+
+  // A caller built with a smaller struct (here: without offset and length)
+  // gets the fields that it has, and nothing is written past them.
+  WeightFileRange smaller;
+  smaller.struct_size = offsetof(WeightFileRange, offset);
+  smaller.offset = 456;
+  smaller.length = 789;
+  ASSERT_EQ(loader->GetExternalWeightFileRange(kExternalBufferId, &smaller),
+            kLiteRtStatusOk);
+  EXPECT_EQ(smaller.struct_size, offsetof(WeightFileRange, offset));
+  EXPECT_STREQ(smaller.path, "range_sized.bin");
+  EXPECT_EQ(smaller.offset, 456);
+  EXPECT_EQ(smaller.length, 789);
+
+  // A caller built with a larger struct keeps its size and its extra fields.
+  struct LargerRange {
+    WeightFileRange range;
+    uint64_t added_later = 0xABCDEF;
+  };
+  LargerRange larger;
+  larger.range.struct_size = sizeof(LargerRange);
+  ASSERT_EQ(
+      loader->GetExternalWeightFileRange(kExternalBufferId, &larger.range),
+      kLiteRtStatusOk);
+  EXPECT_EQ(larger.range.struct_size, sizeof(LargerRange));
+  EXPECT_EQ(larger.range.offset, kRangeFirstOffset);
+  EXPECT_EQ(larger.range.length, kRangeFirstLength);
+  EXPECT_EQ(larger.added_later, 0xABCDEF);
+}
+
+TEST(ExternalWeightLoaderTest, FileRangeFromManyThreads) {
+  constexpr absl::string_view kScopedGroupName = "range_threads_group";
+  constexpr absl::string_view kPathGroupName = "range_threads.bin";
+  constexpr uint64_t kSectionOffset = 8192;
+  constexpr int kThreads = 8;
+  constexpr int kCallsPerThread = 10000;
+  const std::string contents(kSectionOffset + 256, 't');
+  const std::string path =
+      WriteWeightsFile("range_threads_scoped.bin", contents);
+  auto scoped_model = BuildFileRangeModel(kScopedGroupName);
+  auto path_model = BuildFileRangeModel(kPathGroupName);
+
+  ScopedFile::PlatformFile platform_file = ScopedFile::kInvalidPlatformFile;
+  auto scoped_loader =
+      CreateScopedFileRangeLoader(scoped_model, kScopedGroupName, path,
+                                  kSectionOffset, 256, &platform_file);
+  ASSERT_NE(scoped_loader, nullptr);
+  auto path_loader = CreateLiteRtWeightLoader(
+      LrtGetRuntimeContext(), path_model.model(),
+      /*model_directory=*/std::nullopt, /*scoped_weight_source=*/nullptr);
+  ASSERT_NE(path_loader, nullptr);
+
+  std::vector<int> failures(kThreads, 0);
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      for (int i = 0; i < kCallsPerThread; ++i) {
+        const bool first = (i + t) % 2 == 0;
+        const uint32_t id =
+            first ? kExternalBufferId : kDuplicateExternalBufferId;
+        const uint64_t offset = first ? kRangeFirstOffset : kRangeSecondOffset;
+        const uint64_t length = first ? kRangeFirstLength : kRangeSecondLength;
+        WeightFileRange scoped;
+        if (scoped_loader->GetExternalWeightFileRange(id, &scoped) !=
+                kLiteRtStatusOk ||
+            scoped.offset != kSectionOffset + offset ||
+            scoped.length != length ||
+#if defined(_WIN32)
+            scoped.os_file_handle != platform_file
+#else
+            scoped.fd != platform_file
+#endif
+        ) {
+          ++failures[t];
+        }
+        WeightFileRange by_path;
+        if (path_loader->GetExternalWeightFileRange(id, &by_path) !=
+                kLiteRtStatusOk ||
+            by_path.offset != offset || by_path.length != length ||
+            std::string_view(by_path.path) != kPathGroupName) {
+          ++failures[t];
+        }
+        WeightFileRange unknown;
+        if (path_loader->GetExternalWeightFileRange(1234, &unknown) !=
+            kLiteRtStatusErrorNotFound) {
+          ++failures[t];
+        }
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  for (int t = 0; t < kThreads; ++t) {
+    EXPECT_EQ(failures[t], 0) << "thread " << t;
+  }
+}
+
+// A loader that implements only what the interface makes it implement, as one
+// built before GetExternalWeightFileRange() was added.
+class MinimalWeightLoader : public WeightLoader {
+ public:
+  absl::Span<const WeightInfo> GetWeightInfo() const override { return {}; }
+  LiteRtStatus PrepareAccess(const WeightAccessRequest& request,
+                             LiteRtEnvironmentT* env) override {
+    return kLiteRtStatusOk;
+  }
+  LiteRtStatus PrepareAccessForBuffer(uint32_t external_buffer_id,
+                                      const WeightAccessRequest& request,
+                                      LiteRtEnvironmentT* env) override {
+    return kLiteRtStatusOk;
+  }
+  const WeightInfo* FindWeightInfoByBuffer(
+      uint32_t external_buffer_id) const override {
+    return nullptr;
+  }
+  uint32_t GetCanonicalExternalBufferId(
+      uint32_t external_buffer_id) const override {
+    return external_buffer_id;
+  }
+  LiteRtStatus SetExternalWeightByBuffer(uint32_t external_buffer_id,
+                                         WeightAccess access) override {
+    return kLiteRtStatusOk;
+  }
+  const WeightAccess* GetExternalWeightByBuffer(
+      uint32_t external_buffer_id) const override {
+    return nullptr;
+  }
+  LiteRtStatus DiscardExternalWeightByBuffer(
+      uint32_t external_buffer_id) override {
+    return kLiteRtStatusOk;
+  }
+  LiteRtStatus ReleaseExternalWeightByBuffer(
+      uint32_t external_buffer_id) override {
+    return kLiteRtStatusOk;
+  }
+};
+
+TEST(WeightLoaderAbiTest, DefaultImplementationIsUnsupported) {
+  MinimalWeightLoader minimal;
+  WeightLoader& loader = minimal;
+  WeightFileRange range;
+  range.fd = 123;
+  range.offset = 456;
+  EXPECT_EQ(loader.GetExternalWeightFileRange(kExternalBufferId, &range),
+            kLiteRtStatusErrorUnsupported);
+  EXPECT_EQ(loader.GetExternalWeightFileRange(0, nullptr),
+            kLiteRtStatusErrorUnsupported);
+  // The default touches nothing.
+  EXPECT_EQ(range.fd, 123);
+  EXPECT_EQ(range.offset, 456);
+}
+
+TEST(WeightLoaderAbiTest, WeightFileRangeHasAbiStableLayout) {
+  static_assert(std::is_standard_layout_v<WeightFileRange>);
+  static_assert(std::is_trivially_copyable_v<WeightFileRange>);
+  static_assert(
+      std::is_same_v<decltype(WeightFileRange::struct_size), uint32_t>);
+  static_assert(std::is_same_v<decltype(WeightFileRange::fd), int>);
+  static_assert(
+      std::is_same_v<decltype(WeightFileRange::os_file_handle), void*>);
+  static_assert(std::is_same_v<decltype(WeightFileRange::path), const char*>);
+  static_assert(std::is_same_v<decltype(WeightFileRange::offset), uint64_t>);
+  static_assert(std::is_same_v<decltype(WeightFileRange::length), uint64_t>);
+  // The size comes first, and fields are only ever appended after `length`.
+  static_assert(offsetof(WeightFileRange, struct_size) == 0);
+  static_assert(offsetof(WeightFileRange, fd) == 4);
+  static_assert(offsetof(WeightFileRange, os_file_handle) == 8);
+  static_assert(offsetof(WeightFileRange, offset) <
+                offsetof(WeightFileRange, length));
+  static_assert(offsetof(WeightFileRange, length) + sizeof(uint64_t) ==
+                sizeof(WeightFileRange));
+
+  // A default range names no file, and its path is never null.
+  WeightFileRange range;
+  EXPECT_EQ(range.struct_size, sizeof(WeightFileRange));
+  EXPECT_EQ(range.fd, -1);
+  EXPECT_EQ(range.os_file_handle, nullptr);
+  ASSERT_NE(range.path, nullptr);
+  EXPECT_STREQ(range.path, "");
+  EXPECT_EQ(range.offset, 0);
+  EXPECT_EQ(range.length, 0);
 }
 
 }  // namespace

@@ -146,6 +146,15 @@ extern "C" bool LiteRtNvidiaTiledAttnFastBlockMaskEnabled();
 extern "C" void LiteRtNvidiaSetTiledAttnRegStage(int32_t enabled);
 extern "C" bool LiteRtNvidiaTiledAttnRegStageEnabled();
 
+// Overrides LITERT_NVIDIA_TILED_ATTN_LPT_ORDER for tests: 0 starts the blocks
+// of a launch in ascending row order, > 0 starts the last block of every mask
+// period first (the one that sees the most keys under a causal mask, so the
+// longest blocks of a launch that fills the device more than once run first),
+// < 0 restores the environment variable (default on, bit-identical to the
+// ascending order).
+extern "C" void LiteRtNvidiaSetTiledAttnLptOrder(int32_t enabled);
+extern "C" bool LiteRtNvidiaTiledAttnLptOrderEnabled();
+
 // Optional per-token relative-position bias table, softmax sink logit, and
 // dynamic sliding-window position vector for tiled depth-128 prefill attention:
 //   q        [1, heads, group * tokens, 128] FP16 or BF16 (head-major:
@@ -191,6 +200,14 @@ extern "C" void LiteRtNvidiaSetPrefillBiasAttentionSplitK(int32_t enabled);
 // wide prefill CTA tile, > 0 forces enabled, < 0 restores the environment
 // variable (default on).
 extern "C" void LiteRtNvidiaSetPrefillBiasAttention128Row(int32_t enabled);
+
+// Overrides LITERT_NVIDIA_PREFILL_LPT_ORDER for tests: 0 starts the blocks of
+// a launch without Split-K in ascending row order, > 0 starts the last block
+// of every mask period first (the one that sees the most keys under a causal
+// mask), < 0 restores the environment variable (default on, bit-identical to
+// the ascending order). Launches of 128-row blocks under a bool mask keep the
+// ascending order either way.
+extern "C" void LiteRtNvidiaSetPrefillBiasAttentionLptOrder(int32_t enabled);
 
 extern "C" cudaError_t LiteRtNvidiaLaunchPrefillBiasAttention(
     const void* q, bool q_bf16, const void* k, const void* v, const bool* mask,

@@ -1043,6 +1043,15 @@ TEST(ApplyTest, RejectPartialCompilationAotAndJit) {
     EXPECT_TRUE(jit_result.model_invalidated);
     EXPECT_THAT(jit_result.error_message,
                 ::testing::HasSubstr("Partial compilation rejected: 1 of 2"));
+
+    // A caller that does not want to go on without the plugin gets its error.
+    const auto refusal = CheckFallbackAfterPluginFailure(
+        jit_result, /*fail_on_plugin_error=*/true,
+        /*fallback_copies_model=*/false, /*model_bytes=*/0);
+    ASSERT_FALSE(refusal.HasValue());
+    EXPECT_EQ(refusal.Error().Status(), kLiteRtStatusErrorCompilation);
+    EXPECT_THAT(refusal.Error().Message(),
+                ::testing::HasSubstr("Partial compilation rejected: 1 of 2"));
   }
 }
 

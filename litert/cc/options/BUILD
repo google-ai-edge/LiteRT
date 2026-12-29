@@ -281,6 +281,34 @@ cc_library(
 )
 
 cc_library(
+    name = "litert_weight_streaming_options",
+    hdrs = ["litert_weight_streaming_options.h"],
+    deps = [
+        ":litert_concrete_options_base",
+        "//litert/c:litert_common",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_macros",
+    ],
+)
+
+cc_test(
+    name = "litert_weight_streaming_options_test",
+    srcs = ["litert_weight_streaming_options_test.cc"],
+    deps = [
+        ":litert_concrete_options_base",
+        ":litert_weight_streaming_options",
+        "//litert/c:litert_common",
+        "//litert/c:litert_opaque_options",
+        "//litert/c/options:litert_weight_streaming_options",
+        "//litert/cc:litert_expected",
+        "//litert/cc:litert_opaque_options",
+        "//litert/test:matchers",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "litert_magic_number_options",
     hdrs = ["litert_magic_number_options.h"],
     deps = [
