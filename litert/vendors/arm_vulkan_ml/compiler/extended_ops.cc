@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/vendors/arm_vulkan_ml/compiler/extended_ops.h"
 
@@ -93,9 +97,8 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
   if (input.floating != output.floating || input.type != output.type)
     return reject("Extended op requires matching element types");
   if (!input.floating && p.code != kLiteRtOpCodeTflTransposeConv &&
-      p.output_type !=
-          DataType::int32_t&&(input.scale != output.scale ||
-                              input.zero_point != output.zero_point))
+      p.output_type != DataType::int32_t &&
+      (input.scale != output.scale || input.zero_point != output.zero_point))
     return reject("Extended op requires preserved quantization");
   if (p.code == kLiteRtOpCodeTflScatterNd) {
     std::vector<int32_t> indices, shape;
@@ -255,6 +258,7 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
     }
   } else if (p.code == kLiteRtOpCodeTflFullyConnected) {
     const bool has_bias = in.size() == 3;
+    const bool half = input.type == DataType::float16_t;
     if ((in.size() != 2 && !has_bias) || !input.floating || !output.floating)
       return reject(
           "FP32 FULLY_CONNECTED requires constant weights and optional bias");
@@ -262,11 +266,12 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
     auto bias_type = has_bias
                          ? in[2].RankedTensorType()
                          : litert::Unexpected(Status::kErrorInvalidArgument);
-    if (!weight_type || weight_type->ElementType() != ElementType::Float32 ||
-        weight_type->Layout().HasStrides() ||
+    if (!weight_type || weight_type->Layout().HasStrides() ||
         weight_type->Layout().Dimensions().size() != 2 ||
         (has_bias &&
-         (!bias_type || bias_type->ElementType() != ElementType::Float32 ||
+         (!bias_type ||
+          bias_type->ElementType() !=
+              (half ? ElementType::Float16 : ElementType::Float32) ||
           bias_type->Layout().HasStrides() ||
           bias_type->Layout().Dimensions().size() != 1)))
       return reject(
@@ -301,15 +306,80 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
         (has_bias && bias_type->Layout().Dimensions()[0] != channels) ||
         output.shape != expected)
       return reject("FP32 FULLY_CONNECTED shapes disagree");
-    auto weights = in[1].WeightsData<float>();
-    if (!weights || weights->size() != Count(p.weight_shape))
-      return reject("Invalid FP32 FULLY_CONNECTED constant sizes");
-    p.float_weights.assign(weights->begin(), weights->end());
-    for (float value : p.float_weights)
-      if (!std::isfinite(value))
-        return reject("Nonfinite FULLY_CONNECTED weights");
+    if (half) {
+      const auto read = [](const Tensor& tensor, size_t count,
+                           std::vector<uint8_t>& result) {
+        if (tensor.ElementType() != ElementType::Float16 ||
+            !tensor.IsConstant())
+          return false;
+        const auto bytes = tensor.Weights().Bytes();
+        if (bytes.size() != count * sizeof(uint16_t)) return false;
+        for (size_t i = 0; i < bytes.size(); i += sizeof(uint16_t)) {
+          uint16_t bits;
+          std::memcpy(&bits, bytes.data() + i, sizeof(bits));
+          if ((bits & 0x7c00) == 0x7c00) return false;
+        }
+        result.assign(bytes.begin(), bytes.end());
+        return true;
+      };
+      if (!read(in[1], Count(p.weight_shape), p.half_fc_weights) ||
+          (has_bias && !read(in[2], channels, p.half_fc_bias)))
+        return reject("Invalid FP16 FULLY_CONNECTED constants");
+      return true;
+    }
+    const bool packed = weight_type->ElementType() == ElementType::Int4;
+    if (packed || weight_type->ElementType() == ElementType::Int8) {
+      if (LiteRtGetFullyConnectedAsymmetricQuantizeInputOption(
+              op.Get(), &p.hybrid_fc_asymmetric) != kLiteRtStatusOk ||
+          depth > INT32_MAX / (255 * 128))
+        return reject("Unsupported hybrid FULLY_CONNECTED quantization");
+      const auto bytes = in[1].Weights().Bytes();
+      const uint64_t count = Count(p.weight_shape);
+      if (!in[1].IsConstant() ||
+          bytes.size() != (packed ? (count + 1) / 2 : count))
+        return reject("Invalid hybrid FULLY_CONNECTED weight buffer");
+      if (in[1].QTypeId() == QuantizationTypeId::PerTensor) {
+        const auto q = in[1].PerTensorQuantization();
+        if (q.zero_point)
+          return reject("Hybrid FULLY_CONNECTED requires symmetric weights");
+        p.hybrid_fc_scales.assign(channels, q.scale);
+      } else if (in[1].QTypeId() == QuantizationTypeId::PerChannel) {
+        const auto q = in[1].PerChannelQuantization();
+        if (q.quantized_dimension != 0 || q.num_channels != channels ||
+            !q.scales || !q.zero_points ||
+            std::any_of(q.zero_points, q.zero_points + channels,
+                        [](int64_t zp) { return zp != 0; }))
+          return reject("Invalid hybrid FULLY_CONNECTED weight quantization");
+        p.hybrid_fc_scales.assign(q.scales, q.scales + channels);
+      } else {
+        return reject("Hybrid FULLY_CONNECTED requires affine weights");
+      }
+      for (float scale : p.hybrid_fc_scales)
+        if (!std::isfinite(scale) || scale <= 0)
+          return reject("Invalid hybrid FULLY_CONNECTED weight scale");
+      p.hybrid_fc_weights.resize(count);
+      if (packed) {
+        for (size_t i = 0; i < count; ++i)
+          p.hybrid_fc_weights[i] =
+              DecodeInt4Nibble(bytes[i / 2] >> (4 * (i % 2)));
+      } else {
+        std::memcpy(p.hybrid_fc_weights.data(), bytes.data(), bytes.size());
+      }
+    } else if (weight_type->ElementType() != ElementType::Float32) {
+      return reject("Invalid FP32 FULLY_CONNECTED weight type");
+    } else if (in[1].IsConstant()) {
+      auto weights = in[1].WeightsData<float>();
+      if (!weights || weights->size() != Count(p.weight_shape))
+        return reject("Invalid FP32 FULLY_CONNECTED constant sizes");
+      p.float_weights.assign(weights->begin(), weights->end());
+      for (float value : p.float_weights)
+        if (!std::isfinite(value))
+          return reject("Nonfinite FULLY_CONNECTED weights");
+    } else {
+      p.runtime_inputs.push_back(1);
+    }
     p.float_bias.clear();
-    if (has_bias) {
+    if (has_bias && in[2].IsConstant()) {
       auto bias = in[2].WeightsData<float>();
       if (!bias || bias->size() != channels)
         return reject("Invalid FP32 FULLY_CONNECTED constant sizes");
@@ -317,6 +387,10 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
       for (float value : p.float_bias)
         if (!std::isfinite(value))
           return reject("Nonfinite FULLY_CONNECTED bias");
+    } else if (has_bias) {
+      if (!p.hybrid_fc_scales.empty())
+        return reject("Hybrid FULLY_CONNECTED requires constant bias");
+      p.runtime_inputs.push_back(2);
     }
   } else if (!input.floating) {
     if (in.size() < 3 || in.size() > 4 || input.shape.size() != 4 ||
@@ -507,9 +581,11 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
   return true;
 }
 
-ResId EmitExtendedOperation(tfsc::tosa::Graph& g, ResId input,
+ResId EmitExtendedOperation(tfsc::tosa::Graph& g,
+                            const std::vector<ResId>& inputs,
                             const OperationPlan& p,
                             GraphConstantPool& constants) {
+  auto input = inputs[0];
   const auto type = p.output_type;
   TosaTensor output(type, p.output.shape);
   auto reshape = [&](ResId value, const std::vector<uint32_t>& shape) {
@@ -597,19 +673,139 @@ ResId EmitExtendedOperation(tfsc::tosa::Graph& g, ResId input,
     const uint32_t channels = p.weight_shape[0], depth = p.weight_shape[1];
     const uint32_t batch =
         static_cast<uint32_t>(Count(p.inputs[0].shape) / depth);
-    auto weights =
-        Constant(g, p.float_weights, {1, channels, depth}, constants);
-    weights = g.AddTransposeOperator(weights,
-                                     Attribute(std::vector<int32_t>{0, 2, 1}),
-                                     TosaTensor(type, {1, depth, channels}));
-    auto zero = g.AddTensorConstant(Attribute(0.0f));
-    auto result =
-        g.AddMatmulOperator(reshape(input, {1, batch, depth}), weights, zero,
-                            zero, TosaTensor(type, {1, batch, channels}));
-    if (!p.float_bias.empty()) {
-      result = g.AddAddOperator(
-          result, Constant(g, p.float_bias, {1, 1, channels}, constants),
-          TosaTensor(type, {1, batch, channels}));
+    ResId result;
+    if (type == DataType::float16_t) {
+      const auto zero = g.AddTensorConstant(Attribute(0, type));
+      const auto weights =
+          AddGraphConstant(g, TosaTensor(type, {channels, 1, 1, depth}),
+                           p.half_fc_weights, constants);
+      const auto bias = AddGraphConstant(
+          g, TosaTensor(type, {channels}),
+          p.half_fc_bias.empty() ? std::vector<uint8_t>(2 * channels)
+                                 : p.half_fc_bias,
+          constants);
+      const Attribute unit(std::vector<int32_t>{1, 1});
+      result = g.AddConv2dOperator(
+          reshape(input, {batch, 1, 1, depth}), weights, bias, zero, zero,
+          Attribute(std::vector<int32_t>{0, 0, 0, 0}), unit, unit,
+          Attribute(int32_t{3}), Attribute(false),
+          TosaTensor(type, {batch, 1, 1, channels}));
+    } else if (!p.hybrid_fc_weights.empty()) {
+      const std::vector<uint32_t> data_shape{1, 1, batch, depth};
+      const std::vector<uint32_t> result_shape{1, 1, batch, channels};
+      const TosaTensor data_type(type, data_shape);
+      const TosaTensor result_type(type, result_shape);
+      const TosaTensor row_type(type, {1, 1, batch, 1});
+      const auto zero = g.AddTensorConstant(Attribute(int8_t{0}));
+      const auto scalar = [&](float v) {
+        return BroadcastScalar(g, v, 4, constants);
+      };
+      const auto mul = [&](ResId a, ResId b, const TosaTensor& t) {
+        return g.AddMulOperator(a, b, zero, t);
+      };
+      const auto rows = reshape(input, data_shape);
+      const Attribute axis(int32_t{3}), propagate_nan(uint32_t{0});
+      ResId upper = nullptr;
+      ResId scale;
+      if (p.hybrid_fc_asymmetric) {
+        auto max = g.AddReduceMaxOperator(rows, axis, propagate_nan, row_type);
+        auto min = g.AddReduceMinOperator(rows, axis, propagate_nan, row_type);
+        upper = g.AddMaximumOperator(max, scalar(0), propagate_nan, row_type);
+        const auto lower =
+            g.AddMinimumOperator(min, scalar(0), propagate_nan, row_type);
+        const auto inverse_span = scalar(1.0f / 255);
+        scale = g.AddSubOperator(mul(upper, inverse_span, row_type),
+                                 mul(lower, inverse_span, row_type), row_type);
+      } else {
+        const auto range = g.AddReduceMaxOperator(
+            g.AddAbsOperator(rows, data_type), axis, propagate_nan, row_type);
+        scale = mul(range, scalar(1.0f / 127), row_type);
+      }
+      // Bound the reciprocal for zero and subnormal rows.
+      const auto safe_scale =
+          g.AddMaximumOperator(scale, scalar(std::numeric_limits<float>::min()),
+                               Attribute(uint32_t{0}), row_type);
+      const auto inverse_scale = g.AddReciprocalOperator(safe_scale, row_type);
+      auto scaled = mul(rows, inverse_scale, data_type);
+      ResId zero_point = nullptr;
+      if (upper) {
+        const auto offset = g.AddSubOperator(
+            scalar(127), mul(upper, inverse_scale, row_type), row_type);
+        zero_point = g.AddCastOperator(
+            offset, TosaTensor(DataType::int8_t, {1, 1, batch, 1}));
+        scaled = g.AddAddOperator(
+            scaled, g.AddCastOperator(zero_point, row_type), data_type);
+      }
+      const auto codes =
+          g.AddCastOperator(scaled, TosaTensor(DataType::int8_t, data_shape));
+      const auto weights =
+          Constant(g, p.hybrid_fc_weights, {channels, 1, 1, depth}, constants);
+      const std::vector<uint32_t> channel_shape{1, 1, 1, channels};
+      const TosaTensor accumulator_type(DataType::int32_t, result_shape);
+      const Attribute unit(std::vector<int32_t>{1, 1});
+      auto acc = g.AddConv2dOperator(
+          codes, weights,
+          Constant(g, std::vector<int32_t>(channels), {channels}, constants),
+          zero, zero, Attribute(std::vector<int32_t>{0, 0, 0, 0}), unit, unit,
+          Attribute(int32_t{1}), Attribute(false), accumulator_type);
+      if (zero_point) {
+        // Correct the fixed-zero-point convolution with one weight sum per
+        // output.
+        std::vector<int32_t> sums(channels);
+        auto row = p.hybrid_fc_weights.begin();
+        for (auto& sum : sums) {
+          sum = std::accumulate(row, row + depth, int32_t{0});
+          row += depth;
+        }
+        const auto offset = g.AddCastOperator(
+            zero_point, TosaTensor(DataType::int32_t, {1, 1, batch, 1}));
+        acc = g.AddSubOperator(
+            acc,
+            mul(offset, Constant(g, sums, channel_shape, constants),
+                accumulator_type),
+            accumulator_type);
+      }
+      const auto weight_scale =
+          Constant(g, p.hybrid_fc_scales, channel_shape, constants);
+      result = mul(g.AddCastOperator(acc, result_type),
+                   mul(scale, weight_scale, result_type), result_type);
+      if (!p.float_bias.empty()) {
+        result = g.AddAddOperator(
+            result, Constant(g, p.float_bias, channel_shape, constants),
+            result_type);
+      }
+    } else if (batch == 1 && !p.float_weights.empty() &&
+               !p.float_bias.empty()) {
+      const auto zero = g.AddTensorConstant(Attribute(0.0f));
+      const Attribute unit(std::vector<int32_t>{1, 1});
+      result = g.AddConv2dOperator(
+          reshape(input, {1, 1, 1, depth}),
+          Constant(g, p.float_weights, {channels, 1, 1, depth}, constants),
+          Constant(g, p.float_bias, {channels}, constants), zero, zero,
+          Attribute(std::vector<int32_t>{0, 0, 0, 0}), unit, unit,
+          Attribute(int32_t{3}), Attribute(false),
+          TosaTensor(type, {1, 1, 1, channels}));
+    } else {
+      auto weights =
+          p.float_weights.empty()
+              ? reshape(inputs[1], {1, channels, depth})
+              : Constant(g, p.float_weights, {1, channels, depth}, constants);
+      weights = g.AddTransposeOperator(weights,
+                                       Attribute(std::vector<int32_t>{0, 2, 1}),
+                                       TosaTensor(type, {1, depth, channels}));
+      auto zero = g.AddTensorConstant(Attribute(0.0f));
+      result =
+          g.AddMatmulOperator(reshape(input, {1, batch, depth}), weights, zero,
+                              zero, TosaTensor(type, {1, batch, channels}));
+      if (!p.float_bias.empty()) {
+        result = g.AddAddOperator(
+            result, Constant(g, p.float_bias, {1, 1, channels}, constants),
+            TosaTensor(type, {1, batch, channels}));
+      } else if (p.runtime_inputs.back() == 2) {
+        result =
+            g.AddAddOperator(result, reshape(inputs.back(), {1, 1, channels}),
+                             TosaTensor(type, {1, batch, channels}));
+      }
     }
     result = reshape(result, p.output.shape);
     if (p.float_activation)

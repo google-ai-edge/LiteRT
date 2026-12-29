@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 
@@ -25,7 +29,7 @@
 
 #include <gtest/gtest.h>
 #include "tosa-for-spirv-codegen/tosa/OperatorEnum.hpp"  // from @tosa_for_spirv_codegen
-#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
+#include "flatbuffers/flatbuffer_builder.h"              // from @flatbuffers
 #include "litert/cc/internal/litert_extended_model.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_expected.h"
@@ -402,8 +406,10 @@ TEST(OperationTest,
 }
 
 TEST(OperationTest, FloatFullyConnectedChecksConstantsShapeAndOptions) {
-  for (int variant = 0; variant < 4; ++variant) {
-    auto bytes = AddModel({2, 4}, {3, 4}, {3});
+  for (int variant = 0; variant <= 12; ++variant) {
+    const int batch = variant == 7 ? 1 : 2;
+    const int depth = variant >= 11 ? 3 : 4;
+    auto bytes = AddModel({batch, depth}, {3, depth}, {3});
     auto object = tflite::UnPackModel(bytes.data());
     object->operator_codes[0]->builtin_code =
         tflite::BuiltinOperator_FULLY_CONNECTED;
@@ -414,7 +420,7 @@ TEST(OperationTest, FloatFullyConnectedChecksConstantsShapeAndOptions) {
     }
     auto output = std::make_unique<tflite::TensorT>();
     output->type = tflite::TensorType_FLOAT32;
-    output->shape = {variant == 2 ? 3 : 2, 3};
+    output->shape = {variant == 2 ? 3 : batch, 3};
     graph.tensors.push_back(std::move(output));
     graph.tensors[1]->buffer = 1;
     graph.tensors[2]->buffer = 2;
@@ -426,12 +432,49 @@ TEST(OperationTest, FloatFullyConnectedChecksConstantsShapeAndOptions) {
       std::memcpy(buffer->data.data(), values.data(), buffer->data.size());
       object->buffers.push_back(std::move(buffer));
     }
+    if ((variant >= 4 && variant <= 6) || variant >= 11) {
+      const bool packed = variant >= 11;
+      graph.tensors[1]->type =
+          packed ? tflite::TensorType_INT4 : tflite::TensorType_INT8;
+      graph.tensors[1]->quantization =
+          std::make_unique<tflite::QuantizationParametersT>();
+      graph.tensors[1]->quantization->scale = {.125f};
+      graph.tensors[1]->quantization->zero_point = {variant == 5 ? 1 : 0};
+      object->buffers[1]->data =
+          packed ? std::vector<uint8_t>{0x78, 0xe1, 0x43, 0x3c, 0xf2}
+                 : std::vector<uint8_t>(12, 1);
+      if (variant == 12) object->buffers[1]->data.pop_back();
+    }
     graph.inputs = {0};
+    if (variant == 8 || variant == 10) {
+      for (auto& tensor : graph.tensors)
+        tensor->type = tflite::TensorType_FLOAT16;
+      for (size_t i : {1, 2}) {
+        auto& data = object->buffers[i]->data;
+        data.resize(data.size() / 2);
+        for (size_t j = 0; j < data.size(); j += 2) {
+          data[j] = 0;
+          data[j + 1] = 0x34;  // FP16 0.25.
+        }
+      }
+      if (variant == 10) {
+        auto activation = std::make_unique<tflite::BufferT>();
+        activation->data.resize(batch * 4 * sizeof(uint16_t));
+        graph.tensors[0]->buffer = object->buffers.size();
+        object->buffers.push_back(std::move(activation));
+        graph.inputs.clear();
+      }
+    } else if (variant == 9) {
+      graph.tensors[1]->buffer = 0;
+      graph.tensors[2]->buffer = 0;
+      graph.inputs = {0, 1, 2};
+    }
     graph.outputs = {3};
     graph.operators[0]->inputs = {0, 1, 2};
     graph.operators[0]->outputs = {3};
     tflite::FullyConnectedOptionsT options;
     options.keep_num_dims = variant == 1;
+    options.asymmetric_quantize_inputs = variant == 6 || variant == 11;
     options.fused_activation_function = tflite::ActivationFunctionType_RELU6;
     graph.operators[0]->builtin_options.Set(options);
     flatbuffers::FlatBufferBuilder builder;
@@ -443,9 +486,30 @@ TEST(OperationTest, FloatFullyConnectedChecksConstantsShapeAndOptions) {
     auto subgraph = model->Subgraph(0);
     ASSERT_TRUE(subgraph);
     std::string reason;
-    EXPECT_EQ(static_cast<bool>(CompilePartition(*subgraph, reason)),
-              variant <= 1)
+    auto compiled = CompilePartition(*subgraph, reason);
+    EXPECT_EQ(static_cast<bool>(compiled),
+              variant <= 1 || variant == 4 || (variant >= 6 && variant <= 11))
         << reason;
+    if (variant == 11) {
+      auto plan = AnalyzeOperation(subgraph->Ops()[0], reason);
+      ASSERT_TRUE(plan) << reason;
+      EXPECT_EQ(plan->hybrid_fc_weights,
+                (std::vector<int8_t>{-8, 7, 1, -2, 3, 4, -4, 3, 2}));
+    }
+    if (compiled && variant == 7) {
+      using O = tfsc::tosa::OperatorEnum;
+      EXPECT_EQ(
+          compiled->metrics.operators.count(static_cast<uint32_t>(O::Conv2d)),
+          1);
+      EXPECT_EQ(
+          compiled->metrics.operators.count(static_cast<uint32_t>(O::Matmul)),
+          0);
+    }
+    if (compiled && (variant == 8 || variant == 10))
+      EXPECT_EQ(compiled->outputs[0].element, TensorElement::kFloat16);
+    if (compiled && variant == 8) EXPECT_EQ(compiled->constants.size(), 2);
+    if (compiled && variant == 9) EXPECT_EQ(compiled->inputs.size(), 3);
+    if (compiled && variant == 10) EXPECT_TRUE(compiled->inputs.empty());
   }
 }
 

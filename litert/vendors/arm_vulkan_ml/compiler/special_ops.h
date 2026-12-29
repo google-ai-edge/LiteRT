@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #ifndef ODML_LITERT_LITERT_VENDORS_ARM_VULKAN_ML_COMPILER_SPECIAL_OPS_H_
 #define ODML_LITERT_LITERT_VENDORS_ARM_VULKAN_ML_COMPILER_SPECIAL_OPS_H_
@@ -46,6 +50,8 @@ struct SpecialPlan {
   std::vector<Scale32> scales;
   std::vector<int64_t> minimum, maximum;
   uint32_t batch = 0, channels = 0, depth = 0;
+  bool unsigned_fc = false;
+  int32_t weight_zero_point = 0;
   Int8Range activation{-128, 127};
   double epsilon = 0;
   bool integer_i16_norm = false;
@@ -71,8 +77,7 @@ bool IsSpecialOperation(const Op& op);
 // Validates and lowers `op` into a `SpecialPlan` wrapped in an `OperationPlan`,
 // or populates `reason` on failure.
 std::optional<OperationPlan> AnalyzeSpecialOperation(
-    const Op& op, std::string& reason,
-    Int16NormMode int16_norm_mode = Int16NormMode::kAuto);
+    const Op& op, std::string& reason, Int16NormMode int16_norm_mode);
 
 // Emits TOSA instructions for a validated `SpecialPlan` onto `graph`.
 tfsc::tosa::ResId EmitSpecialOperation(

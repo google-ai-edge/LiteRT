@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/vendors/arm_vulkan_ml/dispatch/tensor_capabilities.h"
 
@@ -27,7 +31,9 @@
 
 namespace litert::arm_vulkan_ml {
 namespace {
-TEST(TensorStorage, Int16AndInt64HaveExactWidthsAndFormats) {
+TEST(TensorStorage, ExactWidthsAndFormats) {
+  EXPECT_EQ(TensorElementBytes(TensorElement::kFloat16), 2);
+  EXPECT_EQ(TensorFormat(TensorElement::kFloat16), VK_FORMAT_R16_SFLOAT);
   EXPECT_EQ(TensorElementBytes(TensorElement::kInt16), 2);
   EXPECT_EQ(TensorElementBytes(TensorElement::kInt64), 8);
   EXPECT_EQ(TensorFormat(TensorElement::kInt16), VK_FORMAT_R16_SINT);

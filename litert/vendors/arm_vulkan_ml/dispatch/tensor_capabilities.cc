@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/vendors/arm_vulkan_ml/dispatch/tensor_capabilities.h"
 
@@ -28,6 +32,8 @@ VkFormat TensorFormat(TensorElement element) {
   switch (element) {
     case TensorElement::kInt8:
       return VK_FORMAT_R8_SINT;
+    case TensorElement::kUInt8:
+      return VK_FORMAT_R8_UINT;
     case TensorElement::kInt16:
       return VK_FORMAT_R16_SINT;
     case TensorElement::kInt64:
@@ -36,6 +42,8 @@ VkFormat TensorFormat(TensorElement element) {
       return VK_FORMAT_R32_SINT;
     case TensorElement::kFloat32:
       return VK_FORMAT_R32_SFLOAT;
+    case TensorElement::kFloat16:
+      return VK_FORMAT_R16_SFLOAT;
   }
   return VK_FORMAT_UNDEFINED;
 }

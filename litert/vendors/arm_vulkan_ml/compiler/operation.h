@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #ifndef ODML_LITERT_LITERT_VENDORS_ARM_VULKAN_ML_COMPILER_OPERATION_H_
 #define ODML_LITERT_LITERT_VENDORS_ARM_VULKAN_ML_COMPILER_OPERATION_H_
@@ -60,6 +64,10 @@ struct OperationPlan {
   std::vector<int8_t> table;
   std::vector<int16_t> table16;
   std::vector<float> float_weights, float_bias;
+  std::vector<uint8_t> half_fc_weights, half_fc_bias;
+  std::vector<int8_t> hybrid_fc_weights;
+  std::vector<float> hybrid_fc_scales;
+  bool hybrid_fc_asymmetric = false;
   std::vector<uint32_t> weight_shape;
   std::vector<int32_t> padding, dilation;
   uint32_t float_activation = 0;
