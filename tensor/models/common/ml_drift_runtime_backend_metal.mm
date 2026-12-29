@@ -2755,7 +2755,25 @@ class MlDriftLayoutForwardPass : public ForwardPass {
   }
 
   std::string PerformanceReportJson() const override {
-    return runner_->CollectedPerformanceReportJson();
+    std::string json = runner_->CollectedPerformanceReportJson();
+    if (json.empty()) return json;
+    @autoreleasepool {
+      NSString* name = state_->env.device().name;
+      NSString* os = [[NSProcessInfo processInfo] operatingSystemVersionString];
+      if (name.length == 0 || os.length == 0) return json;
+      const auto& gpu = state_->env.GetInfo();
+      const auto capability = absl::StrCat(
+          static_cast<int>(gpu.apple_info.gpu_family), ":", gpu.GetComputeUnitsCount(), ":",
+          static_cast<int>(state_->precision), ":",
+          static_cast<int>(MlDriftMetalBackend::GetStorageTypeForBuilder(
+              state_->env, /*env_initialized=*/true)));
+      const uint64_t device = WeightCacheIdentifier("metal", [name UTF8String], capability);
+      // Metal drivers are distributed with the OS.
+      const uint64_t driver = WeightCacheIdentifier(
+          "metal", [os UTF8String], absl::StrCat(static_cast<int>(gpu.metal_info.language_version)));
+      json.insert(1, absl::StrCat("\"tuning_device\":\"metal:", device, ":", driver, "\","));
+    }
+    return json;
   }
 
   absl::Status InitPointers() {

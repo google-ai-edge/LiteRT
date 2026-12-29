@@ -50,6 +50,7 @@ namespace litert::tensor::models::qwen3_5 {
 namespace {
 
 using ::litert::tensor::examples::LazyTensorMapping;
+using ::testing::HasSubstr;
 using ::testing::SizeIs;
 
 using MlDriftRuntimeBackend = common::MlDriftRuntimeBackend<Qwen3_5ModelTraits>;
@@ -272,8 +273,13 @@ TEST(Qwen3_5SdpaTest, ReportsDecodeChoiceWithoutChangingState) {
   ASSERT_OK(gpu->Decode(2).status());
   const auto passes = gpu->PerformancePasses();
   ASSERT_THAT(passes, SizeIs(2));
-  EXPECT_THAT(passes.back().json, ::testing::HasSubstr(R"("decode_)"));
-  EXPECT_THAT(passes.back().json, ::testing::HasSubstr(R"("execution":null)"));
+  EXPECT_THAT(passes.back().json, HasSubstr(R"("decode_)"));
+  EXPECT_THAT(passes.back().json, HasSubstr(R"("execution":null)"));
+#if defined(__APPLE__)
+  EXPECT_THAT(passes.back().json, HasSubstr(R"("tuning_device":"metal:)"));
+#else
+  EXPECT_THAT(passes.back().json, HasSubstr(R"("tuning_device":"opencl:)"));
+#endif
   EXPECT_EQ(gpu->position(), 4);
   ASSERT_OK_AND_ASSIGN(const auto next, gpu->Decode(4));
   ASSERT_OK_AND_ASSIGN(const auto full, gpu->Prefill({1, 3, 5, 2, 4}));

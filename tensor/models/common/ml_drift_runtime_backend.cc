@@ -2589,7 +2589,24 @@ class MlDriftLayoutForwardPass : public ForwardPass {
         in_graph_kv_writes_(std::move(in_graph_kv_writes)) {}
 
   std::string PerformanceReportJson() const override {
-    return runner_->CollectedPerformanceReportJson();
+    std::string json = runner_->CollectedPerformanceReportJson();
+    if (json.empty()) return json;
+    const auto& gpu = state_->env.device().GetInfo();
+    const auto& cl = gpu.opencl_info;
+    if (cl.device_name.empty() || cl.driver_version.empty()) return json;
+    // Include the actual execution precision and storage, not just CLI flags.
+    const std::string capability = absl::StrCat(
+        gpu.GetComputeUnitsCount(), ":", gpu.GetMaxWorkGroupTotalSize(), ":",
+        static_cast<int>(state_->precision), ":",
+        static_cast<int>(MlDriftClBackend::GetStorageTypeForBuilder(
+            state_->env, /*env_initialized=*/true)));
+    const uint64_t device =
+        WeightCacheIdentifier(cl.vendor_name, cl.device_name, capability);
+    const uint64_t driver = WeightCacheIdentifier(
+        "opencl", cl.driver_version, cl.platform_version);
+    json.insert(1, absl::StrCat("\"tuning_device\":\"opencl:", device, ":",
+                                driver, "\","));
+    return json;
   }
 
   absl::Status InitPointers() {
