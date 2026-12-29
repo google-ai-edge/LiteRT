@@ -1138,6 +1138,132 @@ TEST(PerformanceReportTest, EnablesReportingBeforePreloadWeightCache) {
   EXPECT_TRUE(enabled_ctrl.reporting_enabled_at_preload);
 }
 
+TEST(PerformanceReportTest, HostRowIoIncludesInitialBucketedPrefill) {
+  using Runtime = TextDecoderRuntime<FakePipelinedTraits>;
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Runtime> rt,
+      Runtime::CreateSynthetic({},
+                               {.max_seq_len = 512,
+                                .prefill_buckets = {256},
+                                .enable_performance_reporting = true},
+                               std::make_unique<FakeDeferredBackend>(&ctrl)));
+  const std::vector<int> prompt(512, 1);
+  ASSERT_OK(rt->PrefillNextToken(prompt).status());
+  EXPECT_EQ(rt->host_row_io().embedding.rows, 512u);
+  EXPECT_GT(rt->host_row_io().embedding.output_bytes, 0u);
+}
+
+TEST(PerformanceReportTest, HostRowIoEmitsNullWhenUnsetInErasedCli) {
+  const std::string dir = MakeReportDir("host_row_io_null");
+  const std::string path = testing::JoinPath(dir, "report.json");
+  auto format = [](absl::string_view s) { return std::string(s); };
+  auto is_eot = [](int) { return false; };
+  auto position = []() { return 0; };
+  auto tokenize = [](absl::string_view) {
+    return absl::StatusOr<std::vector<int>>({1, 2});
+  };
+  auto detokenize = [](absl::Span<const int>) {
+    return absl::StatusOr<std::string>("");
+  };
+  auto prefill_logits = [](absl::Span<const int>) {
+    return absl::StatusOr<std::vector<float>>(std::vector<float>{});
+  };
+  auto prefill_next = [](absl::Span<const int>) {
+    return absl::StatusOr<int>(0);
+  };
+  auto decode = [](int) {
+    return absl::StatusOr<std::vector<float>>(std::vector<float>{});
+  };
+  auto decode_next = [](int) { return absl::StatusOr<int>(0); };
+  auto benchmark = [](const BenchmarkOptions&) {
+    BenchmarkMetrics m;
+    m.weights_mode = "none";
+    m.prefill_tokens = 2;
+    m.decode_steps = 1;
+    m.num_runs = 1;
+    m.prefill_compile_ms = 1.0;
+    m.decode_compile_ms = 1.0;
+    m.prefill_median_ms = 1.0;
+    m.decode_median_ms_per_tok = 1.0;
+    m.peak_rss_bytes = 1024;
+    m.generated_tokens = {3};
+    return absl::StatusOr<BenchmarkMetrics>(std::move(m));
+  };
+  auto compile_times = []() {
+    return ErasedTextDecoderRuntime::CompileTimes{1.0, 1.0};
+  };
+  auto passes = []() { return std::vector<PassPerformanceReport>{}; };
+  const ErasedTextDecoderRuntime erased{
+      .max_seq_len = 16,
+      .vocab_size = 32,
+      .format_user_turn = format,
+      .is_end_of_turn = is_eot,
+      .position = position,
+      .tokenize = tokenize,
+      .detokenize = detokenize,
+      .prefill_last_logits = prefill_logits,
+      .prefill_next_token = prefill_next,
+      .decode = decode,
+      .decode_next_token = decode_next,
+      .benchmark = benchmark,
+      .backend_name = "xnnpack",
+      .initialization_ms = 1.0,
+      .compile_times = compile_times,
+      .performance_passes = passes,
+  };
+  TextDecoderCliFlags flags;
+  flags.benchmark = true;
+  flags.synthetic = "tiny";
+  flags.prefill_tokens = 2;
+  flags.max_new_tokens = 1;
+  flags.benchmark_runs = 1;
+  flags.performance_report = path;
+  ASSERT_OK(RunTextDecoderCliErased(flags, erased));
+  ASSERT_OK_AND_ASSIGN(const std::string json, testing::ReadFileContents(path));
+  EXPECT_THAT(json, HasSubstr(R"("host_row_io":null)"));
+}
+
+TEST(PerformanceReportTest, HostRowIoIsOptInAndExcludesWarmup) {
+  using Runtime = TextDecoderRuntime<FakePipelinedTraits>;
+  FakeDeferredControl off_ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Runtime> off_rt,
+      Runtime::CreateSynthetic({},
+                               {.max_seq_len = 64,
+                                .enable_performance_reporting = false},
+                               std::make_unique<FakeDeferredBackend>(&off_ctrl)));
+  ASSERT_OK(off_rt->Benchmark({.prefill_tokens = 8,
+                               .decode_steps = 2,
+                               .num_runs = 1,
+                               .warmup = true})
+                .status());
+  EXPECT_EQ(off_rt->host_row_io().embedding.calls, 0u);
+  EXPECT_EQ(off_rt->host_row_io().embedding.rows, 0u);
+
+  FakeDeferredControl on_ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Runtime> on_rt,
+      Runtime::CreateSynthetic({},
+                               {.max_seq_len = 64,
+                                .enable_performance_reporting = true},
+                               std::make_unique<FakeDeferredBackend>(&on_ctrl)));
+  ASSERT_OK(on_rt->Benchmark({.prefill_tokens = 8,
+                              .decode_steps = 2,
+                              .num_runs = 1,
+                              .warmup = true})
+                .status());
+  // 8 prefill rows + 2 decode rows (warmup excluded).
+  EXPECT_EQ(on_rt->host_row_io().embedding.rows, 10u);
+  EXPECT_GT(on_rt->host_row_io().embedding.output_bytes, 0u);
+  EXPECT_EQ(on_rt->host_row_io().per_layer.calls, 0u);
+  const std::string json = on_rt->host_row_io().ToJson();
+  EXPECT_THAT(json, HasSubstr(R"("embedding":{"calls":)"));
+  EXPECT_THAT(json, HasSubstr(R"("rows":10)"));
+  EXPECT_THAT(json, HasSubstr(R"("per_layer":{"calls":0)"));
+  EXPECT_THAT(json, Not(HasSubstr("token")));
+}
+
 TEST(ExtractTopKLogitsTest, OrdersByLogitThenTokenAndSkipsNaN) {
   const std::vector<float> values = {1.0f, std::nanf(""), 3.0f, 1.0f, 3.0f};
   const TopKLogits top3 = ExtractTopKLogits(values, 3);

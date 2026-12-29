@@ -73,6 +73,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,7 @@ limitations under the License.
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "tensor/buffer.h"
 #include "tensor/examples/gguf/gguf_parser.h"
 #include "tensor/tensor.h"
 
@@ -138,6 +140,7 @@ class GgufRowReader {
   int rows() const { return rows_; }
   int cols() const { return cols_; }
   uint32_t ggml_type() const { return ggml_type_; }
+  size_t row_bytes() const { return row_bytes_; }
 
   // Dequantizes row `row` into `dst` (which must have size `cols()`).
   absl::Status ReadRow(int row, absl::Span<float> dst) const;
@@ -168,6 +171,11 @@ class GgufRowReader {
   size_t row_bytes_ = 0;
   const uint8_t* data_ = nullptr;
 };
+
+// Returns the raw encoded byte count per 2-D row for an unmaterialized lazy
+// GGUF matrix buffer (including block headers/scales), or `std::nullopt` for
+// materialized or non-GGUF buffers.
+std::optional<uint64_t> TryGetGgufSourceRowBytes(const Buffer& buffer);
 
 // TODO(b/498762109): Unify `GgufLoader` with
 // `::litert::agent::GgufWeightLoader`

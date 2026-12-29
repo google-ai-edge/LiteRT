@@ -42,6 +42,7 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "tensor/buffer.h"
 #include "tensor/datatypes.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/tensor.h"
@@ -293,6 +294,11 @@ void SaveTfliteMetadataCache(absl::string_view cache_path,
                              const TfliteWeightSource& source,
                              absl::string_view config_blob,
                              const TfliteWeightMapping& mapping);
+
+// Returns the backing encoded byte count per 2-D row (including per-row or
+// blockwise scale and asymmetric zero-point metadata) for TFLite-backed buffers
+// created by `TfliteWeightSource`, or `std::nullopt` for other buffers.
+std::optional<uint64_t> TryGetTfliteSourceRowBytes(const Buffer& buffer);
 
 }  // namespace litert::tensor::models::common
 

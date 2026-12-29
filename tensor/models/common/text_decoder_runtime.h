@@ -274,6 +274,28 @@ struct RuntimeOptions {
   bool enable_performance_reporting = false;
 };
 
+// Aggregate host-side embedding / per-layer row lookup counters (never records
+// token IDs or row indices).
+struct HostRowIoBucket {
+  uint64_t calls = 0;
+  uint64_t rows = 0;
+  uint64_t source_bytes = 0;
+  uint64_t output_bytes = 0;
+  int64_t wall_us = 0;
+  int64_t max_call_us = 0;
+};
+
+struct HostRowIoStats {
+  HostRowIoBucket embedding;
+  HostRowIoBucket per_layer;
+
+  void Reset() {
+    embedding = {};
+    per_layer = {};
+  }
+  std::string ToJson() const;
+};
+
 // A snapshot is scoped to a compiled graph, not a timed iteration: the decode
 // pass can also handle a prefill remainder. Empty JSON means unavailable.
 struct PassPerformanceReport {
@@ -577,7 +599,8 @@ absl::StatusOr<std::string> DetokenizeTokens(Tokenizer* tokenizer,
 absl::StatusOr<std::vector<float>> EmbedTokens(
     const TensorHandle& embedding_table, int vocab_size, int hidden_size,
     absl::Span<const int> tokens,
-    const GgufRowReader* embedding_gguf_reader = nullptr);
+    const GgufRowReader* embedding_gguf_reader = nullptr,
+    HostRowIoBucket* io_stats = nullptr);
 
 absl::Status StoreSequenceState(
     const DecoderLayout& layout, int max_seq_len, int seq_len,
@@ -623,7 +646,8 @@ absl::StatusOr<ForwardOutputs> RunCachedForwardStep(
     int per_layer_vocab_size = 0,
     const GgufRowReader* per_layer_gguf_reader = nullptr,
     const GgufRowReader* embedding_gguf_reader = nullptr, int sample_top_k = 0,
-    PerLayerInputProvider* per_layer_input_provider = nullptr);
+    PerLayerInputProvider* per_layer_input_provider = nullptr,
+    HostRowIoStats* host_row_io = nullptr);
 
 absl::StatusOr<ForwardOutputs> RunUncachedPrefillStep(
     ForwardPass* pass, const DecoderLayout& layout,
@@ -639,7 +663,8 @@ absl::StatusOr<ForwardOutputs> RunUncachedPrefillStep(
     int per_layer_vocab_size = 0,
     const GgufRowReader* per_layer_gguf_reader = nullptr,
     const GgufRowReader* embedding_gguf_reader = nullptr, int sample_top_k = 0,
-    PerLayerInputProvider* per_layer_input_provider = nullptr);
+    PerLayerInputProvider* per_layer_input_provider = nullptr,
+    HostRowIoStats* host_row_io = nullptr);
 
 absl::Status FormatMissingWeightsError(absl::string_view model_name,
                                        absl::string_view source,
@@ -940,6 +965,11 @@ class TextDecoderRuntime {
   // the last low-memory prefill even after its compiled graph was released.
   std::vector<PassPerformanceReport> PerformancePasses() const;
 
+  // Aggregate host-side row I/O collected when performance reporting is enabled
+  // (reset before the timed loop in `Benchmark()`).
+  const HostRowIoStats& host_row_io() const { return host_row_io_; }
+  void ResetHostRowIo() { host_row_io_.Reset(); }
+
   // Hardware GPU + host breakdown of the last pipelined `DecodeGreedy` /
   // `DecodeSampled` call.
   ForwardPass::DecodeTimingBreakdown last_decode_timing_breakdown() const {
@@ -1026,7 +1056,8 @@ class TextDecoderRuntime {
   absl::StatusOr<std::vector<float>> Embed(absl::Span<const int> tokens) {
     return runtime_internal::EmbedTokens(
         embedding_table_, layout_.vocab_size, layout_.hidden_size, tokens,
-        embedding_gguf_reader_.valid() ? &embedding_gguf_reader_ : nullptr);
+        embedding_gguf_reader_.valid() ? &embedding_gguf_reader_ : nullptr,
+        enable_performance_reporting_ ? &host_row_io_.embedding : nullptr);
   }
   absl::StatusOr<ForwardOutputs> RunPrefillInternal(
       absl::Span<const int> tokens, bool last_token_logits_only,
@@ -1202,6 +1233,7 @@ class TextDecoderRuntime {
   int prefill_chunk_size_ = 0;
   bool release_prefill_pass_after_run_;
   bool enable_performance_reporting_;
+  HostRowIoStats host_row_io_;
   std::optional<PassPerformanceReport> released_prefill_report_;
   WeightQuantization weight_quantization_;
   bool quantize_tied_head_;
@@ -1859,7 +1891,8 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunCachedStep(
       per_layer_vocab_size_,
       per_layer_gguf_reader_.valid() ? &per_layer_gguf_reader_ : nullptr,
       embedding_gguf_reader_.valid() ? &embedding_gguf_reader_ : nullptr,
-      sample_top_k, per_layer_input_provider_.get());
+      sample_top_k, per_layer_input_provider_.get(),
+      enable_performance_reporting_ ? &host_row_io_ : nullptr);
 }
 
 template <class T>
@@ -2034,7 +2067,8 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunPrefillInternal(
             per_layer_vocab_size_,
             per_layer_gguf_reader_.valid() ? &per_layer_gguf_reader_ : nullptr,
             embedding_gguf_reader_.valid() ? &embedding_gguf_reader_ : nullptr,
-            /*sample_top_k=*/0, per_layer_input_provider_.get())
+            /*sample_top_k=*/0, per_layer_input_provider_.get(),
+            enable_performance_reporting_ ? &host_row_io_ : nullptr)
             .status());
     absl::Duration run_dur = absl::Now() - run_start;
     if (release_prefill_pass_after_run_ &&
@@ -2096,7 +2130,8 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunPrefillInternal(
           per_layer_embedding_table_, per_layer_vocab_size_,
           per_layer_gguf_reader_.valid() ? &per_layer_gguf_reader_ : nullptr,
           embedding_gguf_reader_.valid() ? &embedding_gguf_reader_ : nullptr,
-          sample_top_k, per_layer_input_provider_.get()));
+          sample_top_k, per_layer_input_provider_.get(),
+          enable_performance_reporting_ ? &host_row_io_ : nullptr));
   const absl::Duration run_dur = absl::Now() - run_start;
   last_prefill_run_duration_ = run_dur;
   ABSL_LOG(INFO) << "Executed the prefill pass for " << seq_len << " tokens on "
@@ -2459,16 +2494,21 @@ absl::Status TextDecoderRuntime<T>::ProvidePipelinedStepToken(ForwardPass* pass,
     } else if (per_layer_gguf_reader_.valid()) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           per_layer_inputs,
-          runtime_internal::EmbedTokens(per_layer_embedding_table_,
-                                        per_layer_vocab_size_,
-                                        layout_.TotalPerLayerInputDim(),
-                                        input_tokens, &per_layer_gguf_reader_));
+          runtime_internal::EmbedTokens(
+              per_layer_embedding_table_, per_layer_vocab_size_,
+              layout_.TotalPerLayerInputDim(), input_tokens,
+              &per_layer_gguf_reader_,
+              enable_performance_reporting_ ? &host_row_io_.per_layer
+                                            : nullptr));
     } else if (per_layer_embedding_table_.GetStatus().ok()) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           per_layer_inputs,
           runtime_internal::EmbedTokens(
               per_layer_embedding_table_, per_layer_vocab_size_,
-              layout_.TotalPerLayerInputDim(), input_tokens));
+              layout_.TotalPerLayerInputDim(), input_tokens,
+              /*embedding_gguf_reader=*/nullptr,
+              enable_performance_reporting_ ? &host_row_io_.per_layer
+                                            : nullptr));
     }
   }
   return pass->ProvideStepTokenInputs(id, embedded, per_layer_inputs);
@@ -2704,7 +2744,8 @@ absl::StatusOr<ForwardOutputs> TextDecoderRuntime<T>::RunAppend(
                                                : nullptr,
                 embedding_gguf_reader_.valid() ? &embedding_gguf_reader_
                                                : nullptr,
-                is_last ? sample_top_k : 0, per_layer_input_provider_.get()));
+                is_last ? sample_top_k : 0, per_layer_input_provider_.get(),
+                enable_performance_reporting_ ? &host_row_io_ : nullptr));
         last_prefill_run_duration_ += absl::Now() - run_start;
         if (is_last) last_outputs = std::move(outputs);
         offset += bucket;
@@ -3091,6 +3132,9 @@ absl::StatusOr<BenchmarkMetrics> TextDecoderRuntime<T>::Benchmark(
   std::vector<double> decode_step_ms_samples;
   std::vector<int> last_generated;
 
+  if (enable_performance_reporting_) {
+    host_row_io_.Reset();
+  }
   for (int run = 0; run < options.num_runs; ++run) {
     LRT_TENSOR_ASSIGN_OR_RETURN(int token, PrefillNextToken(prompt));
     note_prefill_compile();

@@ -265,6 +265,9 @@ absl::Status WritePerformanceReport(const TextDecoderCliFlags& flags,
       number(t.decode_ms_per_token > 0 ? 1000.0 / t.decode_ms_per_token : 0),
       R"(,"peak_rss_bytes":)",
       t.peak_rss_bytes > 0 ? absl::StrCat(t.peak_rss_bytes) : "null",
+      R"(,"host_row_io":)",
+      runtime.host_row_io.has_value() ? (*runtime.host_row_io)().ToJson()
+                                      : "null",
       R"(,"passes":[)");
   bool first = true;
   for (const auto& pass : runtime.performance_passes()) {
@@ -406,6 +409,9 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
   Sampler sampler(flags.sampling);
   std::vector<int> history(prompt.begin(), prompt.end());
 
+  if (reporting && runtime.reset_host_row_io.has_value()) {
+    (*runtime.reset_host_row_io)();
+  }
   const absl::Time prefill_start = absl::Now();
   int token = 0;
   if (flags.sampling.IsPureGreedy()) {

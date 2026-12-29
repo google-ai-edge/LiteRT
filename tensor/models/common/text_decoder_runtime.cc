@@ -83,6 +83,7 @@ limitations under the License.
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/models/common/decoder_forward_pass.h"
 #include "tensor/models/common/gguf_metadata.h"
+#include "tensor/models/common/tflite_weight_source.h"
 #include "tensor/models/common/weight_hooks.h"
 #include "tensor/models/common/weight_map.h"
 #include "tensor/tensor.h"
@@ -139,6 +140,17 @@ absl::StatusOr<TensorHandle> QuantizeRowsToInt8(absl::string_view name,
        .shape = {rows, cols},
        .buffer = std::vector<float>(matrix.begin(), matrix.end())});
   return QuantizeTensorToInt8Channel(name, src);
+}
+
+std::string HostRowIoStats::ToJson() const {
+  const auto bucket = [](const HostRowIoBucket& b) {
+    return absl::StrCat(R"({"calls":)", b.calls, R"(,"rows":)", b.rows,
+                        R"(,"source_bytes":)", b.source_bytes,
+                        R"(,"output_bytes":)", b.output_bytes, R"(,"wall_us":)",
+                        b.wall_us, R"(,"max_call_us":)", b.max_call_us, "}");
+  };
+  return absl::StrCat(R"({"embedding":)", bucket(embedding),
+                      R"(,"per_layer":)", bucket(per_layer), "}");
 }
 
 absl::StatusOr<std::string> PassPerformanceReport::ToJson() const {
@@ -1303,10 +1315,44 @@ absl::StatusOr<std::string> DetokenizeTokens(Tokenizer* tokenizer,
 
 namespace {
 
+void RecordHostRowIo(HostRowIoBucket* io, size_t num_rows, uint64_t row_bytes,
+                     size_t cols, absl::Time start) {
+  if (io == nullptr) return;
+  const int64_t elapsed_us =
+      std::max<int64_t>(0, absl::ToInt64Microseconds(absl::Now() - start));
+  ++io->calls;
+  io->rows += num_rows;
+  io->source_bytes += num_rows * row_bytes;
+  io->output_bytes +=
+      static_cast<uint64_t>(num_rows) * static_cast<uint64_t>(cols) *
+      sizeof(float);
+  io->wall_us += elapsed_us;
+  io->max_call_us = std::max(io->max_call_us, elapsed_us);
+}
+
+uint64_t EstimateTableRowBytes(const TensorHandle& table, int hidden_size) {
+  if (const std::shared_ptr<Buffer> buf = table.GetBufferPtr();
+      buf != nullptr) {
+    if (std::optional<uint64_t> tflite_bytes = TryGetTfliteSourceRowBytes(*buf);
+        tflite_bytes.has_value()) {
+      return *tflite_bytes;
+    }
+    if (std::optional<uint64_t> gguf_bytes = TryGetGgufSourceRowBytes(*buf);
+        gguf_bytes.has_value()) {
+      return *gguf_bytes;
+    }
+  }
+  return (static_cast<uint64_t>(hidden_size) *
+              static_cast<uint64_t>(BitSize(table.GetType())) +
+          7) /
+         8;
+}
+
 absl::Status EmbedTokensInto(const TensorHandle& embedding_table,
                              int vocab_size, int hidden_size,
                              absl::Span<const int> tokens,
-                             std::vector<float>* embedded) {
+                             std::vector<float>* embedded,
+                             HostRowIoBucket* io_stats = nullptr) {
   const size_t total = tokens.size() * static_cast<size_t>(hidden_size);
   embedded->resize(total);
   for (const int token : tokens) {
@@ -1316,6 +1362,14 @@ absl::Status EmbedTokensInto(const TensorHandle& embedding_table,
     }
   }
   if (tokens.empty()) return absl::OkStatus();
+  const absl::Time io_start =
+      io_stats != nullptr ? absl::Now() : absl::InfinitePast();
+  const auto record_io = [&]() {
+    if (io_stats == nullptr) return;
+    RecordHostRowIo(io_stats, tokens.size(),
+                    EstimateTableRowBytes(embedding_table, hidden_size),
+                    hidden_size, io_start);
+  };
   if (tokens.size() >= 16 && total >= 65536) {
     if (absl::StatusOr<Buffer&> buf = embedding_table.GetBuffer(); buf.ok()) {
       Buffer& buffer = *buf;
@@ -1338,6 +1392,7 @@ absl::Status EmbedTokensInto(const TensorHandle& embedding_table,
             },
             /*max_threads=*/8);
         if (!failed.load(std::memory_order_relaxed)) {
+          record_io();
           return absl::OkStatus();
         }
       }
@@ -1348,13 +1403,15 @@ absl::Status EmbedTokensInto(const TensorHandle& embedding_table,
         embedding_table, tokens[i],
         absl::MakeSpan(*embedded).subspan(i * hidden_size, hidden_size)));
   }
+  record_io();
   return absl::OkStatus();
 }
 
 absl::Status EmbedTokensFromGgufInto(const GgufRowReader& reader,
                                      int vocab_size, int hidden_size,
                                      absl::Span<const int> tokens,
-                                     std::vector<float>* embedded) {
+                                     std::vector<float>* embedded,
+                                     HostRowIoBucket* io_stats = nullptr) {
   const size_t total = tokens.size() * static_cast<size_t>(hidden_size);
   embedded->resize(total);
   for (const int token : tokens) {
@@ -1363,6 +1420,9 @@ absl::Status EmbedTokensFromGgufInto(const GgufRowReader& reader,
           "token ", token, " is outside the vocabulary (", vocab_size, ")"));
     }
   }
+  if (tokens.empty()) return absl::OkStatus();
+  const absl::Time io_start =
+      io_stats != nullptr ? absl::Now() : absl::InfinitePast();
   if (tokens.size() >= 16 && total >= 65536) {
     absl::Mutex err_mu;
     absl::Status first_err;
@@ -1384,6 +1444,10 @@ absl::Status EmbedTokensFromGgufInto(const GgufRowReader& reader,
           }
         },
         /*max_threads=*/8);
+    if (first_err.ok()) {
+      RecordHostRowIo(io_stats, tokens.size(), reader.row_bytes(), hidden_size,
+                      io_start);
+    }
     return first_err;
   }
   for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1391,6 +1455,8 @@ absl::Status EmbedTokensFromGgufInto(const GgufRowReader& reader,
         tokens[i],
         absl::MakeSpan(*embedded).subspan(i * hidden_size, hidden_size)));
   }
+  RecordHostRowIo(io_stats, tokens.size(), reader.row_bytes(), hidden_size,
+                  io_start);
   return absl::OkStatus();
 }
 
@@ -1398,14 +1464,16 @@ absl::Status EmbedTokensFromGgufInto(const GgufRowReader& reader,
 
 absl::StatusOr<std::vector<float>> EmbedTokens(
     const TensorHandle& embedding_table, int vocab_size, int hidden_size,
-    absl::Span<const int> tokens, const GgufRowReader* embedding_gguf_reader) {
+    absl::Span<const int> tokens, const GgufRowReader* embedding_gguf_reader,
+    HostRowIoBucket* io_stats) {
   std::vector<float> embedded;
   if (embedding_gguf_reader != nullptr && embedding_gguf_reader->valid()) {
     LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensFromGgufInto(
-        *embedding_gguf_reader, vocab_size, hidden_size, tokens, &embedded));
+        *embedding_gguf_reader, vocab_size, hidden_size, tokens, &embedded,
+        io_stats));
   } else {
-    LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensInto(embedding_table, vocab_size,
-                                               hidden_size, tokens, &embedded));
+    LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensInto(
+        embedding_table, vocab_size, hidden_size, tokens, &embedded, io_stats));
   }
   return embedded;
 }
@@ -1490,7 +1558,8 @@ absl::StatusOr<ForwardOutputs> RunCachedForwardStep(
     CachedStepScratch* scratch, const TensorHandle& per_layer_embedding_table,
     int per_layer_vocab_size, const GgufRowReader* per_layer_gguf_reader,
     const GgufRowReader* embedding_gguf_reader, int sample_top_k,
-    PerLayerInputProvider* per_layer_input_provider) {
+    PerLayerInputProvider* per_layer_input_provider,
+    HostRowIoStats* host_row_io) {
   const int chunk_len = static_cast<int>(chunk.size());
   for (const int token : chunk) {
     if (token < 0 || token >= layout.vocab_size) {
@@ -1516,24 +1585,28 @@ absl::StatusOr<ForwardOutputs> RunCachedForwardStep(
         per_layer_inputs, chunk.size(), layout.TotalPerLayerInputDim()));
   }
   if (!supports_device_token_embedding) {
+    HostRowIoBucket* emb_io =
+        host_row_io != nullptr ? &host_row_io->embedding : nullptr;
     if (embedding_gguf_reader != nullptr && embedding_gguf_reader->valid()) {
-      LRT_TENSOR_RETURN_IF_ERROR(
-          EmbedTokensFromGgufInto(*embedding_gguf_reader, layout.vocab_size,
-                                  layout.hidden_size, chunk, &embedded));
+      LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensFromGgufInto(
+          *embedding_gguf_reader, layout.vocab_size, layout.hidden_size, chunk,
+          &embedded, emb_io));
     } else {
       LRT_TENSOR_RETURN_IF_ERROR(
           EmbedTokensInto(embedding_table, layout.vocab_size,
-                          layout.hidden_size, chunk, &embedded));
+                          layout.hidden_size, chunk, &embedded, emb_io));
     }
     if (layout.HasPerLayerInputs() && per_layer_input_provider == nullptr) {
+      HostRowIoBucket* ple_io =
+          host_row_io != nullptr ? &host_row_io->per_layer : nullptr;
       if (per_layer_gguf_reader != nullptr && per_layer_gguf_reader->valid()) {
         LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensFromGgufInto(
             *per_layer_gguf_reader, per_layer_vocab_size,
-            layout.TotalPerLayerInputDim(), chunk, &per_layer_inputs));
+            layout.TotalPerLayerInputDim(), chunk, &per_layer_inputs, ple_io));
       } else if (per_layer_embedding_table.GetStatus().ok()) {
         LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensInto(
             per_layer_embedding_table, per_layer_vocab_size,
-            layout.TotalPerLayerInputDim(), chunk, &per_layer_inputs));
+            layout.TotalPerLayerInputDim(), chunk, &per_layer_inputs, ple_io));
       }
     }
   }
@@ -1596,7 +1669,8 @@ absl::StatusOr<ForwardOutputs> RunUncachedPrefillStep(
     const TensorHandle& per_layer_embedding_table, int per_layer_vocab_size,
     const GgufRowReader* per_layer_gguf_reader,
     const GgufRowReader* embedding_gguf_reader, int sample_top_k,
-    PerLayerInputProvider* per_layer_input_provider) {
+    PerLayerInputProvider* per_layer_input_provider,
+    HostRowIoStats* host_row_io) {
   const int seq_len = static_cast<int>(tokens.size());
   for (const int token : tokens) {
     if (token < 0 || token >= layout.vocab_size) {
@@ -1620,24 +1694,28 @@ absl::StatusOr<ForwardOutputs> RunUncachedPrefillStep(
       seq_len > 1 && std::getenv("LRT_DECODE_TIMING") != nullptr;
   const absl::Time t0 = timing ? absl::Now() : absl::InfinitePast();
   if (!supports_device_token_embedding) {
+    HostRowIoBucket* emb_io =
+        host_row_io != nullptr ? &host_row_io->embedding : nullptr;
     if (embedding_gguf_reader != nullptr && embedding_gguf_reader->valid()) {
-      LRT_TENSOR_RETURN_IF_ERROR(
-          EmbedTokensFromGgufInto(*embedding_gguf_reader, layout.vocab_size,
-                                  layout.hidden_size, tokens, &embedded));
+      LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensFromGgufInto(
+          *embedding_gguf_reader, layout.vocab_size, layout.hidden_size, tokens,
+          &embedded, emb_io));
     } else {
       LRT_TENSOR_RETURN_IF_ERROR(
           EmbedTokensInto(embedding_table, layout.vocab_size,
-                          layout.hidden_size, tokens, &embedded));
+                          layout.hidden_size, tokens, &embedded, emb_io));
     }
     if (layout.HasPerLayerInputs() && per_layer_input_provider == nullptr) {
+      HostRowIoBucket* ple_io =
+          host_row_io != nullptr ? &host_row_io->per_layer : nullptr;
       if (per_layer_gguf_reader != nullptr && per_layer_gguf_reader->valid()) {
         LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensFromGgufInto(
             *per_layer_gguf_reader, per_layer_vocab_size,
-            layout.TotalPerLayerInputDim(), tokens, &per_layer_inputs));
+            layout.TotalPerLayerInputDim(), tokens, &per_layer_inputs, ple_io));
       } else if (per_layer_embedding_table.GetStatus().ok()) {
         LRT_TENSOR_RETURN_IF_ERROR(EmbedTokensInto(
             per_layer_embedding_table, per_layer_vocab_size,
-            layout.TotalPerLayerInputDim(), tokens, &per_layer_inputs));
+            layout.TotalPerLayerInputDim(), tokens, &per_layer_inputs, ple_io));
       }
     }
   }

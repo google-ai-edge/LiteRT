@@ -2443,6 +2443,13 @@ class LazyGgufMatrixBuffer final : public Buffer {
     return materialized_.load(std::memory_order_acquire);
   }
 
+  std::optional<uint64_t> UnmaterializedRowBytes() const {
+    if (IsMaterialized() || shape_.size() != 2 || shape_[0] <= 0) {
+      return std::nullopt;
+    }
+    return static_cast<uint64_t>(raw_bytes_ / static_cast<size_t>(shape_[0]));
+  }
+
   bool HasDeterministicRawHash() const override { return true; }
 
   void HashDeterministicContent(void (*mix_fn)(uint64_t*, const std::byte*,
@@ -3344,6 +3351,14 @@ absl::StatusOr<TensorHandle> GgufLoader::LoadTensor(
     fp32.SetShape({s[0] * s[1], s[2]});
   }
   return fp32;
+}
+
+std::optional<uint64_t> TryGetGgufSourceRowBytes(const Buffer& buffer) {
+  if (buffer.IsA(LazyGgufMatrixBuffer::TypeId())) {
+    return static_cast<const LazyGgufMatrixBuffer&>(buffer)
+        .UnmaterializedRowBytes();
+  }
+  return std::nullopt;
 }
 
 }  // namespace litert::tensor

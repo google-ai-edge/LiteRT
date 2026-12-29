@@ -553,6 +553,15 @@ TEST(TfliteWeightSourceTest,
   ASSERT_OK_AND_ASSIGN(Buffer & ple_buf, ple_h.GetBuffer());
   EXPECT_FALSE(ple_buf.IsMaterialized());
   EXPECT_TRUE(ple_buf.HasDeterministicRawHash());
+  // Two INT4 [2, 4] tables with symmetric per-row FP32 scales: each table
+  // stores 2 payload bytes + 4 scale bytes per row (12 total vs 32 for FP32).
+  EXPECT_EQ(TryGetTfliteSourceRowBytes(ple_buf), 12u);
+  TensorHandle plain_h({.name = "plain",
+                        .type = Type::kFP32,
+                        .shape = {2, 4},
+                        .buffer = std::vector<float>(8, 0.0f)});
+  ASSERT_OK_AND_ASSIGN(Buffer & plain_buf, plain_h.GetBuffer());
+  EXPECT_EQ(TryGetTfliteSourceRowBytes(plain_buf), std::nullopt);
 
   std::array<float, 8> row0{};
   ASSERT_TRUE(ple_buf.TryReadRowAsFp32(0, absl::MakeSpan(row0)));
@@ -1433,6 +1442,8 @@ TEST(TfliteWeightSourceTest, LoadsBlockwiseZeroPointsAndSlicesThemByRow) {
       const auto& float_bwq,
       float_info.quantization->As<const BlockwiseQuantization>());
   EXPECT_FALSE(float_bwq.IsMaterialized());
+  // INT4 [1, 4] (2 B) + 2 FP32 scales (8 B) + 2 FP32 zero-points (8 B).
+  EXPECT_EQ(TryGetTfliteSourceRowBytes(*float_info.buffer), 18u);
   std::array<float, 4> row{};
   ASSERT_TRUE(float_info.buffer->TryReadRowAsFp32(0, absl::MakeSpan(row)));
   EXPECT_THAT(row, Pointwise(FloatNear(1e-5f),
@@ -1511,6 +1522,10 @@ TEST(TfliteWeightSourceTest, HashesDistinguishBroadcastAndPerBlockZeroPoints) {
                                    TfliteModelRole::kPerLayerEmbedder, 0, 0}}));
   ASSERT_OK_AND_ASSIGN(const auto& a_info, graph::GetInfo(a.GetRaw()));
   ASSERT_OK_AND_ASSIGN(const auto& b_info, graph::GetInfo(b.GetRaw()));
+  // INT4 [1, 4] (2 B) + 2 FP32 scales (8 B); scalar-broadcast zero-point is
+  // omitted (10 B) while 2 per-block INT4 zero-points add 1 byte (11 B).
+  EXPECT_EQ(TryGetTfliteSourceRowBytes(*a_info.buffer), 10u);
+  EXPECT_EQ(TryGetTfliteSourceRowBytes(*b_info.buffer), 11u);
   EXPECT_NE(ComputeContentHash(*a_info.buffer),
             ComputeContentHash(*b_info.buffer));
   ASSERT_OK_AND_ASSIGN(

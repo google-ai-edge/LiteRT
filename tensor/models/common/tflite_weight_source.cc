@@ -647,6 +647,42 @@ bool DequantizeRowToFp32(Type type, int rows, int cols, const std::byte* data,
 
 // Zero-copy read-only `Buffer` viewing a slice inside a TFLite FlatBuffer or
 // external weight section kept alive via `keepalive`.
+uint64_t TfliteQuantizedRowBytes(Type type, int rows, int cols,
+                                 const PerChannelAffineQuantization* pcq,
+                                 const RawBlockwiseParams* raw_bwq) {
+  if (rows <= 0 || cols <= 0) return 0;
+  uint64_t bytes =
+      (static_cast<uint64_t>(cols) * static_cast<uint64_t>(BitSize(type)) + 7) /
+      8;
+  if (raw_bwq != nullptr && raw_bwq->block_size > 0 &&
+      cols % raw_bwq->block_size == 0) {
+    const uint64_t blocks_per_row =
+        static_cast<uint64_t>(cols / raw_bwq->block_size);
+    bytes += (blocks_per_row *
+                  static_cast<uint64_t>(BitSize(raw_bwq->scales_type)) +
+              7) /
+             8;
+    if (raw_bwq->has_zero_points && raw_bwq->zp_data != nullptr &&
+        static_cast<uint64_t>(raw_bwq->num_zps) >=
+            static_cast<uint64_t>(rows) * blocks_per_row) {
+      bytes +=
+          (blocks_per_row * static_cast<uint64_t>(BitSize(raw_bwq->zp_type)) +
+           7) /
+          8;
+    }
+  } else if (pcq != nullptr && pcq->quantized_dimension == 0) {
+    if (pcq->scales.size() >= static_cast<size_t>(rows)) {
+      bytes += sizeof(float);
+    }
+    if (!pcq->zero_points.empty() && !pcq->zero_points.IsSymmetric() &&
+        pcq->zero_points.size() >= static_cast<size_t>(rows)) {
+      bytes += pcq->zero_points.Data<float>().ok() ? sizeof(float)
+                                                   : sizeof(int64_t);
+    }
+  }
+  return bytes;
+}
+
 class TfliteMappedBuffer final : public Buffer {
  public:
   TfliteMappedBuffer(const std::byte* data, size_t byte_size, Type type,
@@ -697,6 +733,15 @@ class TfliteMappedBuffer final : public Buffer {
     return DequantizeRowToFp32(
         type_, shape_[0], shape_[1], data_, byte_size_, pcq_.get(),
         raw_bwq_.has_value() ? &*raw_bwq_ : nullptr, row, out);
+  }
+
+  std::optional<uint64_t> SourceRowBytes() const {
+    if (shape_.size() != 2 || shape_[0] <= 0 || shape_[1] <= 0) {
+      return std::nullopt;
+    }
+    return TfliteQuantizedRowBytes(
+        type_, shape_[0], shape_[1], pcq_.get(),
+        raw_bwq_.has_value() ? &*raw_bwq_ : nullptr);
   }
 
   void ReleaseMaterializedData() override {
@@ -791,6 +836,16 @@ class TfliteMultiTableRowBuffer final : public Buffer {
       col_offset += static_cast<size_t>(t.cols);
     }
     return true;
+  }
+
+  uint64_t SourceRowBytes() const {
+    uint64_t total = 0;
+    for (const TableSlice& t : tables_) {
+      total += TfliteQuantizedRowBytes(
+          t.type, t.rows, t.cols, t.pcq.get(),
+          t.raw_bwq.has_value() ? &*t.raw_bwq : nullptr);
+    }
+    return total;
   }
 
   void ReleaseMaterializedData() override {
@@ -2767,6 +2822,17 @@ void SaveTfliteMetadataCache(absl::string_view cache_path,
   if (std::rename(tmp_path.c_str(), path_str.c_str()) != 0) {
     std::remove(tmp_path.c_str());
   }
+}
+
+std::optional<uint64_t> TryGetTfliteSourceRowBytes(const Buffer& buffer) {
+  if (buffer.IsA(TfliteMultiTableRowBuffer::TypeId())) {
+    return static_cast<const TfliteMultiTableRowBuffer&>(buffer)
+        .SourceRowBytes();
+  }
+  if (buffer.IsA(TfliteMappedBuffer::TypeId())) {
+    return static_cast<const TfliteMappedBuffer&>(buffer).SourceRowBytes();
+  }
+  return std::nullopt;
 }
 
 }  // namespace litert::tensor::models::common

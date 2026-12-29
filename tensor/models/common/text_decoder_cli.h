@@ -36,6 +36,7 @@ limitations under the License.
 //   }
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -132,6 +133,8 @@ struct ErasedTextDecoderRuntime {
   double initialization_ms;
   absl::FunctionRef<CompileTimes()> compile_times;
   absl::FunctionRef<std::vector<PassPerformanceReport>()> performance_passes;
+  std::optional<absl::FunctionRef<HostRowIoStats()>> host_row_io;
+  std::optional<absl::FunctionRef<void()>> reset_host_row_io;
 };
 
 absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
@@ -207,6 +210,8 @@ absl::Status RunTextDecoderCli(
         absl::ToDoubleMilliseconds(runtime->last_decode_compile_duration())};
   };
   auto performance_passes = [&] { return runtime->PerformancePasses(); };
+  auto host_row_io = [&] { return runtime->host_row_io(); };
+  auto reset_host_row_io = [&] { runtime->ResetHostRowIo(); };
 
   const ErasedTextDecoderRuntime erased{
       .max_seq_len = runtime->max_seq_len(),
@@ -226,6 +231,8 @@ absl::Status RunTextDecoderCli(
           reporting ? absl::ToDoubleMilliseconds(absl::Now() - start) : 0,
       .compile_times = compile_times,
       .performance_passes = performance_passes,
+      .host_row_io = host_row_io,
+      .reset_host_row_io = reset_host_row_io,
   };
   return RunTextDecoderCliErased(flags, erased);
 }

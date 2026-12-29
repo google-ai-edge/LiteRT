@@ -503,6 +503,7 @@ TEST(GgufLoaderTest, DecodesKQuantsAndHighBitFormats) {
     ASSERT_TRUE(row_reader.valid());
     EXPECT_EQ(row_reader.rows(), ref_q6k.GetShape()[0]);
     EXPECT_EQ(row_reader.cols(), ref_q6k.GetShape()[1]);
+    EXPECT_EQ(row_reader.row_bytes(), q6_k.size());
     std::vector<float> row_out(row_reader.cols());
     for (int r = 0; r < row_reader.rows(); ++r) {
       ASSERT_THAT(row_reader.ReadRow(r, absl::MakeSpan(row_out)), IsOk());
@@ -1159,8 +1160,12 @@ TEST(GgufLoaderTest, LazyQuantizedMatricesParityRowReadDirectUnpackAndRelease) {
                                   GgufLoader::Load(path));
   lazy_loader->SetLazyQuantizedMatrices(true);
 
-  for (absl::string_view name : {"embd_q4_0", "proj_q4_1", "proj_q4_k",
-                                 "proj_q5_k", "proj_q6_k", "proj_q8_0"}) {
+  const std::vector<std::pair<absl::string_view, uint64_t>> cases = {
+      {"embd_q4_0", q4_0.size() / 3}, {"proj_q4_1", q4_1.size() / 2},
+      {"proj_q4_k", q4_k.size() / 2}, {"proj_q5_k", q5_k.size() / 2},
+      {"proj_q6_k", q6_k.size() / 2}, {"proj_q8_0", q8_0.size() / 2},
+  };
+  for (const auto& [name, expected_row_bytes] : cases) {
     LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle eager_t,
                                     eager_loader->LoadTensor(name));
     LRT_TENSOR_ASSERT_OK_AND_ASSIGN(TensorHandle lazy_t,
@@ -1189,6 +1194,13 @@ TEST(GgufLoaderTest, LazyQuantizedMatricesParityRowReadDirectUnpackAndRelease) {
             std::vector<float>(nblocks, 0.0f));
 
     auto verify_row_reads = [&](bool expect_materialized) {
+      EXPECT_EQ(TryGetGgufSourceRowBytes(eager_buf), std::nullopt) << name;
+      if (expect_materialized) {
+        EXPECT_EQ(TryGetGgufSourceRowBytes(lazy_buf), std::nullopt) << name;
+      } else {
+        EXPECT_EQ(TryGetGgufSourceRowBytes(lazy_buf), expected_row_bytes)
+            << name;
+      }
       for (int r = 0; r < rows; ++r) {
         std::vector<float> row_out(cols, -999.0f);
         ASSERT_TRUE(lazy_buf.TryReadRowAsFp32(r, absl::MakeSpan(row_out)));
