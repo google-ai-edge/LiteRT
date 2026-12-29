@@ -93,7 +93,13 @@ case "${ARCH}" in
     ;;
 esac
 
-bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
+# Only Linux x86_64 hosts have the hermetic toolchain that .bazelrc sets up for
+# C++20. Other Linux hosts build with their local toolchain and stay on C++17.
+if [[ "${OS_NAME}" == "Linux" && "${ARCH}" != "x86_64" ]]; then
+  BAZEL_FLAGS="${BAZEL_FLAGS} --cxxopt=-std=gnu++17 --host_cxxopt=-std=c++17"
+fi
+
+bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
   ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} //ci/tools/python/wheel:litert_converter_wheel
 
 # Move the wheel file to the root directory since it is not accessible from the

@@ -55,7 +55,6 @@ build --copt=-DGRPC_BAZEL_BUILD
 build --host_copt=-DGRPC_BAZEL_BUILD
 # GCC/Clang-specific flags: only apply on non-Windows platforms.
 # Each platform already specifies its own C++ standard (see below).
-build:linux --cxxopt=-std=gnu++17
 build:linux --cxxopt=-fpermissive
 build:linux --host_cxxopt=-fpermissive
 build:macos --cxxopt=-fpermissive
@@ -219,7 +218,6 @@ build:macos_wheel --config=macos
 # Settings for MacOS on ARM CPUs.
 build:macos_arm64 --config=macos
 build:macos_arm64 --cpu=darwin_arm64
-build:macos_arm64 --cxxopt=-std=gnu++17
 build:macos_arm64 --macos_minimum_os=11.0
 build:macos_arm64 --platforms=@build_bazel_apple_support//platforms:macos_arm64
 
@@ -366,7 +364,7 @@ build:cross_compile_windows_arm64 --define=xnn_enable_arm_sme2=false
 # Cross-compile for Windows x86_64 from a Linux x86_64 host with the hermetic
 # @llvm18_linux_x86_64 clang-cl + lld-link + llvm-lib and xwin MSVC/Windows SDK
 # sysroot. Don't trigger --config=<host platform> when cross-compiling: on a
-# Linux host it would apply build:linux (-std=gnu++17, -fpermissive, GCC-style
+# Linux host it would apply build:linux (-std=c++20, -fpermissive, GCC-style
 # -W copts, --config=dynamic_kernels), which clang-cl must not receive.
 build:cross_compile_windows_x86_64 --noenable_platform_specific_config
 build:cross_compile_windows_x86_64 --incompatible_enable_cc_toolchain_resolution
@@ -468,17 +466,16 @@ build:macos --define=INCLUDEDIR=$(PREFIX)/include
 build:macos --define=PROTOBUF_INCLUDE_PATH=$(PREFIX)/include
 # TF_SYSTEM_LIBS do not work on windows.
 
-# By default, build TF in C++ 17 mode.
+# Build in C++20 mode like TensorFlow, except on Android and iOS, which build
+# in C++17 mode.
 build:android --cxxopt=-std=c++17
 build:android --host_cxxopt=-std=c++17
 build:ios --cxxopt=-std=c++17
 build:ios --host_cxxopt=-std=c++17
-build:linux --cxxopt=-std=c++17
-build:linux --host_cxxopt=-std=c++17
-build:macos --cxxopt=-std=c++17
-build:macos --host_cxxopt=-std=c++17
-build:macos_arm64 --cxxopt=-std=c++17
-build:macos_arm64 --host_cxxopt=-std=c++17
+build:linux --cxxopt=-std=c++20
+build:linux --host_cxxopt=-std=c++20
+build:macos --cxxopt=-std=c++20
+build:macos --host_cxxopt=-std=c++20
 build:windows --cxxopt=/std:c++20
 build:windows --host_cxxopt=/std:c++20
 # Protobuf v6.31.1 uses incomplete (forward-declared) types as value types in
@@ -488,6 +485,23 @@ build:windows --host_cxxopt=/std:c++20
 # stays at C++20.
 build:windows --per_file_copt=external/com_google_protobuf/.*\.cc$@/std:c++17
 build:windows --host_per_file_copt=external/com_google_protobuf/.*\.cc$@/std:c++17
+
+# The libstdc++ in the sysroot of the hermetic Linux toolchain (glibc 2.27) has
+# no C++20 headers. Like TensorFlow, build with LLVM 22 and link libc++
+# statically, so that the binaries still run on glibc 2.27. The LLVM 22
+# binaries need glibc 2.34 on the build host.
+build:linux --repo_env=LLVM_VERSION=22
+build:linux --@rules_ml_toolchain//common:stdlib=libc++
+build:linux --@rules_ml_toolchain//common:static_libcxx=true
+
+# Build against the sysroot's libstdc++ instead, in C++17 mode. A plugin that
+# links a vendor SDK built against libstdc++ needs this: built with libc++, it
+# fails to load because the SDK's C++ symbols are unresolved. Pass it only to
+# builds of the Intel OpenVINO compiler and dispatch plugins.
+build:linux_libstdcxx --@rules_ml_toolchain//common:stdlib=libstdc++
+build:linux_libstdcxx --@rules_ml_toolchain//common:static_libcxx=false
+build:linux_libstdcxx --cxxopt=-std=c++17
+build:linux_libstdcxx --host_cxxopt=-std=c++17
 
 # On windows, we still link everything into a single DLL.
 build:windows --config=monolithic

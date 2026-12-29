@@ -108,18 +108,22 @@ case "${ARCH}" in
     ;;
 esac
 
+# Only Linux x86_64 hosts have the hermetic toolchain that .bazelrc sets up for
+# C++20. Other Linux hosts build with their local toolchain and stay on C++17.
+if [[ "${OS_NAME}" == "Linux" && "${ARCH}" != "x86_64" ]]; then
+  BAZEL_FLAGS="${BAZEL_FLAGS} --cxxopt=-std=gnu++17 --host_cxxopt=-std=c++17"
+fi
+
 if [[ "${LITERT_PACKAGE_MODE:-wheel}" == "prebuilts" ]]; then
   if [[ "${ARCH}" != "x86_64" || -n "${TENSORFLOW_TARGET}" ]]; then
     echo "LITERT_PACKAGE_MODE=prebuilts requires a linux x86_64 host with TENSORFLOW_TARGET unset."
     exit 1
   fi
-  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
     ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} \
     //litert/vendors/qualcomm/compiler:qnn_compiler_plugin_so \
     //litert/vendors/mediatek/compiler:compiler_plugin_so \
-    //litert/vendors/google_tensor/compiler:google_tensor_compiler_plugin_so \
-    //litert/vendors/intel_openvino/compiler:intel_openvino_compiler_plugin_so \
-    //litert/vendors/intel_openvino/dispatch:dispatch_api_so
+    //litert/vendors/google_tensor/compiler:google_tensor_compiler_plugin_so
 
   PREBUILTS_X86_DIR="dist/prebuilts/linux_x86_64"
   rm -fr ./dist
@@ -128,6 +132,15 @@ if [[ "${LITERT_PACKAGE_MODE:-wheel}" == "prebuilts" ]]; then
     bazel-bin/litert/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so \
     bazel-bin/litert/vendors/mediatek/compiler/libLiteRtCompilerPlugin_MediaTek.so \
     bazel-bin/litert/vendors/google_tensor/compiler/libLiteRtCompilerPlugin_google_tensor.so \
+    "${PREBUILTS_X86_DIR}/"
+
+  # The OpenVINO runtime is built against libstdc++, so its plugins only load
+  # when they are built against libstdc++ as well.
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
+    ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} --config=linux_libstdcxx \
+    //litert/vendors/intel_openvino/compiler:intel_openvino_compiler_plugin_so \
+    //litert/vendors/intel_openvino/dispatch:dispatch_api_so
+  install -m 0755 \
     bazel-bin/litert/vendors/intel_openvino/compiler/libLiteRtCompilerPlugin_IntelOpenvino.so \
     bazel-bin/litert/vendors/intel_openvino/dispatch/libLiteRtDispatch_IntelOpenvino.so \
     "${PREBUILTS_X86_DIR}/"
@@ -139,7 +152,7 @@ if [[ "${LITERT_PACKAGE_MODE:-wheel}" == "prebuilts" ]]; then
 
   # The NVIDIA TensorRT-RTX libraries. Bazel downloads the CUDA toolkit and the
   # TensorRT-RTX SDK that they build against (see third_party/nvidia_sdk).
-  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
     ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} \
     //litert/vendors/nvidia/compiler:compiler_plugin_so \
     //litert/vendors/nvidia/dispatch:dispatch_api_so
@@ -201,7 +214,7 @@ for filename, entrypoint in expected.items():
   )
 EOF
 
-  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
+  bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
     ${BAZEL_FLAGS} --config=cross_compile_linux_arm64 \
     ${CUSTOM_BAZEL_FLAGS} \
     //litert/vendors/qualcomm/compiler:qnn_compiler_plugin_so \
@@ -216,8 +229,8 @@ EOF
 
   # Cross-compile the Windows x86_64 Intel OpenVINO DLLs against the MSVC
   # OpenVINO SDK using @llvm18_linux_x86_64 clang-cl + xwin. Omit Linux/GCC
-  # flags (${BAZEL_FLAGS} has -O3 and --cxxopt=-std=gnu++17) because clang-cl
-  # uses MSVC flags (-c opt -> /O2 /DNDEBUG, --cxxopt=/std:c++20).
+  # flags (${BAZEL_FLAGS} has -O3) because clang-cl uses MSVC flags
+  # (-c opt -> /O2 /DNDEBUG, --cxxopt=/std:c++20).
   bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
     --config=cross_compile_windows_x86_64 \
     ${BAZEL_CONFIG_FLAGS} ${CUSTOM_BAZEL_FLAGS} \
@@ -233,7 +246,7 @@ EOF
   exit 0
 fi
 
-bazel ${BAZEL_STARTUP_OPTIONS} build -c opt --cxxopt=-std=gnu++17 \
+bazel ${BAZEL_STARTUP_OPTIONS} build -c opt \
   ${BAZEL_FLAGS} ${CUSTOM_BAZEL_FLAGS} //ci/tools/python/wheel:litert_wheel
 
 # Move the wheel file to the root directory since it is not accessible from the

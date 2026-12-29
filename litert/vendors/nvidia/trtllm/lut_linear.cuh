@@ -141,9 +141,14 @@ __device__ __forceinline__ void DecodeChunk(const LiteRtNvidiaLutWeights& w,
                       scale_lut, out + 16);
 }
 
-__device__ __forceinline__ float Activate(float v, int fn) {
+__device__ __forceinline__ float Activate(float v, int fn, float limit) {
   if (fn == kLiteRtNvidiaLutActivationRelu) return fmaxf(v, 0.0f);
   if (fn == kLiteRtNvidiaLutActivationReluSquare) {
+    if (limit > 0.0f) {
+      // Round the division identically on both paths. tanhf(20) is exactly 1.
+      const float x = fminf(20.0f, fmaxf(-20.0f, __fdiv_rn(v, limit)));
+      v = limit * tanhf(x);
+    }
     const float r = fmaxf(v, 0.0f);
     return r * r;
   }

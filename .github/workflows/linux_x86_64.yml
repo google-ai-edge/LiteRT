@@ -204,9 +204,12 @@ jobs:
           bazel test "${BUILD_FLAGS[@]}" -- //tensor/... //litert/... //weight_loader/... "${LITERT_EXCLUDED_TARGETS[@]}"
 
       - name: Build Intel OpenVINO plugin for Linux
+        # OpenVINO is built against libstdc++, so its plugins only load when
+        # they are built against libstdc++ as well.
         run: |
           bazel build \
             --config=public_cache \
+            --config=linux_libstdcxx \
             --repo_env=USE_PYWRAP_RULES=True \
             --repo_env=HERMETIC_PYTHON_VERSION=3.12 \
             //litert/vendors/intel_openvino/compiler:libLiteRtCompilerPlugin_IntelOpenvino.so \

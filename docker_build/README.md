@@ -71,10 +71,13 @@ build //litert/runtime:compiled_model`
 
 #### Example: Intel OpenVINO compiler plugin, dispatch library, and benchmark tool
 
+OpenVINO is built against libstdc++, so its plugins only load when they are
+built with `--config=linux_libstdcxx`.
+
 ```bash
 source /setup_bazel_env.sh
-bazel ${EXTRA_STARTUP} build //litert/vendors/intel_openvino/compiler:libLiteRtCompilerPlugin_IntelOpenvino.so
-bazel ${EXTRA_STARTUP} build //litert/vendors/intel_openvino/dispatch:dispatch_api_so
+bazel ${EXTRA_STARTUP} build --config=linux_libstdcxx //litert/vendors/intel_openvino/compiler:libLiteRtCompilerPlugin_IntelOpenvino.so
+bazel ${EXTRA_STARTUP} build --config=linux_libstdcxx //litert/vendors/intel_openvino/dispatch:dispatch_api_so
 bazel ${EXTRA_STARTUP} build //litert/tools:benchmark_model
 ```
 
@@ -84,7 +87,7 @@ bazel ${EXTRA_STARTUP} build //litert/tools:benchmark_model
 source /setup_bazel_env.sh
 bazel ${EXTRA_STARTUP} build //litert/vendors/qualcomm/compiler:qualcomm_compiler_plugin_so
 bazel ${EXTRA_STARTUP} build //litert/vendors/mediatek/compiler:mediatek_compiler_plugin_so
-bazel ${EXTRA_STARTUP} build //litert/vendors/intel_openvino/compiler:libLiteRtCompilerPlugin_IntelOpenvino.so
+bazel ${EXTRA_STARTUP} build --config=linux_libstdcxx //litert/vendors/intel_openvino/compiler:libLiteRtCompilerPlugin_IntelOpenvino.so
 ```
 
 After editing, rebuild the Docker image to pick up the changes (the file is

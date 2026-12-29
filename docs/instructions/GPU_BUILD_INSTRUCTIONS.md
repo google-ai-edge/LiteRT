@@ -8,7 +8,8 @@ Bazel and [ML Drift](https://github.com/google-ai-edge/ml-drift).
 
 Before starting, ensure your build machine has the following tools installed:
 
-- **Host OS**: Linux (Ubuntu 20.04+ recommended) or macOS
+- **Host OS**: Linux (Ubuntu 22.04+; the Linux toolchain needs glibc 2.34) or
+  macOS
 - **Bazel** (or [Bazelisk](https://github.com/bazelbuild/bazelisk))
 - **Git**
 - **C++ Compiler**: Clang 16+ or GCC 11+ with C++17 support
@@ -112,9 +113,8 @@ bazel build -c opt --config=dawn_from_source \
   //litert/runtime/accelerators/gpu:ml_drift_webgpu_accelerator_so
 ```
 
-A local checkout is compiled as C++20, so on Linux also pass
-`--cxxopt=-std=c++20 --host_cxxopt=-std=c++20`. Dawn is always built in
-Release, so use `-c opt`.
+A local checkout is compiled as C++20. Dawn is always built in Release, so use
+`-c opt`.
 
 On Windows, `DAWN_USE_BUILT_DXC` is on by default: Dawn is built with its own
 DXC, which its D3D12 backend needs for `shader-f16` and `subgroups`. Building

@@ -243,11 +243,16 @@ fi
 
 BAZEL_FLAGS=(
   "-c" "${BUILD_MODE}"
-  "--cxxopt=-std=gnu++17"
   ${OPT_COPT}
   "--repo_env=USE_PYWRAP_RULES=True"
   "--repository_cache=${BAZEL_REPO_CACHE}"
 )
+
+# Only x86_64 containers have the hermetic toolchain that .bazelrc sets up for
+# C++20. Other containers build with their local toolchain and stay on C++17.
+if [ "$(uname -m)" != "x86_64" ]; then
+  BAZEL_FLAGS+=("--cxxopt=-std=gnu++17" "--host_cxxopt=-std=c++17")
+fi
 
 if [ -n "$USE_TQDM_OVERRIDE" ] && [ -d "$TQDM_OVERRIDE_DIR/tqdm" ]; then
   BAZEL_FLAGS+=("--override_repository=tqdm=${TQDM_OVERRIDE_DIR}")
