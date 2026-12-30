@@ -2087,7 +2087,7 @@ TEST(TransformerBlocksTest,
 }
 
 TEST(TransformerBlocksTest,
-     FusedFcWeightCacheRespectsSupportsMemoizationExpiryAndEviction) {
+     FusedFcWeightCacheRespectsSupportsMemoizationExpiryAndRetention) {
   constexpr int kInDim = 32;
 
   // 1. Non-owning `SpanCpuBuffer` (`SupportsConcatMemoization() == false`) must
@@ -2139,8 +2139,9 @@ TEST(TransformerBlocksTest,
       TryConcatConstantFcWeights(absl::MakeConstSpan(owned_parts), 4);
   ASSERT_TRUE(second.has_value());
 
-  // 3. Eviction beyond `kMaxEntries` (512): inserting >512 distinct live pairs
-  // evicts the earliest entry without crashing or corrupting newer entries.
+  // 3. Retention beyond 512 entries: inserting >512 distinct live pairs retains
+  // earlier live entries (no fixed cap eviction) while still sweeping expired
+  // entries on insert.
   std::vector<Tensor<>> kept_a;
   std::vector<Tensor<>> kept_b;
   std::vector<Tensor<>> kept_fused;
@@ -2171,17 +2172,49 @@ TEST(TransformerBlocksTest,
                          graph::GetInfo(hit->GetRaw()));
     EXPECT_EQ(hit_info.buffer.get(), orig_info.buffer.get());
   }
-  // Earliest pair was evicted (520 > 512) and produces a fresh buffer.
+  // Earliest live pair is still cached (520 > 512).
   {
     const Tensor<> first_pair[] = {kept_a.front(), kept_b.front()};
-    std::optional<Tensor<>> miss =
+    std::optional<Tensor<>> hit =
         TryConcatConstantFcWeights(absl::MakeConstSpan(first_pair), 4);
-    ASSERT_TRUE(miss.has_value());
+    ASSERT_TRUE(hit.has_value());
     ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& orig_info,
                          graph::GetInfo(kept_fused.front().GetRaw()));
-    ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& miss_info,
-                         graph::GetInfo(miss->GetRaw()));
-    EXPECT_NE(miss_info.buffer.get(), orig_info.buffer.get());
+    ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& hit_info,
+                         graph::GetInfo(hit->GetRaw()));
+    EXPECT_EQ(hit_info.buffer.get(), orig_info.buffer.get());
+  }
+
+  // 4. Bucket disambiguation: two distinct live buffer pairs sharing the same
+  // `fused_name` stay cached independently without colliding.
+  {
+    const Tensor<> pair_1[] = {
+        Tensor<>(FcWeight("dup_a", 4, kInDim, 1.0f)),
+        Tensor<>(FcWeight("dup_b", 4, kInDim, 2.0f)),
+    };
+    const Tensor<> pair_2[] = {
+        Tensor<>(FcWeight("dup_a", 4, kInDim, 3.0f)),
+        Tensor<>(FcWeight("dup_b", 4, kInDim, 4.0f)),
+    };
+    std::optional<Tensor<>> fused_1 =
+        TryConcatConstantFcWeights(absl::MakeConstSpan(pair_1), 4);
+    std::optional<Tensor<>> fused_2 =
+        TryConcatConstantFcWeights(absl::MakeConstSpan(pair_2), 4);
+    ASSERT_TRUE(fused_1.has_value());
+    ASSERT_TRUE(fused_2.has_value());
+    ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& info_1,
+                         graph::GetInfo(fused_1->GetRaw()));
+    ASSERT_OK_AND_ASSIGN(const graph::TensorInformation& info_2,
+                         graph::GetInfo(fused_2->GetRaw()));
+    EXPECT_NE(info_1.buffer.get(), info_2.buffer.get());
+    std::optional<Tensor<>> hit_1 =
+        TryConcatConstantFcWeights(absl::MakeConstSpan(pair_1), 4);
+    std::optional<Tensor<>> hit_2 =
+        TryConcatConstantFcWeights(absl::MakeConstSpan(pair_2), 4);
+    ASSERT_TRUE(hit_1.has_value());
+    ASSERT_TRUE(hit_2.has_value());
+    EXPECT_EQ(hit_1->GetBufferPtr().get(), info_1.buffer.get());
+    EXPECT_EQ(hit_2->GetBufferPtr().get(), info_2.buffer.get());
   }
 }
 
@@ -4491,6 +4524,100 @@ TEST(TransformerBlocksTest, SplitFusedGateUpCopiesAndOptionallyEvictsSource) {
       const BlockwiseQuantization& lazy_gate_q,
       lazy_split->first.GetQuantization()->As<const BlockwiseQuantization>());
   EXPECT_FLOAT_EQ(lazy_gate_q.scales[0], 0.5f);
+}
+
+TEST(TryConcatConstantFcWeightsTest, LazyConcatHashIncludesZeroPointTypeAndCount) {
+  constexpr int kRows = 4;
+  constexpr int kCols = 32;
+  constexpr int kBlock = 32;
+  std::vector<std::byte> bytes(kRows * kCols, std::byte{0x11});
+  auto make_lazy = [&](absl::string_view name, std::vector<float> fzps) {
+    auto buf = std::make_shared<ReleaseCountingBuffer>(bytes);
+    auto quant = BlockwiseQuantization::CreateLazily(
+        kBlock, /*quantized_dimension=*/0, kRows,
+        [fzps = std::move(fzps)]() {
+          return BlockwiseQuantization::MaterializedBlockwiseParams{
+              .scales = std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f},
+              .float_zero_points = fzps};
+        },
+        BlockwiseQuantization::LazyOptions{
+            .zero_points = BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat});
+    return Tensor<>(TensorInit{.name = std::string(name),
+                               .type = Type::kI8,
+                               .shape = {kRows, kCols},
+                               .buffer = std::move(buf),
+                               .quantization = std::move(quant)});
+  };
+  auto hash_bytes = [](const Buffer& buf) {
+    uint64_t state = 0xcbf29ce484222325ULL;
+    buf.HashDeterministicContent(
+        [](uint64_t* st, const std::byte* data, size_t n) {
+          for (size_t i = 0; i < n; ++i) {
+            *st ^= static_cast<uint64_t>(data[i]);
+            *st *= 0x100000001b3ULL;
+          }
+        },
+        &state);
+    return state;
+  };
+  auto hash_stream_len = [](const Buffer& buf) {
+    uint64_t total = 0;
+    buf.HashDeterministicContent(
+        [](uint64_t* st, const std::byte*, size_t n) { *st += n; }, &total);
+    return total;
+  };
+  const Tensor<> f_pair[] = {make_lazy("fa", {0.0f, 0.0f, 0.0f, 0.0f}),
+                             make_lazy("fb", {0.0f, 0.0f, 0.0f, 0.0f})};
+  const Tensor<> s_pair[] = {make_lazy("fa", {}), make_lazy("fb", {})};
+  std::optional<Tensor<>> fused_f =
+      TryConcatConstantFcWeights(absl::MakeConstSpan(f_pair));
+  std::optional<Tensor<>> fused_s =
+      TryConcatConstantFcWeights(absl::MakeConstSpan(s_pair));
+  ASSERT_TRUE(fused_f.has_value());
+  ASSERT_TRUE(fused_s.has_value());
+  EXPECT_NE(hash_bytes(*fused_f->GetBufferPtr()),
+            hash_bytes(*fused_s->GetBufferPtr()));
+  // Verify exact framed byte counts: 32-byte header + per-part (part_out, raw,
+  // scale_count, scales, zp_tag, zp_count, zero-point bytes).
+  constexpr uint64_t kHeaderBytes = 6 * sizeof(int32_t) + sizeof(uint64_t);
+  constexpr uint64_t kPartBaseBytes =
+      sizeof(int32_t) + kRows * kCols + sizeof(uint64_t) +
+      kRows * sizeof(float) + sizeof(uint8_t) + sizeof(uint64_t);
+  EXPECT_EQ(hash_stream_len(*fused_s->GetBufferPtr()),
+            kHeaderBytes + 2 * kPartBaseBytes);
+  EXPECT_EQ(hash_stream_len(*fused_f->GetBufferPtr()),
+            kHeaderBytes + 2 * (kPartBaseBytes + kRows * sizeof(float)));
+
+  // Eager `ZeroPoints::Int({0})` (symmetric uniform `int64_t`) paired with a
+  // lazy sibling exercises the `int64_t` `zp_tag` / `zp_count` framing branch
+  // (`ConcatConstantFcWeights` requires `out_dim % 4 == 0`, so `kRows = 4`
+  // blocks are used).
+  auto make_eager_four = [&](absl::string_view name, ZeroPoints zp) {
+    auto buf = std::make_shared<ReleaseCountingBuffer>(bytes);
+    auto quant = std::make_shared<BlockwiseQuantization>(
+        std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f}, std::move(zp), kBlock,
+        /*quantized_dimension=*/0);
+    return Tensor<>(TensorInit{.name = std::string(name),
+                               .type = Type::kI8,
+                               .shape = {kRows, kCols},
+                               .buffer = std::move(buf),
+                               .quantization = std::move(quant)});
+  };
+  const Tensor<> int_pair[] = {make_eager_four("ea", ZeroPoints::Int({0})),
+                               make_lazy("eb", {})};
+  const Tensor<> flt_pair[] = {
+      make_eager_four("ea", ZeroPoints::Float({0.0f, 0.0f, 0.0f, 0.0f})),
+      make_lazy("eb", {})};
+  std::optional<Tensor<>> fused_int =
+      TryConcatConstantFcWeights(absl::MakeConstSpan(int_pair));
+  std::optional<Tensor<>> fused_flt =
+      TryConcatConstantFcWeights(absl::MakeConstSpan(flt_pair));
+  ASSERT_TRUE(fused_int.has_value());
+  ASSERT_TRUE(fused_flt.has_value());
+  EXPECT_EQ(hash_stream_len(*fused_int->GetBufferPtr()),
+            kHeaderBytes + (kPartBaseBytes + sizeof(int64_t)) + kPartBaseBytes);
+  EXPECT_NE(hash_bytes(*fused_int->GetBufferPtr()),
+            hash_bytes(*fused_flt->GetBufferPtr()));
 }
 
 }  // namespace

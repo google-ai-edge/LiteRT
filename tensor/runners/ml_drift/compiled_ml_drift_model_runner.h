@@ -96,6 +96,72 @@ inline std::vector<int32_t> ComputeWeightsSumI(
   return sum_i;
 }
 
+// Controls whether a `kFloat16` lookup accepts a promoted `kFloat32` cache
+// entry for blockwise scale and zero-point parameters.
+enum class BlockwiseParamFallback {
+  kExactOnly,
+  kAllowF32,
+};
+
+// Returns whether `descriptors` already caches the blockwise parameter
+// `param_suffix` (`"scale"` or `"zp"`) for `weight_name` at `float_type` (or
+// the FP32-promoted fallback when `float_type == kFloat16` and
+// `param_fallback == kAllowF32`).
+template <class DescriptorMap>
+inline bool HasCachedBlockwiseWeightParam(
+    const DescriptorMap& descriptors, absl::string_view weight_name,
+    absl::string_view param_suffix, ml_drift::DataType float_type,
+    BlockwiseParamFallback param_fallback) {
+  if (descriptors.contains(
+          WeightParamKey(weight_name, param_suffix, float_type))) {
+    return true;
+  }
+  return param_fallback == BlockwiseParamFallback::kAllowF32 &&
+         float_type == ml_drift::DataType::kFloat16 &&
+         descriptors.contains(WeightParamKey(weight_name, param_suffix,
+                                             ml_drift::DataType::kFloat32));
+}
+
+// Returns whether `descriptors` already caches the blockwise scale tensor for
+// `weight_name` at `float_type` (or the FP32-promoted fallback when allowed).
+template <class DescriptorMap>
+inline bool HasCachedBlockwiseScale(const DescriptorMap& descriptors,
+                                    absl::string_view weight_name,
+                                    ml_drift::DataType float_type,
+                                    BlockwiseParamFallback param_fallback) {
+  return HasCachedBlockwiseWeightParam(descriptors, weight_name, "scale",
+                                       float_type, param_fallback);
+}
+
+// Returns whether `descriptors` already covers `bwq`'s zero points (either none
+// are needed or the matching/promoted `:zp` entry is present). Uses
+// `HasIntegerZeroPoints()` and `MayHaveFloatZeroPoints()` so `lazy_.mu` is
+// acquired consistently and an unmaterialized lazy `kMayHaveFloat` weight is
+// not treated as symmetric if `EnsureMaterialized()` failed.
+template <class DescriptorMap>
+inline bool HasCachedBlockwiseZeroPoints(
+    const DescriptorMap& descriptors, absl::string_view weight_name,
+    ml_drift::DataType float_type, const BlockwiseQuantization& bwq,
+    BlockwiseParamFallback param_fallback) {
+  if (!bwq.HasIntegerZeroPoints() && !bwq.MayHaveFloatZeroPoints()) {
+    return true;
+  }
+  return HasCachedBlockwiseWeightParam(descriptors, weight_name, "zp",
+                                       float_type, param_fallback);
+}
+
+template <class DescriptorMap>
+inline bool HasCachedBlockwiseParams(const DescriptorMap& descriptors,
+                                     absl::string_view weight_name,
+                                     ml_drift::DataType float_type,
+                                     const BlockwiseQuantization& bwq,
+                                     BlockwiseParamFallback param_fallback) {
+  return HasCachedBlockwiseScale(descriptors, weight_name, float_type,
+                                 param_fallback) &&
+         HasCachedBlockwiseZeroPoints(descriptors, weight_name, float_type,
+                                      bwq, param_fallback);
+}
+
 // INT4 weights in the kernel layout `desc` (`elements_count` elements), and
 // their `sum_i` when requested.
 struct RearrangedInt4Weights {
@@ -1335,10 +1401,14 @@ class CompiledMlDriftModelRunner {
           if (!bwq.ok()) continue;
           const absl::StatusOr<ml_drift::BHWC> bhwc = ShapeToBHWC(info->shape);
           const bool allow_f32 = bhwc.ok() && bhwc->h == 1 && bhwc->w == 1;
-          if (HasCachedBlockwiseWeightParam(shared_weights_->descriptors,
-                                            weight_name, "scale",
-                                            conversion_ctx_.default_float_type,
-                                            allow_f32)) {
+          const auto param_fallback =
+              allow_f32
+                  ? ml_drift_runner_internal::BlockwiseParamFallback::kAllowF32
+                  : ml_drift_runner_internal::BlockwiseParamFallback::
+                        kExactOnly;
+          if (ml_drift_runner_internal::HasCachedBlockwiseParams(
+                  shared_weights_->descriptors, weight_name,
+                  conversion_ctx_.default_float_type, *bwq, param_fallback)) {
             bwq->ReleaseMaterializedData();
           }
         }
@@ -2138,16 +2208,16 @@ class CompiledMlDriftModelRunner {
                 const bool non_spatial_fc =
                     job.has_fc && job.ohwi.h == 1 && job.ohwi.w == 1;
                 const bool allow_f32 = non_spatial_fc || job.is_embedding;
+                const auto param_fallback =
+                    allow_f32
+                        ? ml_drift_runner_internal::BlockwiseParamFallback::
+                              kAllowF32
+                        : ml_drift_runner_internal::BlockwiseParamFallback::
+                              kExactOnly;
                 bwq->EnsureMaterialized();
-                const bool need_scale = !HasCachedBlockwiseWeightParam(
-                    *conversion_ctx_.shared_weight_descriptors, info.name,
-                    "scale", float_type, allow_f32);
-                const bool need_zp =
-                    !bwq->zero_points.IsSymmetric() &&
-                    !HasCachedBlockwiseWeightParam(
+                if (!ml_drift_runner_internal::HasCachedBlockwiseParams(
                         *conversion_ctx_.shared_weight_descriptors, info.name,
-                        "zp", float_type, allow_f32);
-                if (need_scale || need_zp) {
+                        float_type, *bwq, param_fallback)) {
                   const ml_drift::TensorStorageType f32_2d_storage =
                       float_type == ml_drift::DataType::kFloat32
                           ? default_2d_storage
@@ -2161,15 +2231,10 @@ class CompiledMlDriftModelRunner {
                   LRT_TENSOR_RETURN_IF_ERROR(StorePreparedBlockwiseScale(
                       info.name, float_type, prepared_scale));
                 }
-                const bool has_scale = HasCachedBlockwiseWeightParam(
-                    *conversion_ctx_.shared_weight_descriptors, info.name,
-                    "scale", float_type, allow_f32);
-                const bool has_zp =
-                    bwq->zero_points.IsSymmetric() ||
-                    HasCachedBlockwiseWeightParam(
+                blockwise_params_ready =
+                    ml_drift_runner_internal::HasCachedBlockwiseParams(
                         *conversion_ctx_.shared_weight_descriptors, info.name,
-                        "zp", float_type, allow_f32);
-                blockwise_params_ready = has_scale && has_zp;
+                        float_type, *bwq, param_fallback);
               }
             }
           }
@@ -2374,20 +2439,6 @@ class CompiledMlDriftModelRunner {
     absl::Status status;
   };
 
-  static bool HasCachedBlockwiseWeightParam(
-      const absl::flat_hash_map<std::string, ml_drift::TensorDescriptor>&
-          descriptors,
-      absl::string_view tensor_name, absl::string_view param_suffix,
-      ml_drift::DataType float_type, bool allow_f32_promotion) {
-    if (descriptors.contains(
-            WeightParamKey(tensor_name, param_suffix, float_type))) {
-      return true;
-    }
-    return allow_f32_promotion && float_type == ml_drift::DataType::kFloat16 &&
-           descriptors.contains(WeightParamKey(tensor_name, param_suffix,
-                                               ml_drift::DataType::kFloat32));
-  }
-
   static ml_drift::TensorStorageType DefaultBlockwiseScaleStorageType(
       const ml_drift::GpuInfo& gpu_info, ml_drift::DataType float_type) {
     float probe_vals[8] = {};
@@ -2577,18 +2628,17 @@ class CompiledMlDriftModelRunner {
           !conversion_ctx_.shared_weight_descriptors->contains(info->name)) {
         continue;
       }
-      const bool may_have_zp =
-          !bwq->zero_points.IsSymmetric() || bwq->MayHaveFloatZeroPoints();
       const bool non_spatial_fc = is_fc && ohwi.h == 1 && ohwi.w == 1;
       const bool allow_f32 = non_spatial_fc || is_emb;
-      const bool scale_cached = HasCachedBlockwiseWeightParam(
-          *conversion_ctx_.shared_weight_descriptors, info->name, "scale",
-          float_type, allow_f32);
-      const bool zp_cached =
-          !may_have_zp || HasCachedBlockwiseWeightParam(
-                              *conversion_ctx_.shared_weight_descriptors,
-                              info->name, "zp", float_type, allow_f32);
-      if (scale_cached && zp_cached) continue;
+      if (ml_drift_runner_internal::HasCachedBlockwiseParams(
+              *conversion_ctx_.shared_weight_descriptors, info->name,
+              float_type, *bwq,
+              allow_f32
+                  ? ml_drift_runner_internal::BlockwiseParamFallback::kAllowF32
+                  : ml_drift_runner_internal::BlockwiseParamFallback::
+                        kExactOnly)) {
+        continue;
+      }
       job_index[info->name] = jobs.size();
       jobs.push_back(ScaleJob{.tensor_name = info->name,
                               .weight_type = info->type,
@@ -2856,22 +2906,19 @@ class CompiledMlDriftModelRunner {
                     bwq.ok()) {
                   if (conversion_ctx_.shared_weight_descriptors != nullptr &&
                       !info.name.empty()) {
-                    const ml_drift::DataType float_type =
-                        conversion_ctx_.default_float_type;
                     const absl::StatusOr<ml_drift::BHWC> bhwc =
                         ShapeToBHWC(info.shape);
                     const bool allow_f32 =
                         bhwc.ok() && bhwc->h == 1 && bhwc->w == 1;
-                    const bool has_scale = HasCachedBlockwiseWeightParam(
-                        *conversion_ctx_.shared_weight_descriptors, info.name,
-                        "scale", float_type, allow_f32);
-                    const bool has_zp =
-                        (bwq->zero_points.IsSymmetric() &&
-                         !bwq->MayHaveFloatZeroPoints()) ||
-                        HasCachedBlockwiseWeightParam(
+                    quant_ready =
+                        ml_drift_runner_internal::HasCachedBlockwiseParams(
                             *conversion_ctx_.shared_weight_descriptors,
-                            info.name, "zp", float_type, allow_f32);
-                    quant_ready = has_scale && has_zp;
+                            info.name, conversion_ctx_.default_float_type, *bwq,
+                            allow_f32
+                                ? ml_drift_runner_internal::
+                                      BlockwiseParamFallback::kAllowF32
+                                : ml_drift_runner_internal::
+                                      BlockwiseParamFallback::kExactOnly);
                   }
                 }
               }

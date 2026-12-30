@@ -30,6 +30,7 @@ limitations under the License.
 
 #include "absl/base/attributes.h"  // from @com_google_absl
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
@@ -451,18 +452,36 @@ class LazyConcatBuffer final : public Buffer {
         p.bq->EnsureMaterialized();
         p.bq->WithMaterializedParams([&](absl::Span<const float> scales,
                                          const ZeroPoints& zero_points) {
+          auto mix_scalar = [&](const auto& value) {
+            mix_fn(state, reinterpret_cast<const std::byte*>(&value),
+                   sizeof(value));
+          };
+          auto mix_zero_points = [&](uint8_t tag, const void* data,
+                                     uint64_t count, size_t elem_bytes) {
+            mix_scalar(tag);
+            mix_scalar(count);
+            if (count > 0) {
+              mix_fn(state, static_cast<const std::byte*>(data),
+                     count * elem_bytes);
+            }
+          };
+          const uint64_t scale_count = scales.size();
+          mix_scalar(scale_count);
           if (!scales.empty()) {
             mix_fn(state, reinterpret_cast<const std::byte*>(scales.data()),
                    scales.size() * sizeof(float));
           }
           if (auto fzps = zero_points.Data<float>();
               fzps.ok() && !fzps->empty()) {
-            mix_fn(state, reinterpret_cast<const std::byte*>(fzps->data()),
-                   fzps->size() * sizeof(float));
+            mix_zero_points(/*tag=*/1, fzps->data(), fzps->size(),
+                            sizeof(float));
           } else if (auto izps = zero_points.Data<int64_t>();
                      izps.ok() && !izps->empty()) {
-            mix_fn(state, reinterpret_cast<const std::byte*>(izps->data()),
-                   izps->size() * sizeof(int64_t));
+            mix_zero_points(/*tag=*/2, izps->data(), izps->size(),
+                            sizeof(int64_t));
+          } else {
+            mix_zero_points(/*tag=*/0, /*data=*/nullptr, /*count=*/0,
+                            /*elem_bytes=*/0);
           }
         });
       }
@@ -678,12 +697,13 @@ class LazyConcatBuffer final : public Buffer {
   std::atomic<bool> materialized_{false};
 };
 
-// Bounded weak-reference memoization cache for axis-0 concatenated (fused)
+// Weak-reference memoization cache for axis-0 concatenated (fused)
 // FullyConnected weight matrices so multi-pass graph compilation (`prefill_64`,
 // `prefill_1024`, `decode_1`) reuses the exact same fused `Buffer` and
-// `Quantization` instances via a bounded O(N) linear scan over up to 512
-// entries without duplicating CPU buffers, symmetric fallback caches, or
-// backend weight-cache entries.
+// `Quantization` instances without duplicating CPU buffers, symmetric fallback
+// caches, or backend weight-cache entries. Entries are keyed by `fused_name`
+// and expired weak references are swept on insert in amortized O(1) time so
+// capacity stays proportional to live fused weights without a hard cap.
 class FusedFcWeightCache {
  public:
   struct PartRef {
@@ -698,7 +718,6 @@ class FusedFcWeightCache {
     Type type = Type::kUnknown;
     int in_dim = 0;
     std::vector<PartRef> parts;
-    std::string fused_name;
     int fused_out_dim = 0;
     std::weak_ptr<Buffer> fused_buffer;
     std::weak_ptr<Quantization> fused_quantization;
@@ -722,10 +741,11 @@ class FusedFcWeightCache {
       int out_dim_multiple, Type type, int in_dim, absl::string_view fused_name,
       absl::Span<const graph::TensorInformation* const> infos) {
     absl::MutexLock lock(mu_);
-    for (const Entry& e : entries_) {
+    auto it = entries_by_name_.find(fused_name);
+    if (it == entries_by_name_.end()) return std::nullopt;
+    for (const Entry& e : it->second) {
       if (e.out_dim_multiple != out_dim_multiple || e.type != type ||
-          e.in_dim != in_dim || e.fused_name != fused_name ||
-          e.parts.size() != infos.size()) {
+          e.in_dim != in_dim || e.parts.size() != infos.size()) {
         continue;
       }
       auto fbuf = e.fused_buffer.lock();
@@ -757,7 +777,7 @@ class FusedFcWeightCache {
         }
       }
       if (match) {
-        return TensorInit{.name = e.fused_name,
+        return TensorInit{.name = it->first,
                           .type = e.type,
                           .shape = {e.fused_out_dim, e.in_dim},
                           .buffer = std::move(fbuf),
@@ -785,26 +805,32 @@ class FusedFcWeightCache {
           .out_dim = info->shape[0],
       });
     }
-    entry.fused_name = fused_name;
     entry.fused_out_dim = fused_out_dim;
     entry.fused_buffer = fused_buffer;
     entry.fused_quantization = fused_quantization;
     entry.has_fused_quantization = fused_quantization != nullptr;
 
     absl::MutexLock lock(mu_);
-    // Reclaim any expired slot first before growing or overwriting.
-    for (Entry& existing : entries_) {
-      if (IsEntryExpired(existing)) {
-        existing = std::move(entry);
-        return;
+    // Amortize expired weak-reference sweeps so N distinct live inserts stay
+    // O(N) total while keeping retained entries within max(2 * live, 64).
+    if (total_entries_ >= next_sweep_entries_) {
+      total_entries_ = 0;
+      for (auto it = entries_by_name_.begin(); it != entries_by_name_.end();) {
+        std::vector<Entry>& bucket = it->second;
+        bucket.erase(
+            std::remove_if(bucket.begin(), bucket.end(), IsEntryExpired),
+            bucket.end());
+        if (bucket.empty()) {
+          entries_by_name_.erase(it++);
+        } else {
+          total_entries_ += bucket.size();
+          ++it;
+        }
       }
+      next_sweep_entries_ = std::max(total_entries_ * 2, kMinSweepEntries);
     }
-    if (entries_.size() < kMaxEntries) {
-      entries_.push_back(std::move(entry));
-    } else {
-      entries_[next_evict_] = std::move(entry);
-      next_evict_ = (next_evict_ + 1) % kMaxEntries;
-    }
+    entries_by_name_[fused_name].push_back(std::move(entry));
+    ++total_entries_;
   }
 
  private:
@@ -818,10 +844,13 @@ class FusedFcWeightCache {
     return false;
   }
 
-  static constexpr size_t kMaxEntries = 512;
+  static constexpr size_t kMinSweepEntries = 64;
+
   absl::Mutex mu_;
-  std::vector<Entry> entries_ ABSL_GUARDED_BY(mu_);
-  size_t next_evict_ ABSL_GUARDED_BY(mu_) = 0;
+  absl::flat_hash_map<std::string, std::vector<Entry>> entries_by_name_
+      ABSL_GUARDED_BY(mu_);
+  size_t total_entries_ ABSL_GUARDED_BY(mu_) = 0;
+  size_t next_sweep_entries_ ABSL_GUARDED_BY(mu_) = kMinSweepEntries;
 };
 
 FusedFcWeightCache& GetFusedFcWeightCache() {

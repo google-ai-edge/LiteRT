@@ -2818,5 +2818,63 @@ TEST(CompiledMlDriftModelRunnerTest,
   }
 }
 
+TEST(HasCachedBlockwiseParamsTest, ChecksF32FallbackAndZeroPoints) {
+  using ml_drift_runner_internal::BlockwiseParamFallback;
+  using ml_drift_runner_internal::HasCachedBlockwiseParams;
+  constexpr ml_drift::DataType kF16 = ml_drift::DataType::kFloat16;
+  constexpr ml_drift::DataType kF32 = ml_drift::DataType::kFloat32;
+
+  BlockwiseQuantization sym;
+  sym.block_size = 32;
+  sym.scales = {1.0f};
+
+  absl::flat_hash_map<std::string, int> descs;
+  EXPECT_FALSE(HasCachedBlockwiseParams(descs, "w", kF16, sym,
+                                        BlockwiseParamFallback::kAllowF32));
+
+  // FP32 fallback satisfies FP16 scale check only when allowed.
+  descs[WeightParamKey("w", "scale", kF32)] = 1;
+  EXPECT_TRUE(HasCachedBlockwiseParams(descs, "w", kF16, sym,
+                                       BlockwiseParamFallback::kAllowF32));
+  EXPECT_FALSE(HasCachedBlockwiseParams(descs, "w", kF16, sym,
+                                        BlockwiseParamFallback::kExactOnly));
+
+  // Asymmetric float zero points require `:zp:<dtype>` (or `:zp:f32` when
+  // FP32 fallback is allowed) even when scale matches.
+  BlockwiseQuantization asym;
+  asym.block_size = 32;
+  asym.scales = {1.0f};
+  asym.zero_points = ZeroPoints::Float({0.5f});
+  descs[WeightParamKey("w", "scale", kF16)] = 1;
+  EXPECT_FALSE(HasCachedBlockwiseParams(descs, "w", kF16, asym,
+                                        BlockwiseParamFallback::kAllowF32));
+  descs[WeightParamKey("w", "zp", kF32)] = 1;
+  EXPECT_TRUE(HasCachedBlockwiseParams(descs, "w", kF16, asym,
+                                       BlockwiseParamFallback::kAllowF32));
+  EXPECT_FALSE(HasCachedBlockwiseParams(descs, "w", kF16, asym,
+                                        BlockwiseParamFallback::kExactOnly));
+  descs.erase(WeightParamKey("w", "zp", kF32));
+  descs[WeightParamKey("w", "zp", kF16)] = 1;
+  EXPECT_TRUE(HasCachedBlockwiseParams(descs, "w", kF16, asym,
+                                       BlockwiseParamFallback::kAllowF32));
+
+  // Unmaterialized lazy `kMayHaveFloat` also requires `:zp:<dtype>` without
+  // forcing materialization.
+  const auto lazy_may_zp = BlockwiseQuantization::CreateLazily(
+      /*block_size=*/32, /*quantized_dimension=*/0, /*num_blocks=*/1,
+      []() { return BlockwiseQuantization::MaterializedBlockwiseParams{}; },
+      BlockwiseQuantization::LazyOptions{
+          .zero_points =
+              BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat});
+  descs.erase(WeightParamKey("w", "zp", kF16));
+  EXPECT_FALSE(HasCachedBlockwiseParams(descs, "w", kF16, *lazy_may_zp,
+                                        BlockwiseParamFallback::kAllowF32));
+  EXPECT_FALSE(lazy_may_zp->IsMaterialized());
+  descs[WeightParamKey("w", "zp", kF16)] = 1;
+  EXPECT_TRUE(HasCachedBlockwiseParams(descs, "w", kF16, *lazy_may_zp,
+                                       BlockwiseParamFallback::kAllowF32));
+  EXPECT_FALSE(lazy_may_zp->IsMaterialized());
+}
+
 }  // namespace
 }  // namespace litert::tensor
