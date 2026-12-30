@@ -394,8 +394,11 @@ TEST(LocalGlobalAttentionMlDriftTest,
 
   struct stat st{};
   ASSERT_EQ(lstat(cache_path.c_str(), &st), 0);
-  EXPECT_FALSE(S_ISLNK(st.st_mode));
-  EXPECT_TRUE(S_ISREG(st.st_mode));
+  // OpenCL rejects pre-existing symlinks and leaves them intact; WebGPU still
+  // replaces the symlink atomically.
+  const bool expect_reg = internal::UseMlDriftWebGpu(opts);
+  EXPECT_EQ(S_ISLNK(st.st_mode) != 0, !expect_reg);
+  EXPECT_EQ(S_ISREG(st.st_mode) != 0, expect_reg);
 }
 #endif  // !defined(__APPLE__)
 

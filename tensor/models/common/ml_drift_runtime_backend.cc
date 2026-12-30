@@ -101,6 +101,7 @@ limitations under the License.
 #include "tensor/models/common/ml_drift_persistent_weight_cache.h"
 #include "tensor/models/common/ml_drift_profile.h"
 #include "tensor/models/common/transformer_blocks.h"
+#include "tensor/runners/ml_drift/cache_file_util.h"
 #include "tensor/runners/ml_drift/compiled_ml_drift_model_runner.h"
 #include "tensor/runners/ml_drift/ml_drift_cl_model_runner.h"
 #include "tensor/runners/ml_drift/persistent_weight_cache.h"
@@ -959,19 +960,23 @@ using ml_drift_cache_internal::WeightCacheLoadMode;
 // Largest OpenCL program cache file that `ReadProgramCacheFile` loads.
 constexpr int64_t kMaxProgramCacheBytes = int64_t{1} << 30;
 
-// Reads the OpenCL program cache at `path`, rejecting non-regular files
-// (without blocking on a FIFO) and files over `kMaxProgramCacheBytes`.
+// Reads the OpenCL program cache at `path`, rejecting non-regular files and
+// files over `kMaxProgramCacheBytes`. On POSIX (`__linux__` and `__APPLE__`),
+// also validates the parent directory and rejects symlinks, FIFOs (without
+// blocking), and group/world-writable or foreign-owned files.
 absl::StatusOr<std::vector<uint8_t>> ReadProgramCacheFile(
     const std::string& path) {
-#if defined(__linux__) || defined(__APPLE__)
-  const int fd =
-      open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-  if (fd < 0) {
-    if (errno == ENOENT) return absl::NotFoundError(path);
-    return absl::UnavailableError(
-        absl::StrCat("Can't open ", path, ": ", std::strerror(errno)));
+  if (absl::StrContains(path, '\0')) {
+    return absl::InvalidArgumentError("Cache file path contains NUL byte");
   }
-  absl::Cleanup close_fd = [fd] { close(fd); };
+#if defined(__linux__) || defined(__APPLE__)
+  LRT_TENSOR_ASSIGN_OR_RETURN(const ValidatedParentDir dir,
+                              OpenValidatedParentDir(path));
+  const absl::Cleanup close_dir = [dir_fd = dir.fd] { close(dir_fd); };
+  LRT_TENSOR_ASSIGN_OR_RETURN(
+      const int fd,
+      OpenValidatedCacheFileForRead(dir.fd, dir.file_name, path));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
   struct stat st;
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
     return absl::FailedPreconditionError(
@@ -1070,32 +1075,88 @@ absl::Status ValidateProgramCache(absl::Span<const uint8_t> bytes) {
   return absl::OkStatus();
 }
 
-// Replaces `path` with `data` atomically: writes a new, exclusively created
-// temporary file next to it (so a planted symlink can't redirect the write)
-// and renames it over `path` (so readers never see a partial cache).
+// Replaces `path` with `data` atomically by writing a new exclusively created
+// temporary file next to it and renaming it into place. On POSIX (`__linux__`
+// and `__APPLE__`), also validates the parent directory and any pre-existing
+// target and operates relative to the validated parent directory descriptor.
 absl::Status WriteProgramCacheFile(const std::string& path,
                                    absl::Span<const uint8_t> data) {
-#if defined(__linux__) || defined(__APPLE__)
-  std::string tmp_path = absl::StrCat(path, ".tmp.XXXXXX");
-  const int fd = mkstemp(tmp_path.data());
-  if (fd < 0) {
-    return absl::UnavailableError(
-        absl::StrCat("Can't create a temporary file for ", path, ": ",
-                     std::strerror(errno)));
+  if (absl::StrContains(path, '\0')) {
+    return absl::InvalidArgumentError("Cache file path contains NUL byte");
   }
-  fcntl(fd, F_SETFD, FD_CLOEXEC);
+#if defined(__linux__) || defined(__APPLE__)
+  LRT_TENSOR_ASSIGN_OR_RETURN(const ValidatedParentDir dir,
+                              OpenValidatedParentDir(path));
+  const absl::Cleanup close_dir = [dir_fd = dir.fd] { close(dir_fd); };
+  struct stat existing_st;
+  if (fstatat(dir.fd, dir.file_name.c_str(), &existing_st,
+              AT_SYMLINK_NOFOLLOW) == 0) {
+    if (!S_ISREG(existing_st.st_mode)) {
+      return absl::PermissionDeniedError(
+          absl::StrCat("Cache file ", path, " is not a regular file"));
+    }
+    if (existing_st.st_uid != geteuid()) {
+      return absl::PermissionDeniedError(absl::StrCat(
+          "Cache file ", path, " is not owned by the current user"));
+    }
+    if ((existing_st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+      return absl::PermissionDeniedError(
+          absl::StrCat("Cache file ", path, " is writable by other users"));
+    }
+  } else if (errno != ENOENT) {
+    const int err = errno;
+    if (err == EACCES || err == EPERM) {
+      return absl::PermissionDeniedError(
+          absl::StrCat("Can't stat ", path, ": ", std::strerror(err)));
+    }
+    return absl::UnavailableError(
+        absl::StrCat("Can't stat ", path, ": ", std::strerror(err)));
+  }
+  const std::string tmp_name =
+      absl::StrCat(dir.file_name, ".tmp.", RandomTempSuffix());
+  const int fd =
+      openat(dir.fd, tmp_name.c_str(),
+             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    const int open_err = errno;
+    const std::string msg =
+        absl::StrCat("Can't create a temporary file for ", path, ": ",
+                     std::strerror(open_err));
+    if (open_err == EACCES || open_err == EPERM) {
+      return absl::PermissionDeniedError(msg);
+    }
+    return absl::UnavailableError(msg);
+  }
   bool ok = true;
+  int err = 0;
   size_t written = 0;
   while (ok && written < data.size()) {
     const ssize_t n = write(fd, data.data() + written, data.size() - written);
     if (n < 0 && errno == EINTR) continue;
     ok = n > 0;
-    if (ok) written += static_cast<size_t>(n);
+    if (ok) {
+      written += static_cast<size_t>(n);
+    } else {
+      err = n < 0 ? errno : EIO;
+    }
   }
-  ok = close(fd) == 0 && ok;
-  if (!ok || std::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    std::remove(tmp_path.c_str());
-    return absl::UnavailableError(absl::StrCat("Can't write ", path));
+  if (close(fd) != 0) {
+    if (ok) err = errno;
+    ok = false;
+  }
+  if (ok &&
+      renameat(dir.fd, tmp_name.c_str(), dir.fd, dir.file_name.c_str()) != 0) {
+    err = errno;
+    ok = false;
+  }
+  if (!ok) {
+    unlinkat(dir.fd, tmp_name.c_str(), 0);
+    const std::string msg =
+        absl::StrCat("Can't write ", path, ": ", std::strerror(err));
+    if (err == EACCES || err == EPERM) {
+      return absl::PermissionDeniedError(msg);
+    }
+    return absl::UnavailableError(msg);
   }
   return absl::OkStatus();
 #elif defined(_WIN32)
@@ -3964,6 +4025,16 @@ void MlDriftSharePreloadedWeights(const MlDriftDeviceState* src,
 }
 
 bool MlDriftSupportsDeviceMaskAndRope() { return false; }
+
+absl::StatusOr<std::vector<uint8_t>> ReadProgramCacheFileForTesting(
+    const std::string& path) {
+  return ReadProgramCacheFile(path);
+}
+
+absl::Status WriteProgramCacheFileForTesting(const std::string& path,
+                                             absl::Span<const uint8_t> data) {
+  return WriteProgramCacheFile(path, data);
+}
 
 absl::StatusOr<ForwardOutputs> RunGpuArgMaxForTesting(
     MlDriftDeviceState* state, absl::Span<const float> logits, int rows,

@@ -696,7 +696,10 @@ cc_test(
         ":tensor_api_decoder",
         "//tensor/examples/utils:tensor_mapping",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -768,6 +771,7 @@ cc_library(
         "//tensor/examples/ops/transformer:transformer_ops_ml_drift",
         "//tensor/examples/utils:tensor_mapping",
         "//tensor/internal:graph",
+        "//tensor/runners/ml_drift:cache_file_util",
         "//tensor/utils:macros",
         "//tensor/utils:parallel",
         "@com_google_absl//absl/cleanup",
