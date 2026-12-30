@@ -20,7 +20,9 @@
 // marking single-reader window state tensors for in-place updates. Once the
 // network is whole, AddWindowedRouterAsapAnchors makes the trunk between a
 // paired router and its MoE layer depend on the router, so that the router,
-// which posts the prefetch of the MoE layer's experts, runs ahead of it.
+// which posts the prefetch of the MoE layer's experts, runs ahead of it. The
+// prefetch of a streamed LUT-MoE layer is put ahead of the layers that run
+// beside it and its experts as well.
 
 private:
 std::unordered_map<LiteRtTensor, nvinfer1::ITensor*> windowed_moe_fp32_weights_;
@@ -495,7 +497,8 @@ Expected<nvinfer1::ITensor*> AddWindowedRouterAnchor(
 }
 
 // Anchors each paired router or prefetch ahead of the trunk before its
-// MoE layer (windowed_router_anchor.h), unless
+// MoE layer, and a prefetch ahead of the layers that run beside it and its
+// experts as well (windowed_router_anchor.h), unless
 // LITERT_NVIDIA_WINDOWED_ROUTER_ASAP_ANCHOR=0. Called once every op is
 // lowered and the network's outputs are marked: the plan is made on the
 // network's own layers, whatever the lowerings fused, and the network's
@@ -566,6 +569,8 @@ Expected<void> AddWindowedRouterAsapAnchors() {
       nvinfer1::ITensor* tensor = extracted.tensors[site.tensor];
       LITERT_ASSIGN_OR_RETURN(nvinfer1::ITensor* anchor,
                               AddWindowedRouterAnchor(tensor, condition));
+      // The layers that now wait for the router, for the log.
+      std::string consumers;
       for (const RouterAnchorEdge& edge : site.edges) {
         nvinfer1::ILayer* consumer = network_->getLayer(edge.layer);
         if (consumer == nullptr || consumer->getInput(edge.input) != tensor) {
@@ -579,8 +584,17 @@ Expected<void> AddWindowedRouterAsapAnchors() {
                        "Failed to rewire a consumer to a windowed router ASAP "
                        "anchor");
         }
+        consumers += ' ';
+        consumers += consumer->getName();
+        consumers += ':';
+        consumers += std::to_string(edge.input);
         ++edges;
       }
+      LITERT_LOG(LITERT_INFO,
+                 "NVIDIA TensorRT-RTX windowed router ASAP anchor: router=%s "
+                 "site=%s consumers:%s",
+                 record.router->getName(), tensor->getName(),
+                 consumers.c_str());
     }
     LITERT_LOG(LITERT_INFO,
                "NVIDIA TensorRT-RTX windowed router ASAP anchor: router=%s "

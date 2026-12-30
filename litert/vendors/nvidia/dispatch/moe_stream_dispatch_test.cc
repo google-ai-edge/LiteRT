@@ -5280,6 +5280,9 @@ TEST_F(LutMoeStreamDispatchTest, ScaledBankExercisesAllTiers) {
 // cache so every layer misses in every step across 8 decode steps (>= 6 from
 // TensorRT-RTX whole-graph capture/replay); no scale env var required.
 TEST_F(LutMoeStreamDispatchTest, MissesInsideCapturedGraphWithLargeRecords) {
+  // TensorRT-RTX's whole-graph capture is the subject here. Unset, a context
+  // captures its own step graph instead.
+  ScopedEnv capture_graph("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH", "1");
   constexpr int kLayers = 4;
   constexpr uint32_t kExperts = 36;
   constexpr int kTopK = 4;

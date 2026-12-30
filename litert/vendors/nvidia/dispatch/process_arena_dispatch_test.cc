@@ -17,6 +17,11 @@
 // flagged plans with LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0, and flagged plans
 // with the default shared process arena (including dynamic arena growth and
 // rebinding across interleaved invocations).
+//
+// It also checks on the dispatch's log which CUDA graph each context runs in
+// when LITERT_NVIDIA_DISPATCH_CUDA_GRAPH is unset: its own step graph for the
+// unflagged plan, TensorRT-RTX's capture for a flagged plan and when a slots
+// variable is set, and that a set value wins over both guards.
 
 #include <algorithm>
 #include <cmath>
@@ -47,6 +52,7 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/nvidia/bytecode.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_graph_builder.h"
+#include "litert/vendors/nvidia/dispatch/step_graph_mode.h"
 #include "litert/vendors/nvidia/windows_compat.h"
 #include "tflite/schema/schema_generated.h"
 
@@ -58,6 +64,9 @@ constexpr auto kCudaBufferType = static_cast<LiteRtTensorBufferType>(
     kLiteRtTensorBufferTypeUserCustomBuffer + 1);
 constexpr char kProcessArenaLogPrefix[] =
     "NVIDIA dispatch: one activation arena of ";
+// What a context logs about its CUDA graph when it is initialized.
+constexpr char kCaptureGraphLog[] = "uses CUDA graph capture";
+constexpr char kOwnGraphLog[] = "uses its own step graph";
 
 struct TestBuffer {
   void* device_ptr = nullptr;
@@ -604,6 +613,11 @@ TEST(ProcessArenaDispatchTest,
                                nullptr);
   ScopedTestEnv group_norm_env("LITERT_NVIDIA_TENSORRT_DIFFUSION_GROUP_NORM",
                                nullptr);
+  // Nor what chooses a context's CUDA graph: the phases below check the
+  // default, and set these themselves where they check a set value.
+  ScopedTestEnv cuda_graph_env("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH", nullptr);
+  ScopedTestEnv dispatch_slots_env("LITERT_NVIDIA_DISPATCH_SLOTS", nullptr);
+  ScopedTestEnv executor_slots_env("LITERT_NVIDIA_EXECUTOR_SLOTS", nullptr);
 
   TwoLayerFcCase small_fc;
   small_fc.Build();
@@ -655,7 +669,8 @@ TEST(ProcessArenaDispatchTest,
   };
 
   // Phase 0: unflagged plan under default env must not allocate the process
-  // arena.
+  // arena. Neither guard holds, so the context captures its own step graph
+  // where that is the default.
   {
     ScopedTestEnv arena_env("LITERT_NVIDIA_DISPATCH_PROCESS_ARENA", nullptr);
     StderrCapture capture;
@@ -675,11 +690,16 @@ TEST(ProcessArenaDispatchTest,
     }
     const std::string log = capture.Take();
     EXPECT_EQ(CountOccurrences(log, kProcessArenaLogPrefix), 0);
+    EXPECT_EQ(CountOccurrences(log, kOwnGraphLog),
+              kOwnStepGraphByDefault ? 1 : 0);
+    EXPECT_EQ(CountOccurrences(log, kCaptureGraphLog),
+              kOwnStepGraphByDefault ? 0 : 1);
   }
 
   // Phase 1: flagged plans with the kill switch
   // LITERT_NVIDIA_DISPATCH_PROCESS_ARENA=0 must keep per-device-context arenas
-  // and never allocate the process arena.
+  // and never allocate the process arena. The flag keeps TensorRT-RTX's
+  // capture for both contexts even with the arena switched off.
   std::vector<std::vector<float>> isolated_outputs;
   isolated_outputs.reserve(schedule.size());
   double isolated_worst_abs = 0.0;
@@ -718,11 +738,14 @@ TEST(ProcessArenaDispatchTest,
     }
     const std::string log = capture.Take();
     EXPECT_EQ(CountOccurrences(log, kProcessArenaLogPrefix), 0);
+    EXPECT_EQ(CountOccurrences(log, kCaptureGraphLog), 2);
+    EXPECT_EQ(CountOccurrences(log, kOwnGraphLog), 0);
   }
 
   // Phase 2: flagged plans under default env share the process arena across
   // two separate device contexts, growing it once when large_conv runs and
-  // rebinding it when small_fc runs again.
+  // rebinding it when small_fc runs again. Both contexts keep TensorRT-RTX's
+  // capture: a context with its own step graph would not bind that arena.
   double shared_worst_abs = 0.0;
   double max_diff_shared_vs_isolated = 0.0;
   int process_arena_allocs = 0;
@@ -768,6 +791,78 @@ TEST(ProcessArenaDispatchTest,
     EXPECT_GE(process_arena_allocs, 2)
         << "Expected initial process arena allocation plus grow on larger "
            "engine";
+    EXPECT_EQ(CountOccurrences(log, kCaptureGraphLog), 2);
+    EXPECT_EQ(CountOccurrences(log, kOwnGraphLog), 0);
+  }
+
+  // Phases 3 to 6 run one context of the small FC plan for two steps each, and
+  // return what the dispatch logged for it.
+  auto run_small_fc = [&](const std::vector<uint8_t>& bytecode,
+                          const char* label, std::string* log) {
+    StderrCapture capture;
+    double worst_abs = 0.0;
+    {
+      BoundContext context;
+      context.Init(api, &runtime, bytecode, "small_two_layer_fc",
+                   {1, TwoLayerFcCase::kTokens, TwoLayerFcCase::kIn},
+                   {1, TwoLayerFcCase::kTokens, TwoLayerFcCase::kOut});
+      ASSERT_FALSE(::testing::Test::HasFatalFailure());
+      for (int step = 0; step < 2; ++step) {
+        const std::vector<float> out = context.Run(small_fc.inputs[step]);
+        CheckAgainstReference(label, step, out, small_fc.refs[step],
+                              &worst_abs);
+      }
+    }
+    *log = capture.Take();
+  };
+
+  // Phase 3: a set value decides for the unflagged plan too: "1" gives it
+  // TensorRT-RTX's capture.
+  {
+    ScopedTestEnv graph_env("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH", "1");
+    std::string log;
+    run_small_fc(small_fc.bytecode_unflagged, "explicit_capture_fc", &log);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountOccurrences(log, kCaptureGraphLog), 1);
+    EXPECT_EQ(CountOccurrences(log, kOwnGraphLog), 0);
+  }
+
+  // Phase 4: LITERT_NVIDIA_EXECUTOR_SLOTS is set (one slot, which leaves
+  // LITERT_NVIDIA_DISPATCH_SLOTS unset): the unflagged plan keeps
+  // TensorRT-RTX's capture, so that a decode slot can be bound to it.
+  {
+    ScopedTestEnv slots_env("LITERT_NVIDIA_EXECUTOR_SLOTS", "1");
+    std::string log;
+    run_small_fc(small_fc.bytecode_unflagged, "executor_slots_fc", &log);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountOccurrences(log, kCaptureGraphLog), 1);
+    EXPECT_EQ(CountOccurrences(log, kOwnGraphLog), 0);
+  }
+
+  // Phase 5: a set value wins over the flag: with "own" a flagged plan
+  // captures its own step graph and does not bind the process arena.
+  {
+    ScopedTestEnv graph_env("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH", "own");
+    std::string log;
+    run_small_fc(small_fc.bytecode_shared, "explicit_own_shared_fc", &log);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountOccurrences(log, kOwnGraphLog), 1);
+    EXPECT_EQ(CountOccurrences(log, kCaptureGraphLog), 0);
+    EXPECT_EQ(CountOccurrences(log, kProcessArenaLogPrefix), 0);
+  }
+
+  // Phase 6: LITERT_NVIDIA_DISPATCH_SLOTS is set: the unflagged plan keeps
+  // TensorRT-RTX's capture. This phase is the last one: the dispatch reads
+  // the number of slots once, at its first use, so that it holds 0 here and
+  // the batched steps stay off, while the choice of the graph reads the
+  // variable again.
+  {
+    ScopedTestEnv slots_env("LITERT_NVIDIA_DISPATCH_SLOTS", "2");
+    std::string log;
+    run_small_fc(small_fc.bytecode_unflagged, "dispatch_slots_fc", &log);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    EXPECT_EQ(CountOccurrences(log, kCaptureGraphLog), 1);
+    EXPECT_EQ(CountOccurrences(log, kOwnGraphLog), 0);
   }
 
   EXPECT_LE(max_diff_shared_vs_isolated, 1e-5);
