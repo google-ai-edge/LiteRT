@@ -280,6 +280,39 @@ def _scaled_sum(
   return builder
 
 
+def _wide_output_concat() -> ModelBuilder:
+  """CONCATENATION of 8 inputs feeding a subgraph output port."""
+  builder = ModelBuilder()
+  inputs = [builder.add_input(f"x{i}", (2, 1, 4)) for i in range(8)]
+  y = builder.add_output("y", (2, 8, 4))
+  opts = schema_fb.ConcatenationOptionsT()
+  opts.axis = 1
+  builder.add_operator("CONCATENATION", inputs, [y], opts)
+  return builder
+
+
+def _topk_sampler() -> ModelBuilder:
+  """TOPK_V2 -> MUL(temp) -> ADD(noise) -> ARG_MAX sampling subgraph."""
+  builder = ModelBuilder()
+  x = builder.add_input("x", (16,))
+  temp = builder.add_input("temp", (1,))
+  noise = builder.add_input("noise", (4,))
+  k = builder.add_constant("k", np.array(4, dtype=np.int32))
+  axis = builder.add_constant("axis", np.array(0, dtype=np.int32))
+  vals = builder.add_tensor("vals", (4,))
+  idxs = builder.add_output("idxs", (4,), ElementType.INT32)
+  scaled = builder.add_tensor("scaled", (4,))
+  noisy = builder.add_tensor("noisy", (4,))
+  picked = builder.add_output("picked", (), ElementType.INT32)
+  builder.add_operator("TOPK_V2", [x, k], [vals, idxs])
+  builder.add_operator("MUL", [vals, temp], [scaled], _mul())
+  builder.add_operator("ADD", [scaled, noise], [noisy], _add())
+  arg_max_opts = schema_fb.ArgMaxOptionsT()
+  arg_max_opts.outputType = schema_fb.TensorType.INT32
+  builder.add_operator("ARG_MAX", [noisy, axis], [picked], arg_max_opts)
+  return builder
+
+
 def _types(subgraph: ir.Subgraph, *names: str) -> list[ElementType]:
   return [
       test_util.tensor_by_name(subgraph, name).element_type for name in names
@@ -1412,6 +1445,85 @@ class NarrowingTest(parameterized.TestCase):
         test_util.tensor_by_name(subgraph, "c").element_type, ElementType.INT32
     )
 
+  def test_wide_output_concatenation_stays_float32(self):
+    subgraph = _run(_wide_output_concat().build(), FP16, REGISTRY)
+    concat_op = test_util.producer(subgraph.outputs[0])
+    self.assertEqual(concat_op.code, OpCode.CONCATENATION)
+    self.assertEqual(concat_op.outputs[0].element_type, ElementType.FLOAT32)
+
+  def test_wide_output_concatenation_is_float16_under_fp16_ports(self):
+    options = CompilerOptions(precision=Precision.FP16, io_dtype=IoDType.FP16)
+    subgraph = _run(_wide_output_concat().build(), options, REGISTRY)
+    concat_op = test_util.producer(subgraph.outputs[0])
+    self.assertEqual(concat_op.code, OpCode.CONCATENATION)
+    self.assertEqual(concat_op.outputs[0].element_type, ElementType.FLOAT16)
+    self.assertEqual(test_util.count_ops(subgraph, OpCode.CAST), 0)
+
+  def test_topk_v2_stays_float32(self):
+    builder = ModelBuilder()
+    x = builder.add_input("x", (2, 16))
+    k = builder.add_constant("k", np.array(4, dtype=np.int32))
+    vals = builder.add_output("vals", (2, 4))
+    idxs = builder.add_output("idxs", (2, 4), ElementType.INT32)
+    builder.add_operator("TOPK_V2", [x, k], [vals, idxs])
+    subgraph = _run(builder.build(), FP16, REGISTRY)
+    topk_ops = [op for op in subgraph.ops if op.code == OpCode.TOPK_V2]
+    self.assertLen(topk_ops, 1)
+    self.assertEqual(topk_ops[0].inputs[0].element_type, ElementType.FLOAT32)
+    self.assertEqual(topk_ops[0].outputs[0].element_type, ElementType.FLOAT32)
+
+  def test_topk_v2_post_sampler_stays_float32(self):
+    subgraph = _run(_topk_sampler().build(), FP16, REGISTRY)
+    for code in (OpCode.TOPK_V2, OpCode.MUL, OpCode.ADD, OpCode.ARG_MAX):
+      ops = test_util.ops_of(subgraph, code)
+      self.assertLen(ops, 1)
+      self.assertEqual(ops[0].inputs[0].element_type, ElementType.FLOAT32)
+
+  def test_topk_v2_non_sampler_consumers_stay_float16(self):
+    builder = ModelBuilder()
+    x = builder.add_input("x", (16,))
+    temp = builder.add_input("temp", (1,))
+    noise = builder.add_input("noise", (4,))
+    weight = builder.add_input("weight", (4,))
+    residual = builder.add_input("residual", (4,))
+    k = builder.add_constant("k", np.array(4, dtype=np.int32))
+    axis = builder.add_constant("axis", np.array(0, dtype=np.int32))
+    vals = builder.add_tensor("vals", (4,))
+    idxs = builder.add_output("idxs", (4,), ElementType.INT32)
+    scaled = builder.add_tensor("scaled", (4,))
+    noisy = builder.add_tensor("noisy", (4,))
+    picked = builder.add_output("picked", (), ElementType.INT32)
+    weighted = builder.add_tensor("weighted", (4,))
+    out = builder.add_output("out", (4,))
+    builder.add_operator("TOPK_V2", [x, k], [vals, idxs])
+    # Sampling path ending at ARG_MAX -> stays float32.
+    builder.add_operator("MUL", [vals, temp], [scaled], _mul())
+    builder.add_operator("ADD", [scaled, noise], [noisy], _add())
+    arg_max_opts = schema_fb.ArgMaxOptionsT()
+    arg_max_opts.outputType = schema_fb.TensorType.INT32
+    builder.add_operator("ARG_MAX", [noisy, axis], [picked], arg_max_opts)
+    # Non-sampling arithmetic branch -> stays float16.
+    builder.add_operator("MUL", [vals, weight], [weighted], _mul())
+    builder.add_operator("ADD", [weighted, residual], [out], _add())
+
+    subgraph = _run(builder.build(), FP16, REGISTRY)
+    self.assertEqual(
+        test_util.tensor_by_name(subgraph, "scaled").element_type,
+        ElementType.FLOAT32,
+    )
+    self.assertEqual(
+        test_util.tensor_by_name(subgraph, "noisy").element_type,
+        ElementType.FLOAT32,
+    )
+    self.assertEqual(
+        test_util.tensor_by_name(subgraph, "weighted").element_type,
+        ElementType.FLOAT16,
+    )
+    self.assertEqual(
+        test_util.tensor_by_name(subgraph, "out/float16").element_type,
+        ElementType.FLOAT16,
+    )
+
 
 class PassPropertiesTest(parameterized.TestCase):
 
@@ -1432,6 +1544,16 @@ class PassPropertiesTest(parameterized.TestCase):
       ),
       (_rms_norm, FP16),
       (_scaled_sum, FP16),
+      (_wide_output_concat, FP16),
+      (
+          _wide_output_concat,
+          CompilerOptions(precision=Precision.FP16, io_dtype=IoDType.FP16),
+      ),
+      (_topk_sampler, FP16),
+      (
+          _topk_sampler,
+          CompilerOptions(precision=Precision.FP16, io_dtype=IoDType.FP16),
+      ),
   )
 
   def test_idempotent(self):

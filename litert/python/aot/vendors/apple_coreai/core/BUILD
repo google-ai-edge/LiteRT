@@ -295,6 +295,31 @@ pytype_strict_contrib_test(
 )
 
 py_library(
+    name = "partition",
+    srcs = ["partition.py"],
+    # copybara:uncomment type_checking = True,
+    deps = [
+        "//litert/python/litert_model",
+        # copybara:uncomment "//third_party/py/flatbuffers",
+        "//tflite/python:schema_py",
+    ],
+)
+
+pytype_strict_contrib_test(
+    name = "partition_test",
+    srcs = ["partition_test.py"],
+    target_compatible_with = _TEST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":partition",
+        "//litert/python/aot/vendors/apple_coreai/core/testing:tflite_model_builder",
+        "//litert/python/litert_model",
+        "//tflite/python:schema_py",
+        "//third_party/py/numpy",
+        "@absl_py//absl/testing:absltest",
+    ],
+)
+
+py_library(
     name = "compiler",
     srcs = ["compiler.py"],
     # copybara:uncomment type_checking = True,
