@@ -7,7 +7,6 @@
 #include <optional>
 
 #include "QnnCommon.h"  // from @qairt
-#include "litert/vendors/qualcomm/common.h"
 #include "litert/vendors/qualcomm/core/backends/dsp_backend.h"
 #include "litert/vendors/qualcomm/core/backends/gpu_backend.h"
 #include "litert/vendors/qualcomm/core/backends/htp_backend.h"
@@ -26,7 +25,7 @@ constexpr char kCustomOpPackageCompileTarget[] = "CPU";
 
 namespace qnn {
 
-std::unique_ptr<QnnBackend> CreateBackend(const QnnApi* api,
+std::unique_ptr<QnnBackend> CreateBackend(const QNN_INTERFACE_VER_TYPE* api,
                                           const Options& options,
                                           std::optional<SocInfo> soc_info,
                                           bool is_compiler) {
