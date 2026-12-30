@@ -1,197 +1,172 @@
 # Python AOT Compilation (pip)
 
-This page walks through compiling a `.tflite` model for the Qualcomm HTP (NPU)
-backend on an **x86 Linux host** using pip-installed packages, with **no LiteRT
-source build (Bazel/CMake) required**. It is the fastest way to produce a
-compiled model or a QNN `.dlc` when you only need ahead-of-time (**AOT**) model
-compilation.
+Compile a `.tflite` model for the Qualcomm HTP (NPU) with **pip-installed
+packages only**, then run it on a device.
 
-> Throughout this page, "compile" means compiling the **model** (lowering the
-> `.tflite` graph into a QNN context binary), not building the LiteRT source
-> code.
+## Flows at a glance
 
-**Scope:** this flow covers **AOT model compilation on x86 Linux**, plus
-**host-side CPU verification**. It does **not** run the Qualcomm NPU. NPU
-execution happens on device with `run_model` (see
-[Run the model](#run-the-model) and [HTP_INSTRUCTIONS.md](./HTP_INSTRUCTIONS.md)),
-or from Python on Linux aarch64 devices (see
-[On-device compilation and NPU execution](#on-device-compilation-and-npu-execution-linux-aarch64)).
+| Flow | What it does | Runs on | Output | Source build |
+| ---- | ------------ | ------- | ------ | ------------ |
+| [1. Compile with Python API](#flow-1-compile-with-the-python-api) | `aot_compile()` | x86 Linux host | compiled `.tflite` | No |
+| [2. Compile with CLI](#flow-2-compile-with-the-cli) | `apply_plugin_main` | x86 Linux host | compiled `.tflite` | No |
+| [3. Dump QNN DLC](#flow-3-dump-the-qnn-graph-as-dlc) | `apply_plugin_main --qualcomm_dlc_dir` | x86 Linux host | `qnn_partition_N.dlc` | No |
+| [4. Verify on host CPU](#flow-4-verify-on-the-host-cpu) | Run the **original** model on CPU | x86 Linux host | reference output | No |
+| [5A. Run on Android NPU (prebuilts)](#flow-5a-run-on-android-npu-with-prebuilts) | `run_model` from the LiteRT prebuilt archive | Android device | NPU output / latency | **No** |
+| [5B. Run on Android NPU (source build)](#flow-5b-run-on-android-npu-with-a-source-build) | `run_model` built with Bazel / CMake | Android device | NPU output / latency | **Yes** |
+| [6. Compile and run on Linux aarch64](#flow-6-compile-and-run-on-linux-aarch64) | `CompiledModel` on the device | Qualcomm Linux aarch64 device | NPU output | No |
 
-Two ways to compile are covered, followed by how to run the result:
-
-| Method | Interface | Section |
-| ------ | --------- | ------- |
-| **1** | `ai_edge_litert.aot` high-level Python API | [Method 1: Python API](#method-1-compile-with-the-python-api-aot_compile) |
-| **2** | `apply_plugin_main` command-line tool | [Method 2: CLI](#method-2-compile-with-the-cli-apply_plugin_main) |
-| **Run** | CPU on host (Python) / NPU on device (`run_model`) | [Run the model](#run-the-model) |
-
---------------------------------------------------------------------------------
-
-## Prerequisites
-
-*   **x86-64 Linux** host (Ubuntu 22.04 or 24.04, as supported by QAIRT).
-    Compilation is Linux-x86 only; on other platforms the SDK package raises
-    `NotImplementedError`.
-*   **System libraries used by the QNN host libraries.** `libQnnHtp.so` and
-    friends are built with clang and link `libc++`, `libc++abi` and
-    `libatomic`:
-
-    ```bash
-    sudo apt-get install -y libc++1 libatomic1
-    ```
-
-    This matches what QAIRT's own `bin/check-linux-dependency.sh` installs.
-*   **Python 3.11+** in a fresh virtual environment. The packages are published
-    per-Python-version, so match your interpreter.
-*   **~6 GB free disk.** The Qualcomm SDK package unpacks to ~5.5 GB (it bundles
-    the full QAIRT/QNN runtime for every target).
-*   **Network access to PyPI.** The Qualcomm SDK package builds from an sdist and
-    can take several minutes to install.
+```mermaid
+flowchart LR
+  M[model.tflite] --> F1[1. Python API]
+  M --> F2[2. CLI]
+  F2 -.->|"--qualcomm_dlc_dir"| F3[3. .dlc]
+  M --> F4[4. Host CPU reference]
+  F1 --> C[model_compiled.tflite]
+  F2 --> C
+  C --> F5A[5A. Android NPU<br/>prebuilts]
+  C --> F5B[5B. Android NPU<br/>source build]
+  M --> F6[6. Linux aarch64<br/>compile + run on device]
+```
 
 --------------------------------------------------------------------------------
 
-## Install
+## Setup
 
-Create a virtual environment and install the two packages:
+### Prerequisites
+
+| Requirement | Details |
+| ----------- | ------- |
+| Host | x86-64 Linux (Ubuntu 22.04 / 24.04). Other platforms raise `NotImplementedError`. |
+| System libraries | `sudo apt-get install -y libc++1 libatomic1` (needed by the QNN host libraries) |
+| Python | 3.11+ in a fresh virtual environment |
+| Disk | ~30 GB free during install: ~7.5 GB for the SDK package, plus ~23 GB of temporary build files under `TMPDIR` (`/tmp` by default) |
+| Network | Access to PyPI; installing the SDK package takes several minutes |
+
+### Install
 
 ```bash
-python -m venv litert-converter
-source litert-converter/bin/activate
+python -m venv litert-env
+source litert-env/bin/activate
 
-# The LiteRT tooling: compiler CLI, compiler plugin, and Python AOT API.
-pip install ai-edge-litert
-
-# The Qualcomm QAIRT/QNN SDK libraries (large; builds from sdist).
-pip install ai-edge-litert-sdk-qualcomm
+pip install ai-edge-litert ai-edge-litert-sdk-qualcomm
+# Nightly: pip install --pre ai-edge-litert-nightly ai-edge-litert-sdk-qualcomm-nightly
 ```
 
-Two packages are needed because they are complementary:
+Keep both packages on the same release (or the same nightly date).
 
-*   **`ai-edge-litert`** provides the compiler front end: the `apply_plugin_main`
-    tool, the Qualcomm compiler plugin `.so`, and the `ai_edge_litert.aot` Python
-    API.
-*   **`ai-edge-litert-sdk-qualcomm`** provides the QNN backend libraries
-    (`libQnnHtp.so`, `libQnnIr.so`, `libQnnSystem.so`, …) that the compiler
-    plugin loads at runtime. It is the QAIRT SDK repackaged as a wheel (QAIRT
-    2.47.0 / QNN backend API 2.18.0 at the time of writing).
+### What each package provides
 
---------------------------------------------------------------------------------
-
-## What you get
-
-After installing, the artifacts that matter live under your venv's
-`site-packages/` directory:
-
-| Package | Artifact | Path (under `site-packages/`) |
-| ------- | -------- | ----------------------------- |
-| ai-edge-litert | Compile CLI | `ai_edge_litert/tools/apply_plugin_main` |
-| ai-edge-litert | Compiler plugin | `ai_edge_litert/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so` |
-| ai-edge-litert | Python AOT API | `ai_edge_litert/aot/aot_compile.py` |
-| ai-edge-litert-sdk-qualcomm | QNN host libraries (for compile) | `ai_edge_litert_sdk_qualcomm/data/lib/x86_64-linux-clang/` |
-| ai-edge-litert-sdk-qualcomm | On-device / other-target libraries | `ai_edge_litert_sdk_qualcomm/data/lib/{aarch64-android, hexagon-v*, …}/` |
-
-The compiler plugin dynamically links the QNN libraries, so the SDK package's
-`x86_64-linux-clang` directory must be on `LD_LIBRARY_PATH` when you compile
-with the CLI (the [Method 2](#method-2-compile-with-the-cli-apply_plugin_main)
-command sets this up; the [Method 1](#method-1-compile-with-the-python-api-aot_compile)
-Python API handles it for you). You can resolve that directory programmatically:
-
-```python
-import ai_edge_litert_sdk_qualcomm as q
-print(q.path_to_sdk_libs())   # .../ai_edge_litert_sdk_qualcomm/data/lib/x86_64-linux-clang
+```mermaid
+flowchart TB
+  subgraph A["ai-edge-litert (wheel)"]
+    A1[tools/apply_plugin_main]
+    A2[aot/ Python AOT API]
+    A3[compiled_model / interpreter]
+  end
+  subgraph B["ai-edge-litert-sdk-qualcomm (sdist)"]
+    B1[vendors/qualcomm/compiler/<br/>libLiteRtCompilerPlugin_Qualcomm.so]
+    B2[vendors/qualcomm/dispatch/<br/>Linux aarch64 only]
+    B3[data/lib/<br/>QAIRT / QNN libraries]
+  end
+  A1 -->|"--libs"| B1
+  A2 -->|"auto-discovered"| B1
+  B1 -->|"dlopen"| B3
 ```
 
-The `ai-edge-litert-sdk-qualcomm` package also ships the runtime libraries for
-on-device targets (`aarch64-android`, `hexagon-v*`, etc.), which you can reuse
-when deploying the compiled model to a device.
+| Artifact | Path under `site-packages/` |
+| -------- | --------------------------- |
+| Compile CLI | `ai_edge_litert/tools/apply_plugin_main` |
+| Python AOT API | `ai_edge_litert/aot/aot_compile.py` |
+| Compiler plugin | `ai_edge_litert_sdk_qualcomm/vendors/qualcomm/compiler/libLiteRtCompilerPlugin_Qualcomm.so` |
+| QNN host libraries (compile) | `ai_edge_litert_sdk_qualcomm/data/lib/x86_64-linux-clang/` |
+| QNN device libraries (run) | `ai_edge_litert_sdk_qualcomm/data/lib/{aarch64-android, hexagon-v*, …}/` |
+
+> The Qualcomm plugin is **not** in the `ai-edge-litert` wheel, so
+> `ai_edge_litert/vendors/` has no `qualcomm/` directory. This is expected.
+
+### Variables
+
+| Variable | Example |
+| -------- | ------- |
+| `${SOURCE_MODEL_PATH}` | `model.tflite` |
+| `${COMPILED_MODEL_PATH}` | `model_compiled.tflite` |
+| `${SOC_MODEL}` | `SM8850`. See [supported_soc.csv](../supported_soc.csv). |
 
 --------------------------------------------------------------------------------
 
-## Variables
+## Flow 1: Compile with the Python API
 
-The commands below refer to the following `${}` variables. Configure them for
-your environment before running any step.
-
-Variable                 | Description
------------------------- | -----------
-`${SOURCE_MODEL_PATH}`   | Path to the input `.tflite` model (e.g. `model.tflite`).
-`${COMPILED_MODEL_PATH}` | Path for the AOT-compiled output `.tflite` model (e.g. `model_compiled.tflite`).
-`${SOC_MODEL}`           | Target SoC, e.g. `SM8850` (Snapdragon 8 Gen 5), `SM8750` (8 Elite), `SM8650` (8 Gen 3). See [supported_soc.csv](../supported_soc.csv).
-
---------------------------------------------------------------------------------
-
-## Method 1: Compile with the Python API (`aot_compile`)
-
-A pure-Python call that performs the backend pre-processing and plugin
-application for you, driven from a `Target`.
+```mermaid
+flowchart LR
+  M[model.tflite] --> P["aot_compile()<br/>Target(SocModel)"] --> C["compiled_models/<br/>model_Qualcomm_SM8850_apply_plugin.tflite"]
+```
 
 ```python
 from ai_edge_litert.aot import aot_compile as aot
 from ai_edge_litert.aot.vendors.qualcomm import target as qualcomm
 
 result = aot.aot_compile(
-    "model.tflite",                       # ${SOURCE_MODEL_PATH}
+    "model.tflite",
     output_dir="compiled_models",
     target=qualcomm.Target(soc_model=qualcomm.SocModel.SM8850),
 )
 print(result)
 ```
 
-The compiled model is written to
-`compiled_models/<name>_Qualcomm_<SOC>_apply_plugin.tflite` (for the example
-above, `model_Qualcomm_SM8850_apply_plugin.tflite`).
-
-`aot_compile` is defined in the `ai_edge_litert.aot.aot_compile` submodule (it is
-not re-exported from `ai_edge_litert.aot`), so import it directly as shown.
-
-Supported `SocModel` values: `QCS8275`, `QCS8300`, `SA8255`, `SA8295`, `SM8350`,
-`SM8450`, `SM8475`, `SM8550`, `SM8650`, `SM8750`, `SM8845`, `SM8850`, and `ALL`
-(compile for every registered SoC). See [supported_soc.csv](../supported_soc.csv)
-for the full device list. `QCS*` and `SA*` are Linux IoT/automotive targets and
-are not included in Android AI Pack device targeting.
+| Item | Notes |
+| ---- | ----- |
+| Import | `aot_compile` is not re-exported from `ai_edge_litert.aot`; import the submodule as shown |
+| Plugin / QNN libraries | Located automatically; no `LD_LIBRARY_PATH` needed |
+| Output | `<output_dir>/<name>_Qualcomm_<SOC>_apply_plugin.tflite` |
+| `SocModel` values | `QCS8275`, `QCS8300`, `SA8255`, `SA8295`, `SM8350`, `SM8450`, `SM8475`, `SM8550`, `SM8650`, `SM8750`, `SM8845`, `SM8850`, `ALL` |
 
 --------------------------------------------------------------------------------
 
-## Method 2: Compile with the CLI (`apply_plugin_main`)
+## Flow 2: Compile with the CLI
 
-If you prefer a shell command over Python, or need the `.dlc` dump below, call
-the `apply_plugin_main` tool directly. It produces the same compiled `.tflite`
-as [Method 1](#method-1-compile-with-the-python-api-aot_compile).
-
-`apply_plugin_main` statically links `libLiteRt.so`, so only the Qualcomm SDK
-host-lib directory (for `libQnnHtp.so`, `libQnnIr.so`, …, which the compiler
-plugin loads dynamically) needs to be on `LD_LIBRARY_PATH`. The snippet below
-resolves it from Python so it is copy-pasteable:
+```mermaid
+flowchart LR
+  M[model.tflite] --> T[apply_plugin_main]
+  P[SDK package<br/>compiler plugin] -->|"--libs"| T
+  L[SDK package<br/>x86_64-linux-clang] -->|"LD_LIBRARY_PATH"| T
+  T --> C[model_compiled.tflite]
+```
 
 ```bash
 LITERT_DIR=$(python -c "import ai_edge_litert, os; print(os.path.dirname(ai_edge_litert.__file__))")
+QC_SDK_DIR=$(python -c "import ai_edge_litert_sdk_qualcomm, os; print(os.path.dirname(ai_edge_litert_sdk_qualcomm.__file__))")
 SDK_LIBS=$(python -c "import ai_edge_litert_sdk_qualcomm as q; print(q.path_to_sdk_libs())")
 
 LD_LIBRARY_PATH="${SDK_LIBS}" \
 "${LITERT_DIR}/tools/apply_plugin_main" \
     --cmd apply \
-    --libs "${LITERT_DIR}/vendors/qualcomm/compiler/" \
+    --libs "${QC_SDK_DIR}/vendors/qualcomm/compiler/" \
     --soc_model ${SOC_MODEL} \
     --soc_manufacturer Qualcomm \
     --model ${SOURCE_MODEL_PATH} \
     -o ${COMPILED_MODEL_PATH}
 ```
 
-> Note: `LD_LIBRARY_PATH` entries are separated by `:` on Linux (not `;`).
+| Variable | Points to |
+| -------- | --------- |
+| `LITERT_DIR` | `ai_edge_litert/` (for `apply_plugin_main`) |
+| `QC_SDK_DIR` | `ai_edge_litert_sdk_qualcomm/` (for the compiler plugin) |
+| `SDK_LIBS` | QNN host libraries the plugin loads at runtime |
 
-This writes the compiled model to `${COMPILED_MODEL_PATH}`, ready to push to a
-device (see [Run the model](#run-the-model)).
+Add any `--qualcomm_*` compile option from
+[OPTIONS_REFERENCE.md](./OPTIONS_REFERENCE.md).
 
-### Dump the QNN graph as a `.dlc`
+--------------------------------------------------------------------------------
 
-Add `--qualcomm_dlc_dir <dir>` to also emit one `.dlc` per compiled partition
-into `<dir>`:
+## Flow 3: Dump the QNN graph as DLC
+
+Run [Flow 2](#flow-2-compile-with-the-cli) with one extra flag:
 
 ```bash
 LD_LIBRARY_PATH="${SDK_LIBS}" \
 "${LITERT_DIR}/tools/apply_plugin_main" \
     --cmd apply \
-    --libs "${LITERT_DIR}/vendors/qualcomm/compiler/" \
+    --libs "${QC_SDK_DIR}/vendors/qualcomm/compiler/" \
     --soc_model ${SOC_MODEL} \
     --soc_manufacturer Qualcomm \
     --model ${SOURCE_MODEL_PATH} \
@@ -199,68 +174,34 @@ LD_LIBRARY_PATH="${SDK_LIBS}" \
     --qualcomm_dlc_dir .
 ```
 
-The partition graphs are written as `qnn_partition_0.dlc`,
-`qnn_partition_1.dlc`, … in the given directory.
+| Output | Use |
+| ------ | --- |
+| `qnn_partition_0.dlc`, `qnn_partition_1.dlc`, … (one per partition) | Inspect / run with the QAIRT native tools, see [LITERT_QNN_NATIVE_RUN.md](./LITERT_QNN_NATIVE_RUN.md) |
 
 --------------------------------------------------------------------------------
 
-## Run the model
+## Flow 4: Verify on the host CPU
 
-> **The Qualcomm NPU cannot be executed from this x86 pip flow.** NPU execution
-> requires the vendor dispatch library (`libLiteRtDispatch_Qualcomm.so`) and NPU
-> hardware, neither of which exists on an x86 host. The `ai-edge-litert-sdk-qualcomm`
-> package ships no x86 Qualcomm dispatch library. On the host you can only run
-> **CPU** (and GPU where supported); NPU execution happens **on device**.
-
-The compiled model runs on the **NPU on device**. Optionally, you can also run
-the **original** model on **CPU on the host** to get a reference output, which
-mirrors how `npu_numerics_check` validates a model:
-
-| Where | What to run | How |
-| ----- | ----------- | --- |
-| **Device (aarch64)** | the **compiled** `.tflite` on **NPU** | `run_model`, see [HTP_INSTRUCTIONS.md → Run on device (Android)](./HTP_INSTRUCTIONS.md#run-on-device-android) |
-| **Host (x86), optional** | the **original** `.tflite` on **CPU** | Python API below, produces the CPU reference output |
-
-### Run on device (NPU)
-
-This is the main path for executing the model you just compiled. Push the
-**compiled** `${COMPILED_MODEL_PATH}` together with the on-device runtime
-libraries and `run_model` to the target, then execute with the NPU accelerator.
-The QNN device libraries (`aarch64-android`, `hexagon-v*`, …) are available under
-`ai_edge_litert_sdk_qualcomm/data/lib/` from the SDK package, so you can reuse
-them instead of a separate QAIRT SDK download. Follow
-[HTP_INSTRUCTIONS.md → Run on device (Android)](./HTP_INSTRUCTIONS.md#run-on-device-android).
-
-### Verify on the host (CPU) with Python (optional)
-
-To sanity-check numerics without a device, run the **original** `.tflite` (not
-the compiled one) on CPU to get a reference result. The compiled `.tflite`
-embeds an NPU context binary and will fail to execute on the host CPU; it is
-meant for on-device NPU dispatch.
-
-Using the `CompiledModel` API (the execution counterpart to the compile step):
+Run the **original** `.tflite` on CPU to get a reference output. The compiled
+`.tflite` cannot run on x86: it needs the Qualcomm dispatch library and NPU
+hardware.
 
 ```python
 import numpy as np
 from ai_edge_litert.compiled_model import CompiledModel
 from ai_edge_litert.hardware_accelerator import HardwareAccelerator
 
-# Load the ORIGINAL .tflite for CPU execution (NPU is device-only).
-model = CompiledModel.from_file(
-    "model.tflite", hardware_accel=HardwareAccelerator.CPU
-)
-
-# Allocate the input/output TensorBuffers for signature index 0.
+model = CompiledModel.from_file("model.tflite", hardware_accel=HardwareAccelerator.CPU)
 inputs = model.create_input_buffers(0)
 outputs = model.create_output_buffers(0)
 
-# Fill inputs, run, read outputs.
 inputs[0].write(np.array([[1, 2], [3, 4]], dtype=np.float32))
 model.run_by_index(0, inputs, outputs)
 print(outputs[0].read(4, np.float32))
 ```
 
-Or with the classic `Interpreter` API:
+<details>
+<summary>Same check with the classic <code>Interpreter</code> API</summary>
 
 ```python
 import numpy as np
@@ -275,42 +216,93 @@ interpreter.invoke()
 print(interpreter.get_tensor(out["index"]))
 ```
 
-`HardwareAccelerator` is a bit flag (`CPU=1`, `GPU=2`, `NPU=4`). `NPU` exists in
-the enum but will fail on the host for the reason above; use it only in an
-on-device build that has the Qualcomm dispatch library.
+</details>
 
 --------------------------------------------------------------------------------
 
-## On-device compilation and NPU execution (Linux aarch64)
+## Run the compiled model on an Android device
 
-On Qualcomm **Linux aarch64** devices (for example QCS8275 running Ubuntu
-24.04), the same two packages compile **and** run models on the NPU directly on
-the device; the `linux_aarch64` `ai-edge-litert` wheel ships the Qualcomm
-compiler plugin, dispatch library, and `apply_plugin_main`.
+| File on device | Flow 5A (prebuilts) | Flow 5B (source build) |
+| -------------- | ------------------- | ---------------------- |
+| `run_model`, `libLiteRt.so`, `libLiteRtDispatch_Qualcomm.so` | LiteRT prebuilt archive, `android_arm64/` | Bazel / CMake build output |
+| `libQnnSystem.so`, `libQnnHtp.so`, `libQnnHtp<ARCH>Stub.so` | SDK package `data/lib/aarch64-android/` | same |
+| `libQnnHtp<ARCH>Skel.so` | SDK package `data/lib/hexagon-<arch>/unsigned/` | same |
+| `${COMPILED_MODEL_PATH}` | Flow 1 or 2 | same |
 
-### Prepare the device
+### Flow 5A: Run on Android NPU with prebuilts
 
-The QNN host libraries link against two system libraries that the device OS
-provides: `libatomic.so.1` and the FastRPC client library `libcdsprpc.so`
-(the unversioned name, which Ubuntu ships in the `-dev` package).
+**1. Download the prebuilt archive matching your `ai-edge-litert` version.**
+
+| Installed version | Archive URL | Example |
+| ----------------- | ----------- | ------- |
+| Release `X.Y.Z` | `https://storage.googleapis.com/litert/binaries/X.Y.Z/litert_prebuilts.zip` | `2.4.1` → `https://storage.googleapis.com/litert/binaries/2.4.1/litert_prebuilts.zip` |
+| Nightly `X.Y.Z.devYYYYMMDD` | `https://storage.googleapis.com/litert/binaries/nightly/archive/litert_prebuilts_YYYYMMDD.zip` | `2.6.0.dev20261220` → `https://storage.googleapis.com/litert/binaries/nightly/archive/litert_prebuilts_20261220.zip` |
+
+```bash
+curl -L -o litert_prebuilts.zip "<archive URL>"
+unzip -o litert_prebuilts.zip \
+    android_arm64/run_model \
+    android_arm64/libLiteRt.so \
+    android_arm64/libLiteRtDispatch_Qualcomm.so
+```
+
+**2. Push and run.** Set `HTP_ARCH` / `HEXAGON_ARCH` for your SoC (e.g. `SM8850`
+→ `V81` / `v81`, see [supported_soc.csv](../supported_soc.csv)).
+
+```bash
+QNN_LIBS=$(python -c "import ai_edge_litert_sdk_qualcomm as q; print(q.get_sdk_path() / 'lib')")
+HTP_ARCH=V81
+HEXAGON_ARCH=v81
+TEST_FOLDER=/data/local/tmp/litert_test
+
+adb shell mkdir -p ${TEST_FOLDER}
+adb push ${QNN_LIBS}/aarch64-android/libQnnSystem.so ${TEST_FOLDER}
+adb push ${QNN_LIBS}/aarch64-android/libQnnHtp.so ${TEST_FOLDER}
+adb push ${QNN_LIBS}/aarch64-android/libQnnHtp${HTP_ARCH}Stub.so ${TEST_FOLDER}
+adb push ${QNN_LIBS}/hexagon-${HEXAGON_ARCH}/unsigned/libQnnHtp${HTP_ARCH}Skel.so ${TEST_FOLDER}
+adb push android_arm64/run_model ${TEST_FOLDER}
+adb push android_arm64/libLiteRt.so ${TEST_FOLDER}
+adb push android_arm64/libLiteRtDispatch_Qualcomm.so ${TEST_FOLDER}
+adb push ${COMPILED_MODEL_PATH} ${TEST_FOLDER}
+
+adb shell "export LD_LIBRARY_PATH=${TEST_FOLDER} && export ADSP_LIBRARY_PATH=${TEST_FOLDER} && cd ${TEST_FOLDER} && chmod +x run_model && ./run_model --graph=${TEST_FOLDER}/$(basename ${COMPILED_MODEL_PATH}) --accelerator npu --dispatch_library_dir=${TEST_FOLDER}"
+```
+
+| Expected log | Meaning |
+| ------------ | ------- |
+| `Replacing 1 out of 1 node(s) with delegate (DispatchDelegate) node` | The compiled graph runs on the NPU |
+| `All runs took average ... microseconds` | Latency |
+
+### Flow 5B: Run on Android NPU with a source build
+
+| Step | Details |
+| ---- | ------- |
+| 1. Build | `run_model`, `libLiteRt.so`, `libLiteRtDispatch_Qualcomm.so` for Android arm64:<br/>• Bazel: [HTP_INSTRUCTIONS.md → Build with Bazel → Run on device (Android)](./HTP_INSTRUCTIONS.md#run-on-device-android)<br/>• CMake: [HTP_INSTRUCTIONS.md → Build with CMake → Run on device (Android)](./HTP_INSTRUCTIONS.md#run-on-device-android-1) |
+| 2. Push and run | Same commands as [Flow 5A step 2](#flow-5a-run-on-android-npu-with-prebuilts), using your build outputs instead of `android_arm64/` |
+
+--------------------------------------------------------------------------------
+
+## Flow 6: Compile and run on Linux aarch64
+
+On Qualcomm **Linux aarch64** devices (e.g. QCS8275 on Ubuntu 24.04), the same
+two packages compile **and** run the model on the device. On this platform the
+SDK package also installs `vendors/qualcomm/dispatch/libLiteRtDispatch_Qualcomm.so`.
+
+```mermaid
+flowchart LR
+  M[model.tflite] --> CM["CompiledModel.from_file()<br/>NPU | CPU"] --> N[HTP / NPU]
+  S[ai-edge-litert-sdk-qualcomm<br/>plugin + dispatch + QNN libs] -.->|"defaults"| CM
+```
+
+**1. Prepare the device** (already done on devices set up as in
+[IOT_DEVICE_SETUP.md](./IOT_DEVICE_SETUP.md#configure-device)):
 
 ```bash
 sudo apt-get install -y libatomic1 qcom-fastrpc-dev
-```
-
-Devices set up with the Qualcomm PPA as described in
-[IOT_DEVICE_SETUP.md](./IOT_DEVICE_SETUP.md#configure-device) already have
-both. QAIRT's `bin/check-linux-dependency.sh` covers the remaining toolchain
-packages if you also build natively on the device.
-
-### Install and run
-
-```bash
 pip install ai-edge-litert ai-edge-litert-sdk-qualcomm
 ```
 
-As on x86, the SDK package unpacks the full QAIRT SDK, so make sure the device
-has enough free disk space (see [Prerequisites](#prerequisites)).
+**2. Run:**
 
 ```python
 from ai_edge_litert.compiled_model import CompiledModel
@@ -331,32 +323,11 @@ model = CompiledModel.from_file(
 )
 ```
 
-No environment variables are required. When a `CompiledModel` is created (or
-`aot_compile` runs on the device), `ai_edge_litert_sdk_qualcomm` provides the
-defaults for `QualcommOptions.qnn_lib_dir` and `dsp_skel_dir`:
+| Option | Default / behavior |
+| ------ | ------------------ |
+| `QualcommOptions.qnn_lib_dir` | From the SDK package: `lib/aarch64-oe-linux-gcc11.2` for glibc 2.34+; older glibc falls back to `lib/aarch64-ubuntu-gcc9.4` (HTP v68 only) |
+| `QualcommOptions.dsp_skel_dir` | From the SDK package: every `lib/hexagon-<arch>/unsigned` directory |
+| `QualcommOptions(enable_just_in_time=True)` | Compile in memory without a context binary (compiler cache not used) |
+| Pre-compile on device | `aot_compile` with `qualcomm.Target(soc_model=qualcomm.SocModel.QCS8275)`, then load the output the same way |
 
-*   the QNN host libraries matching the device glibc
-    (`lib/aarch64-oe-linux-gcc11.2` for glibc 2.34+, e.g. Ubuntu 22.04+ or
-    Qualcomm Linux; older glibc falls back to `lib/aarch64-ubuntu-gcc9.4`,
-    which only supports HTP v68);
-*   the Hexagon skel libraries: every `lib/hexagon-<arch>/unsigned`
-    directory, from which the QNN stub loads the skel for the device's Hexagon
-    architecture (e.g. `libQnnHtpV75Skel.so`).
-
-Explicit `QualcommOptions(qnn_lib_dir=..., dsp_skel_dir=...)` values take
-precedence. Use `QualcommOptions(enable_just_in_time=True)` to compile in
-memory without serializing a context binary (the compiler cache is not used in
-that mode). To pre-compile on the device, run `aot_compile` with
-`target=qualcomm.Target(soc_model=qualcomm.SocModel.QCS8275)` and load the
-exported `.tflite` the same way.
-
---------------------------------------------------------------------------------
-
-## Next steps
-
-*   **Tune compilation.** Both methods accept the Qualcomm compile-time options
-    (`--qualcomm_*` on the CLI, or config kwargs to `aot_compile`). See
-    [OPTIONS_REFERENCE.md](./OPTIONS_REFERENCE.md) for the full list.
-*   **Inspect the QNN graph.** Use the `.dlc` files from
-    [Method 2](#dump-the-qnn-graph-as-a-dlc) with the QAIRT native tools. See
-    [LITERT_QNN_NATIVE_RUN.md](./LITERT_QNN_NATIVE_RUN.md).
+Explicit `qnn_lib_dir` / `dsp_skel_dir` values take precedence over the defaults.
