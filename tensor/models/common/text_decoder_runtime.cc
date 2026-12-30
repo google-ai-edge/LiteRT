@@ -861,6 +861,52 @@ absl::Status LookupEmbeddingRow(const TensorHandle& table, int r,
   }
 }
 
+namespace {
+
+struct TiedHeadQuantCandidates {
+  bool q4_0 = false;
+  bool q2_block = false;
+  bool q2_channel = false;
+  bool qc4 = false;
+};
+
+// Returns the quantization scheme to apply when quantizing a tied `lm_head`,
+// choosing the highest-priority enabled candidate and falling back to
+// per-channel INT8.
+WeightQuantization SelectTiedHeadQuantization(
+    const TiedHeadQuantCandidates& candidates) {
+  if (candidates.q4_0) return WeightQuantization::kQ4_0;
+  if (candidates.q2_block) return WeightQuantization::kMixedQ2Q4Channel;
+  if (candidates.q2_channel) return WeightQuantization::kMixedQ2ChannelQ4;
+  if (candidates.qc4) return WeightQuantization::kInt4Channel;
+  return WeightQuantization::kInt8Channel;
+}
+
+}  // namespace
+
+bool GgufHasLossyLinearRequantization(
+    const GgufLoader& gguf_loader,
+    const absl::flat_hash_map<std::string, std::string>& graph_to_checkpoint,
+    WeightQuantization scheme,
+    absl::FunctionRef<bool(absl::string_view)> is_linear_weight) {
+  if (scheme == WeightQuantization::kNone ||
+      scheme == WeightQuantization::kInt8Channel) {
+    return false;
+  }
+  for (const auto& [graph_name, ckpt_name] : graph_to_checkpoint) {
+    if (!is_linear_weight(graph_name)) continue;
+    absl::StatusOr<TensorHandle> meta =
+        gguf_loader.LoadTensorMetadataOnly(ckpt_name);
+    if (!meta.ok() || meta->GetQuantization() == nullptr) continue;
+    if (WillRequantizeLinearWeight(meta->GetType(), meta->GetShape(), scheme) &&
+        IsLossyRequantization(meta->GetType(), scheme,
+                              meta->GetQuantization().get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 absl::StatusOr<bool> PrepareEmbeddingTable(
     const RuntimeOptions& options, absl::string_view embedding_name,
     int vocab_size, int hidden_size,
@@ -922,28 +968,35 @@ absl::StatusOr<bool> PrepareEmbeddingTable(
   const bool quantize_head =
       tie_word_embeddings && want_quantized_head &&
       (type == Type::kFP32 || type == Type::kBF16);
+  const WeightQuantization tied_head_target =
+      SelectTiedHeadQuantization(TiedHeadQuantCandidates{
+          .q4_0 = want_q4_0_head,
+          .q2_block = want_q2_block_head,
+          .q2_channel = want_q2_channel_head,
+          .qc4 = want_qc4_head &&
+                 (!options.quantize_tied_head || has_head_override),
+      });
   auto quantize_tied_head_table = [&]() -> absl::Status {
     const absl::Time head_start = absl::Now();
     TensorHandle quant_head;
-    if (want_q4_0_head) {
+    if (tied_head_target == WeightQuantization::kQ4_0) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           quant_head, QuantizeTensorToQ4_0(embedding_name, embedding_table));
       ABSL_LOG(INFO) << "Quantized the tied lm_head to Q4_0 in "
                      << absl::Now() - head_start;
-    } else if (want_q2_block_head) {
+    } else if (tied_head_target == WeightQuantization::kMixedQ2Q4Channel) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           quant_head,
           QuantizeTensorToInt2Block32(embedding_name, embedding_table));
       ABSL_LOG(INFO) << "Quantized the tied lm_head to block-32 INT2 in "
                      << absl::Now() - head_start;
-    } else if (want_q2_channel_head) {
+    } else if (tied_head_target == WeightQuantization::kMixedQ2ChannelQ4) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           quant_head,
           QuantizeTensorToInt2Channel(embedding_name, embedding_table));
       ABSL_LOG(INFO) << "Quantized the tied lm_head to per-row INT2 in "
                      << absl::Now() - head_start;
-    } else if (want_qc4_head &&
-               (!options.quantize_tied_head || has_head_override)) {
+    } else if (tied_head_target == WeightQuantization::kInt4Channel) {
       LRT_TENSOR_ASSIGN_OR_RETURN(
           quant_head,
           QuantizeTensorToInt4Channel(embedding_name, embedding_table));
@@ -984,12 +1037,16 @@ absl::StatusOr<bool> PrepareEmbeddingTable(
     // re-quantize it through `LinearWeightQuantizationHooks`.
     LRT_TENSOR_RETURN_IF_ERROR(weights.Set(embedding_name, embedding_table));
   } else if (re_quantize_tied_quantized_head) {
+    WarnIfLossyRequantization(type, tied_head_target, "tied lm_head",
+                              embedding_table.GetQuantization().get());
     LRT_TENSOR_RETURN_IF_ERROR(
         QuantizedScaleHooks().OnLoaded(embedding_name, embedding_table));
     LRT_TENSOR_RETURN_IF_ERROR(quantize_tied_head_table());
   } else if (tie_word_embeddings && type == Type::kI8 &&
              head_scheme == WeightQuantization::kQ4_0 &&
              hidden_size % kQ4_0BlockSize == 0) {
+    WarnIfLossyRequantization(type, WeightQuantization::kQ4_0, "tied lm_head",
+                              embedding_table.GetQuantization().get());
     LRT_TENSOR_RETURN_IF_ERROR(
         QuantizedScaleHooks().OnLoaded(embedding_name, embedding_table));
     const absl::Time head_start = absl::Now();

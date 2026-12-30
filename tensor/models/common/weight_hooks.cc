@@ -711,6 +711,141 @@ absl::string_view WeightQuantizationName(WeightQuantization scheme) {
   return "unknown";
 }
 
+namespace {
+
+constexpr int kNumSourceQuantTypes = 3;
+constexpr int kNumTargetSchemes = 6;
+static_assert(kNumSourceQuantTypes * kNumTargetSchemes <= 64,
+              "LossyTransitionBit must fit in a 64-bit bitset");
+
+int TargetSchemeIndex(WeightQuantization target_scheme) {
+  switch (target_scheme) {
+    case WeightQuantization::kNone:
+      return 0;
+    case WeightQuantization::kInt8Channel:
+      return 1;
+    case WeightQuantization::kQ4_0:
+      return 2;
+    case WeightQuantization::kInt4Channel:
+      return 3;
+    case WeightQuantization::kMixedQ2Q4Channel:
+      return 4;
+    case WeightQuantization::kMixedQ2ChannelQ4:
+      return 5;
+  }
+  return -1;
+}
+
+// Maps a quantized `(source_type, target_scheme)` pair to a unique bit index
+// in [0, 17] (stride `kNumTargetSchemes` per source type plus the scheme index)
+// inside a 64-bit deduplication bitset. Returns -1 for non-quantized source
+// types or out-of-range enum values, leaving those un-deduplicated.
+int LossyTransitionBit(Type source_type, WeightQuantization target_scheme) {
+  int src = -1;
+  if (source_type == Type::kI8) {
+    src = 0;
+  } else if (source_type == Type::kI4) {
+    src = 1;
+  } else if (source_type == Type::kI2) {
+    src = 2;
+  } else {
+    return -1;
+  }
+  const int dst = TargetSchemeIndex(target_scheme);
+  if (dst < 0) return -1;
+  return src * kNumTargetSchemes + dst;
+}
+
+void LogLossyRequantizationWarning(Type source_type,
+                                   WeightQuantization target_scheme,
+                                   absl::string_view context) {
+  ABSL_LOG(WARNING)
+      << "Lossy load-time RTN re-quantization on " << context
+      << ": converting already-quantized " << BitSize(source_type)
+      << "-bit tensor to " << WeightQuantizationName(target_scheme)
+      << " can degrade model quality. Use --weights=none (without --int8_head "
+         "or head quantization overrides) to preserve checkpoint quantization.";
+}
+
+bool RequantizesPrequantizedType(Type source_type, WeightQuantization scheme) {
+  switch (scheme) {
+    case WeightQuantization::kQ4_0:
+      return source_type == Type::kI8;
+    case WeightQuantization::kInt4Channel:
+    case WeightQuantization::kMixedQ2Q4Channel:
+    case WeightQuantization::kMixedQ2ChannelQ4:
+      return source_type == Type::kI8 || source_type == Type::kI4;
+    case WeightQuantization::kNone:
+    case WeightQuantization::kInt8Channel:
+      return false;
+  }
+  return false;
+}
+
+bool HasLinearQuantizationShape(const Shape& shape, WeightQuantization scheme) {
+  if (shape.size() != 2 && shape.size() != 3) return false;
+  const int cols = shape.back();
+  switch (scheme) {
+    case WeightQuantization::kQ4_0:
+      return cols % kQ4_0BlockSize == 0;
+    case WeightQuantization::kInt4Channel:
+    case WeightQuantization::kMixedQ2Q4Channel:
+    case WeightQuantization::kMixedQ2ChannelQ4:
+      return cols % 2 == 0;
+    case WeightQuantization::kNone:
+    case WeightQuantization::kInt8Channel:
+      return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+bool IsLossyRequantization(Type source_type, WeightQuantization target_scheme,
+                           const Quantization* source_quantization) {
+  if (target_scheme == WeightQuantization::kNone) return false;
+  switch (source_type) {
+    case Type::kI8:
+      if (target_scheme != WeightQuantization::kInt8Channel) return true;
+      if (source_quantization == nullptr) return false;
+      if (auto pc = source_quantization->As<PerChannelAffineQuantization>();
+          pc.ok()) {
+        return pc->quantized_dimension != 0 || !pc->zero_points.IsSymmetric();
+      }
+      return true;
+    case Type::kI4:
+      if (target_scheme != WeightQuantization::kQ4_0) return true;
+      if (source_quantization == nullptr) return false;
+      if (auto bwq = source_quantization->As<BlockwiseQuantization>();
+          bwq.ok()) {
+        return bwq->quantized_dimension != 0 ||
+               bwq->block_size != kQ4_0BlockSize ||
+               bwq->MayHaveFloatZeroPoints() || bwq->HasIntegerZeroPoints();
+      }
+      return true;
+    case Type::kI2:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool WillRequantizeLinearWeight(Type source_type, const Shape& shape,
+                                WeightQuantization scheme) {
+  return RequantizesPrequantizedType(source_type, scheme) &&
+         HasLinearQuantizationShape(shape, scheme);
+}
+
+void WarnIfLossyRequantization(Type source_type,
+                               WeightQuantization target_scheme,
+                               absl::string_view context,
+                               const Quantization* source_quantization) {
+  if (!IsLossyRequantization(source_type, target_scheme, source_quantization)) {
+    return;
+  }
+  LogLossyRequantizationWarning(source_type, target_scheme, context);
+}
+
 absl::StatusOr<TensorHandle> QuantizeTensorToInt8Channel(
     absl::string_view name, const TensorHandle& weight) {
   const Shape shape = weight.GetShape();
@@ -1172,13 +1307,9 @@ absl::StatusOr<TensorHandle> QuantizeTensorToQ4_0(absl::string_view name,
 absl::Status LinearWeightQuantizationHooks::OnLoaded(
     absl::string_view model_name, TensorHandle& weight) {
   if (scheme_ == WeightQuantization::kNone) return absl::OkStatus();
-  const bool is_mixed_q2 = scheme_ == WeightQuantization::kMixedQ2Q4Channel ||
-                           scheme_ == WeightQuantization::kMixedQ2ChannelQ4;
-  const bool re_quantize_existing =
-      (scheme_ == WeightQuantization::kQ4_0 && weight.GetType() == Type::kI8) ||
-      ((scheme_ == WeightQuantization::kInt4Channel || is_mixed_q2) &&
-       (weight.GetType() == Type::kI8 || weight.GetType() == Type::kI4));
-  if (weight.GetQuantization() != nullptr && !re_quantize_existing) {
+  const bool is_prequantized = weight.GetQuantization() != nullptr;
+  if (is_prequantized &&
+      !RequantizesPrequantizedType(weight.GetType(), scheme_)) {
     return absl::OkStatus();
   }
   if (!is_linear_weight_(model_name)) return absl::OkStatus();
@@ -1189,23 +1320,31 @@ absl::Status LinearWeightQuantizationHooks::OnLoaded(
   // per row. Check alignment requirements before mutating `weight`'s shape so
   // skipped 3-D tensors keep their original shape.
   const Shape orig_shape = weight.GetShape();
-  if (orig_shape.size() != 2 && orig_shape.size() != 3) {
+  if (!HasLinearQuantizationShape(orig_shape, scheme_)) {
     return absl::OkStatus();
   }
   const int raw_rows = orig_shape.size() == 3 ? orig_shape[1] : orig_shape[0];
   const int cols = orig_shape.back();
-  if (scheme_ == WeightQuantization::kQ4_0 && cols % kQ4_0BlockSize != 0) {
-    return absl::OkStatus();
-  }
-  if ((scheme_ == WeightQuantization::kInt4Channel || is_mixed_q2) &&
-      cols % 2 != 0) {
-    return absl::OkStatus();
-  }
   if (orig_shape.size() == 3) {
     weight.SetShape({orig_shape[0] * orig_shape[1], orig_shape[2]});
   }
   const int rows = weight.GetShape()[0];
 
+  if (is_prequantized &&
+      IsLossyRequantization(weight.GetType(), scheme_,
+                            weight.GetQuantization().get())) {
+    const int bit = LossyTransitionBit(weight.GetType(), scheme_);
+    bool should_warn = true;
+    if (bit >= 0) {
+      const uint64_t flag = uint64_t{1} << bit;
+      should_warn = (warned_lossy_transitions_.fetch_or(
+                         flag, std::memory_order_relaxed) &
+                     flag) == 0;
+    }
+    if (should_warn) {
+      LogLossyRequantizationWarning(weight.GetType(), scheme_, "linear weight");
+    }
+  }
   switch (scheme_) {
     case WeightQuantization::kNone:
       return absl::OkStatus();

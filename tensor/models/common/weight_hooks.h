@@ -24,6 +24,8 @@ limitations under the License.
 // filters, which 2-D weights are `FullyConnected` projections. The hooks
 // themselves know nothing about any checkpoint layout.
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -32,6 +34,7 @@ limitations under the License.
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+#include "tensor/datatypes.h"
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/tensor.h"
 
@@ -145,6 +148,31 @@ inline constexpr int kQ4_0BlockSize = 32;
 
 absl::string_view WeightQuantizationName(WeightQuantization scheme);
 
+// Returns true when re-quantizing an already-quantized tensor of `source_type`
+// (and optional `source_quantization`) into `target_scheme` via load-time RTN
+// is lossy or changes quantization granularity or symmetry (for example,
+// kI8 -> kQ4_0/kInt4Channel/kMixedQ2*, blockwise or asymmetric kI8 ->
+// kInt8Channel, kI4 -> kInt4Channel/kMixedQ2*, or non-Q4_0/asymmetric kI4 ->
+// kQ4_0). When `source_quantization` is null, only `source_type` is checked.
+bool IsLossyRequantization(Type source_type, WeightQuantization target_scheme,
+                           const Quantization* source_quantization = nullptr);
+
+// Returns true when `LinearWeightQuantizationHooks` configured with `scheme`
+// will re-quantize an already-quantized linear weight of `source_type` and
+// `shape` (checking scheme/type compatibility, rank 2 or 3, and column
+// alignment).
+bool WillRequantizeLinearWeight(Type source_type, const Shape& shape,
+                                WeightQuantization scheme);
+
+// Emits an ABSL_LOG(WARNING) (never stdout) when `IsLossyRequantization` is
+// true. `LinearWeightQuantizationHooks` deduplicates warnings per
+// `(source_type, target_scheme)` pair per hook instance; single-call paths such
+// as `PrepareEmbeddingTable` call this directly.
+void WarnIfLossyRequantization(
+    Type source_type, WeightQuantization target_scheme,
+    absl::string_view context,
+    const Quantization* source_quantization = nullptr);
+
 // Per-row symmetric INT8 round-to-nearest quantization of a [rows, cols] FP32
 // or BF16 `TensorHandle` (`Type::kI8`, `PerChannelAffineQuantization` on
 // dimension 0).
@@ -196,6 +224,7 @@ class LinearWeightQuantizationHooks
   WeightQuantization scheme_;
   NamePredicate is_linear_weight_;
   bool use_blockwise_int2_ = false;
+  std::atomic<uint64_t> warned_lossy_transitions_{0};
 };
 
 // Identity name mapping (checkpoint name -> graph name) over the names among

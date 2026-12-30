@@ -814,6 +814,15 @@ struct HasDefaultBucketedPrefillMaxTokens<
     T, std::void_t<decltype(T::kDefaultBucketedPrefillMaxTokens)>>
     : std::true_type {};
 
+// Returns true if any mapped linear tensor in `gguf_loader` would be
+// re-quantized by `LinearWeightQuantizationHooks` for `scheme` with a lossy
+// transition, inspecting only tensor metadata until the first match.
+bool GgufHasLossyLinearRequantization(
+    const GgufLoader& gguf_loader,
+    const absl::flat_hash_map<std::string, std::string>& graph_to_checkpoint,
+    WeightQuantization scheme,
+    absl::FunctionRef<bool(absl::string_view)> is_linear_weight);
+
 }  // namespace runtime_internal
 
 template <class ModelTraits>
@@ -1675,15 +1684,27 @@ TextDecoderRuntime<T>::CreateInternal(
         options.weight_quantization == WeightQuantization::kInt4Channel ||
         options.weight_quantization == WeightQuantization::kMixedQ2Q4Channel ||
         options.weight_quantization == WeightQuantization::kMixedQ2ChannelQ4) {
+      NamePredicate is_linear = [](absl::string_view name) {
+        if constexpr (runtime_internal::HasIsGgufLinearWeight<T>::value) {
+          return T::IsGgufLinearWeight(name);
+        } else {
+          return runtime_internal::IsGgufLinearWeight(name);
+        }
+      };
+      if (gguf_loader != nullptr && gguf_graph_to_checkpoint != nullptr &&
+          runtime_internal::GgufHasLossyLinearRequantization(
+              *gguf_loader, *gguf_graph_to_checkpoint,
+              options.weight_quantization, is_linear)) {
+        ABSL_LOG(WARNING)
+            << "Requesting load-time RTN quantization (--weights="
+            << WeightQuantizationName(options.weight_quantization)
+            << ") on a GGUF checkpoint; already-quantized tensors will be "
+               "re-quantized with potential accuracy loss (for example, "
+               "re-quantizing Q4_0 to INT2). Use --weights=none to preserve "
+               "checkpoint quantization.";
+      }
       weights.Register<LinearWeightQuantizationHooks>(
-          options.weight_quantization,
-          [](absl::string_view name) {
-            if constexpr (runtime_internal::HasIsGgufLinearWeight<T>::value) {
-              return T::IsGgufLinearWeight(name);
-            } else {
-              return runtime_internal::IsGgufLinearWeight(name);
-            }
-          },
+          options.weight_quantization, std::move(is_linear),
           use_blockwise_int2);
     }
     T::RegisterGgufCheckpointHooks(weights, config);

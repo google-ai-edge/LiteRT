@@ -126,10 +126,14 @@ ABSL_FLAG(bool, low_memory, false,
           "Free the prefill graph after the prefill so that only one compiled "
           "graph holds packed weights at a time (for devices).");
 ABSL_FLAG(std::string, weights, "none",
-          "Load-time weight quantization of BF16/FP32 Linear projections: "
-          "none (keep checkpoint precision), int8 (LiteRT-LM dynamic_wi8_afp32 "
-          "per-channel INT8 + INT8 head), or q4_0 (GGML Q4_0 block-32 INT4 + "
-          "INT8 head).");
+          "Load-time weight quantization of Linear projections: none (or fp32, "
+          "keep checkpoint precision), int8 (or int8_channel, per-channel INT8 "
+          "+ INT8 head), q4_0 (block-32 INT4 + INT8 head), int4 (or "
+          "int4_channel/qc4, per-channel INT4), mixed_q2_q4 (or q2_q4, mixed "
+          "block-32/per-channel INT2/INT4/INT8), or mixed_q2_channel_q4 (or "
+          "q2c_q4). Passing a quantized scheme on an already-quantized "
+          "checkpoint (such as GGUF) may perform lossy load-time RTN "
+          "re-quantization.");
 ABSL_FLAG(bool, int8_head, false,
           "Serve the tied lm_head from a per-row INT8 copy of the embedding "
           "table (implied when --weights=int8 or q4_0).");
