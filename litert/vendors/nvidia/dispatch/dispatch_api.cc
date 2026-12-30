@@ -105,6 +105,7 @@
 #include "litert/vendors/nvidia/dispatch/deferred_run_c_api.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/draft_chain.h"
+#include "litert/vendors/nvidia/dispatch/dump_output_filter.h"
 #include "litert/vendors/nvidia/dispatch/dump_outputs_spec.h"
 #include "litert/vendors/nvidia/dispatch/fused_topk_registry.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
@@ -121,6 +122,7 @@
 #include "litert/vendors/nvidia/dispatch/pending_runs.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
+#include "litert/vendors/nvidia/dispatch/step_graph_mode.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/tensor_buffer_copy.h"
@@ -8309,7 +8311,18 @@ class LiteRtDispatchInvocationContextT {
       memory_profiler_.Log("invoke_synchronized",
                            bytecode_.function_name.c_str());
     }
-    if (DispatchDumpIoEnabled()) {
+    const bool dump_io = DispatchDumpIoEnabled();
+    const bool dump_outputs = DumpOutputsSpec() != nullptr;
+    // The KV caches are state: LiteRT-LM attaches one buffer as the cache
+    // input and the cache output of a step (in place, whether or not the
+    // engine declares the alias). An output that shares its device memory
+    // with an input is not what the step computed for its caller: the top-K
+    // dump leaves it out, and the outputs dump marks it.
+    std::vector<bool> state_of_output;
+    if (dump_io || dump_outputs) {
+      LITERT_ASSIGN_OR_RETURN(state_of_output, StateOfOutputs());
+    }
+    if (dump_io) {
       for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
         LITERT_ASSIGN_OR_RETURN(auto* record,
                                 device_context_->GetRecord(output_handles_[i]));
@@ -8318,45 +8331,24 @@ class LiteRtDispatchInvocationContextT {
                                  record->device_ptr, record->size);
         }
         DumpDeviceBufferTop(bytecode_.output_names[i], record->tensor_buffer,
-                            record->device_ptr, record->size);
+                            record->device_ptr, record->size,
+                            state_of_output[i]);
         DumpDeviceBufferToFile("output", i, record->device_ptr, record->size);
       }
     }
     if (!debug_outputs_.empty()) {
       WriteDebugOutputs();
     }
-    if (DumpOutputsSpec() != nullptr) {
-      // The KV caches are state: LiteRT-LM attaches one buffer as the cache
-      // input and the cache output of a step (in place, whether or not the
-      // engine declares the alias). An output that shares its device memory
-      // with an input is not what the step computed for its caller. A
-      // prefill's whole output is its caches, one chunk per step, so a
+    if (dump_outputs) {
+      // A prefill's whole output is its caches, one chunk per step, so a
       // context that emits nothing but state has its state dumped at every
       // step (a change in a later chunk is then named at that chunk); a
       // context with other outputs (a decode step's logits) has its state
       // dumped at its first step only, where the caches hold the prefill's
       // work.
-      std::vector<const void*> input_ptrs;
-      input_ptrs.reserve(input_handles_.size());
-      for (const auto handle : input_handles_) {
-        if (handle == 0) continue;
-        auto input_record = device_context_->GetRecord(handle);
-        if (input_record.HasValue() && (*input_record)->device_ptr != nullptr) {
-          input_ptrs.push_back((*input_record)->device_ptr);
-        }
-      }
-      std::vector<bool> state_of_output(output_handles_.size(), false);
-      bool any_non_state = false;
-      for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
-        LITERT_ASSIGN_OR_RETURN(auto* record,
-                                device_context_->GetRecord(output_handles_[i]));
-        state_of_output[i] =
-            (i < static_cast<int>(aliased_input_of_output_.size()) &&
-             aliased_input_of_output_[i] >= 0) ||
-            std::find(input_ptrs.begin(), input_ptrs.end(),
-                      record->device_ptr) != input_ptrs.end();
-        any_non_state |= !state_of_output[i];
-      }
+      const bool any_non_state =
+          std::find(state_of_output.begin(), state_of_output.end(), false) !=
+          state_of_output.end();
       const std::string input_dims = DumpInputDims();
       for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
         if (state_of_output[i] && any_non_state && dump_outputs_step_ != 1) {
@@ -8860,6 +8852,7 @@ class LiteRtDispatchInvocationContextT {
     LITERT_RETURN_IF_ERROR(InitDraftFeed());
     DumpEngineInfo();
     whole_graph_capture_ = false;
+    own_graph_enabled_ = false;
     completed_enqueues_ = 0;
     device_context_->ClearLastMoeStreamBindError();
     const int64_t max_non_state_rows = ComputeMaxNonStateRows();
@@ -8875,11 +8868,41 @@ class LiteRtDispatchInvocationContextT {
     // non-streaming models.
     const bool allow_cuda_graph =
         !(device_context_->HasMoeStreamSources() && max_non_state_rows != 1);
-    const bool own_graph = allow_cuda_graph && OwnCudaGraph(&own_graph_mode_);
-    if (allow_cuda_graph && (UseCudaGraph() || own_graph)) {
+    // Which CUDA graph the steps run in: step_graph_mode.h has the rules of
+    // LITERT_NVIDIA_DISPATCH_CUDA_GRAPH and of the default. The variable is
+    // read at every initialization.
+    litert::nvidia::StepGraphFacts graph_facts;
+    graph_facts.graph_allowed = allow_cuda_graph;
+    graph_facts.layer_profiling =
+        litert::nvidia::DispatchLayerProfilingEnabled();
+    graph_facts.shares_process_arena = bytecode_.ShareProcessArena();
+    graph_facts.slots_variable_set = SlotsVariablesSet();
+    const char* graph_value = std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH");
+    if (graph_facts.graph_allowed && !graph_facts.layer_profiling &&
+        litert::nvidia::IsUnknownOwnStepGraphValue(graph_value)) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA dispatch context %s: "
+                 "LITERT_NVIDIA_DISPATCH_CUDA_GRAPH=%s is neither own nor "
+                 "own-relaxed; the context runs without a CUDA graph",
+                 bytecode_.function_name.c_str(), graph_value);
+    }
+    const litert::nvidia::StepGraphMode graph_mode =
+        litert::nvidia::ResolveStepGraphMode(graph_value, graph_facts);
+    const bool own_graph =
+        graph_mode == litert::nvidia::StepGraphMode::kOwn ||
+        graph_mode == litert::nvidia::StepGraphMode::kOwnRelaxed;
+    if (own_graph) {
+      // Assigned for both modes: a context that is initialized again does not
+      // keep the mode of its life before.
+      own_graph_mode_ =
+          graph_mode == litert::nvidia::StepGraphMode::kOwnRelaxed
+              ? cudaStreamCaptureModeRelaxed
+              : cudaStreamCaptureModeThreadLocal;
+    }
+    if (graph_mode != litert::nvidia::StepGraphMode::kNone) {
       // TensorRT-RTX owns whole-graph CUDA-graph capture/replay through the
       // runtime config; this collapses per-kernel launch overhead, which
-      // dominates decode-step time on WSL. With OwnCudaGraph the context
+      // dominates decode-step time on WSL. A context with its own step graph
       // captures the step itself instead (EnqueueStep).
       runtime_config_.reset(engine_->createRuntimeConfig());
       if (runtime_config_) {
@@ -12281,49 +12304,22 @@ class LiteRtDispatchInvocationContextT {
     return true;
   }
 
-  static bool UseCudaGraph() {
-    // Layer profiling requires per-kernel synchronization; it supersedes
-    // graph capture.
-    if (litert::nvidia::DispatchLayerProfilingEnabled()) {
-      return false;
-    }
-    const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH");
-    if (value != nullptr && value[0] != '\0') {
-      return std::strcmp(value, "0") != 0 && std::strncmp(value, "own", 3) != 0;
-    }
-    return true;
+  // Whether LITERT_NVIDIA_DISPATCH_SLOTS or LITERT_NVIDIA_EXECUTOR_SLOTS is
+  // set: a context then keeps TensorRT-RTX's capture by default
+  // (step_graph_mode.h). Both are read at every call, not once. DispatchSlots()
+  // holds the slots that the dispatch read from the first variable at its
+  // first use, whatever the variable says now.
+  static bool SlotsVariablesSet() {
+    return DispatchSlots() >= 2 ||
+           litert::nvidia::SlotsVariableSet(
+               std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS")) ||
+           litert::nvidia::SlotsVariableSet(
+               std::getenv("LITERT_NVIDIA_EXECUTOR_SLOTS"));
   }
 
-  // LITERT_NVIDIA_DISPATCH_CUDA_GRAPH=own|own-relaxed: TensorRT-RTX's graph
-  // strategy stays off and this context captures its own step graph around
-  // enqueueV3 and the external head (EnqueueStep), the external head
-  // included, which TensorRT-RTX's whole-graph capture cannot take (that
-  // capture does take the plugin layers' launches: a plugin's kernel launched
-  // as a programmatic dependent is in its graph, which is where the dense
-  // GEMV's early trigger broke the 26B's decode on 2026-11-04). `own`
-  // captures in thread-local mode (an unsafe CUDA call during the capture
-  // fails it, loudly); `own-relaxed` lets such calls through.
-  static bool OwnCudaGraph(cudaStreamCaptureMode* mode) {
-    if (litert::nvidia::DispatchLayerProfilingEnabled()) {
-      return false;
-    }
-    const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH");
-    if (value == nullptr) {
-      return false;
-    }
-    if (std::strcmp(value, "own") == 0) {
-      *mode = cudaStreamCaptureModeThreadLocal;
-      return true;
-    }
-    if (std::strcmp(value, "own-relaxed") == 0) {
-      *mode = cudaStreamCaptureModeRelaxed;
-      return true;
-    }
-    return false;
-  }
-
-  // The step graphs of this context's own (OwnCudaGraph): the bindings they
-  // were captured for, or seen once without a graph yet (exec null).
+  // The step graphs of this context's own (StepGraphMode::kOwn and
+  // kOwnRelaxed): the bindings they were captured for, or seen once without a
+  // graph yet (exec null).
   struct OwnGraph {
     std::vector<void*> inputs;
     std::vector<void*> outputs;
@@ -12794,9 +12790,9 @@ class LiteRtDispatchInvocationContextT {
     return targets;
   }
 
-  // The step's work: enqueued directly, or (OwnCudaGraph) replayed from the
-  // graph captured for the current bindings. Bindings seen for the first
-  // time run directly, so that lazy work (expert arenas, kernel
+  // The step's work: enqueued directly, or (the context's own step graph)
+  // replayed from the graph captured for the current bindings. Bindings seen
+  // for the first time run directly, so that lazy work (expert arenas, kernel
   // specialization) stays out of the graph; their second step captures.
   Expected<void> EnqueueStep(bool* enqueue_v3_failed = nullptr) {
     if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = false;
@@ -13593,10 +13589,11 @@ class LiteRtDispatchInvocationContextT {
   }
 
   // LITERT_NVIDIA_DISPATCH_DUMP_IO=top<K>[:<file>] also records the K largest
-  // values of every row of every large float output (the logits) with their
-  // indices: a numerics probe of one step against the same step on another
-  // build or backend. Without <file> the rows go to the log; with it, one JSON
-  // line per output and step is appended to <file>:
+  // values of every row of every large float output that is no state (the
+  // logits; a long context's KV caches, as wide as a vocabulary, are left
+  // out) with their indices: a numerics probe of one step against the same
+  // step on another build or backend. Without <file> the rows go to the log;
+  // with it, one JSON line per output and step is appended to <file>:
   //   {"context":C,"function":"decode","step":N,"output":"logits","rows":R,
   //    "columns":V,"top":[[[index,value],...],...]}
   // where C numbers the invocation contexts of the process (two models, the
@@ -13662,6 +13659,29 @@ class LiteRtDispatchInvocationContextT {
   static uint64_t NextDumpOutputsSeq() {
     static std::atomic<uint64_t> next{0};
     return next.fetch_add(1);
+  }
+
+  // Which of the step's outputs are state, for the dumps
+  // (dump_output_filter.h): from the engine's aliases and the device
+  // addresses the step's tensor buffers have now.
+  Expected<std::vector<bool>> StateOfOutputs() {
+    std::vector<const void*> input_ptrs;
+    input_ptrs.reserve(input_handles_.size());
+    for (const auto handle : input_handles_) {
+      if (handle == 0) continue;
+      auto input_record = device_context_->GetRecord(handle);
+      if (input_record.HasValue() && (*input_record)->device_ptr != nullptr) {
+        input_ptrs.push_back((*input_record)->device_ptr);
+      }
+    }
+    std::vector<const void*> output_ptrs;
+    output_ptrs.reserve(output_handles_.size());
+    for (const auto handle : output_handles_) {
+      LITERT_ASSIGN_OR_RETURN(auto* record, device_context_->GetRecord(handle));
+      output_ptrs.push_back(record->device_ptr);
+    }
+    return litert::nvidia::ClassifyStateOutputs(aliased_input_of_output_,
+                                                input_ptrs, output_ptrs);
   }
 
   // The dims of the step's token input (the first integer input of rank at
@@ -13838,7 +13858,7 @@ class LiteRtDispatchInvocationContextT {
 
   void DumpDeviceBufferTop(const std::string& name,
                            LiteRtTensorBuffer tensor_buffer, void* device_ptr,
-                           size_t size) {
+                           size_t size, bool state) {
     const int top = DispatchDumpTopCount();
     if (top <= 0 || device_ptr == nullptr || tensor_buffer == nullptr ||
         runtime_context_ == nullptr ||
@@ -13869,14 +13889,17 @@ class LiteRtDispatchInvocationContextT {
       // is not among the dumps.
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch dump inventory context=%d %s output=%s "
-                 "type=%d rank=%u columns=%zu bytes=%zu element_bytes=%zu",
+                 "type=%d rank=%u columns=%zu bytes=%zu element_bytes=%zu "
+                 "state=%d",
                  dump_context_id_, bytecode_.function_name.c_str(),
                  name.c_str(), static_cast<int>(type.element_type),
-                 type.layout.rank, columns, size, element_bytes);
+                 type.layout.rank, columns, size, element_bytes, state ? 1 : 0);
     }
-    // Logits only: a vocabulary's width, not an activation's.
-    if (columns < 65536 || count < columns || count % columns != 0) return;
-    const size_t rows = count / columns;
+    // Logits only: a vocabulary's width, not an activation's, and no state
+    // (a long context's KV caches are as wide as a vocabulary).
+    const size_t rows =
+        litert::nvidia::TopKDumpRows(state, columns, size, element_bytes);
+    if (rows == 0) return;
     const size_t k = std::min(static_cast<size_t>(top), columns);
     std::vector<float> values(count);
     cudaStreamSynchronize(stream_);

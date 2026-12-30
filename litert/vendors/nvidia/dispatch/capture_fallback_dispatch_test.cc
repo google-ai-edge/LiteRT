@@ -170,7 +170,9 @@ struct CompiledArtifact {
 class CaptureFallbackDispatchTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    cuda_graph_env_.emplace("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH", nullptr);
+    // TensorRT-RTX's whole-graph capture is the subject here. Unset, a context
+    // captures its own step graph instead.
+    cuda_graph_env_.emplace("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH", "1");
 
     LiteRtInterface raw_compiler = nullptr;
     ASSERT_EQ(LiteRtCompilerPluginQueryInterface(

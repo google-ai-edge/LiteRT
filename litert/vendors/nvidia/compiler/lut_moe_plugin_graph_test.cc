@@ -13,9 +13,11 @@
 // limitations under the License.
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -131,13 +133,32 @@ struct EngineRun {
   std::vector<float> y;
 };
 
+// The places in `layers` of the dense LUT layers, in the order the builder
+// numbered them: the order of their ops in the graph.
+std::vector<size_t> LutLinearPlaces(const std::string& layers) {
+  constexpr char kName[] = "lut_linear_trt_";
+  std::map<long, size_t> places;  // By the builder's number.
+  for (size_t at = layers.find(kName); at != std::string::npos;
+       at = layers.find(kName, at + 1)) {
+    long number = -1;
+    for (size_t i = at + sizeof(kName) - 1;
+         i < layers.size() && layers[i] >= '0' && layers[i] <= '9'; ++i) {
+      number = (number < 0 ? 0 : number * 10) + (layers[i] - '0');
+    }
+    if (number >= 0) places.emplace(number, at);
+  }
+  std::vector<size_t> ordered;
+  for (const auto& place : places) ordered.push_back(place.second);
+  return ordered;
+}
+
 void BuildAndRun(int rows, bool streamed, bool anchor, EngineRun* run,
-                 bool inline_fills = true) {
+                 bool inline_fills = true, bool model_shape = false) {
   Switch enabled(kSwitch, "1");
   Switch fp32("LITERT_NVIDIA_TENSORRT_FP16_ACTIVATIONS", "0");
   Switch anchors(kWindowedRouterAsapAnchorVariable, anchor ? "1" : "0");
   Graph g;
-  g.Build(rows, streamed);
+  g.Build(rows, streamed, /*composite=*/false, model_shape);
   ScopedTensorRtWeightStreamSources scope(&g.sources);
   ASSERT_TRUE(IsTensorRtOpSupported(g.Linear()));
   ASSERT_TRUE(IsTensorRtOpSupported(g.Moe()));
@@ -188,6 +209,7 @@ void BuildAndRun(int rows, bool streamed, bool anchor, EngineRun* run,
   ASSERT_EQ(status, cudaSuccess);
   if (streamed) binder.Check();
   run->y = moe_cache::test::Read(output.data, x.size());
+  if (model_shape) return;
   // The mixer halves x. Up weights are 1/16 and the two down matrices
   // contribute one hidden value each after applying the TopK weights.
   const double up = (1 + 0.5 + 62 * 0.125) * 0.5 / 16;
@@ -208,16 +230,67 @@ TEST(LutMoePluginGraphTest, PrefetchIsAnchoredAheadOfTheMixer) {
   EXPECT_LT(mixer, stream) << run.layers;
   EXPECT_TRUE(run.layers.find("windowed_router_asap_anchor") != std::string::npos ||
               run.layers.find("Sele") != std::string::npos) << run.layers;
+
+  // In the shape of the model the mixer feeds no expert: it reads the state
+  // that the router's read reads, and still runs after the prefetch. Its
+  // layers are the dense LUT layers behind the state, the read and the
+  // projection.
+  const size_t linear_layers = Graph::kLayersAheadOfMixer +
+                               Graph::kMixerLayers + Graph::kSharedLayers;
+  EngineRun model;
+  ASSERT_NO_FATAL_FAILURE(BuildAndRun(8, true, true, &model,
+                                      /*inline_fills=*/true,
+                                      /*model_shape=*/true));
+  const auto model_prefetch = model.layers.find("lut_moe_prefetch_trt_");
+  const auto model_stream = model.layers.find("lut_moe_stream_trt_");
+  const std::vector<size_t> model_linear = LutLinearPlaces(model.layers);
+  ASSERT_NE(model_prefetch, std::string::npos) << model.layers;
+  ASSERT_NE(model_stream, std::string::npos) << model.layers;
+  ASSERT_EQ(model_linear.size(), linear_layers) << model.layers;
+  for (int i = 0; i < Graph::kMixerLayers; ++i) {
+    const size_t mixer_layer = model_linear[Graph::kLayersAheadOfMixer + i];
+    EXPECT_LT(model_prefetch, mixer_layer) << i << "\n" << model.layers;
+    EXPECT_LT(mixer_layer, model_stream) << i << "\n" << model.layers;
+  }
+  EXPECT_TRUE(model.layers.find("windowed_router_asap_anchor") != std::string::npos ||
+              model.layers.find("Sele") != std::string::npos) << model.layers;
+
+  // With the anchor off this graph has the order the anchor is for: the engine
+  // runs the mixer ahead of the prefetch. A graph without it shows nothing.
+  EngineRun off;
+  ASSERT_NO_FATAL_FAILURE(BuildAndRun(8, true, false, &off,
+                                      /*inline_fills=*/true,
+                                      /*model_shape=*/true));
+  const auto off_prefetch = off.layers.find("lut_moe_prefetch_trt_");
+  const auto off_stream = off.layers.find("lut_moe_stream_trt_");
+  const std::vector<size_t> off_linear = LutLinearPlaces(off.layers);
+  ASSERT_NE(off_prefetch, std::string::npos) << off.layers;
+  ASSERT_NE(off_stream, std::string::npos) << off.layers;
+  ASSERT_EQ(off_linear.size(), linear_layers) << off.layers;
+  std::printf("[LUT_MOE_ANCHOR_OFF] prefetch=%zu mixer=%zu stream=%zu\n",
+              off_prefetch,
+              off_linear[Graph::kLayersAheadOfMixer + Graph::kMixerLayers - 1],
+              off_stream);
+  for (int i = 0; i < Graph::kMixerLayers; ++i) {
+    const size_t mixer_layer = off_linear[Graph::kLayersAheadOfMixer + i];
+    EXPECT_LT(mixer_layer, off_prefetch) << i << "\n" << off.layers;
+  }
+  EXPECT_LT(off_prefetch, off_stream) << off.layers;
 }
 
 TEST(LutMoePluginGraphTest, AnchorOffIsBitIdentical) {
-  EngineRun on, off;
-  ASSERT_NO_FATAL_FAILURE(BuildAndRun(1, true, true, &on));
-  ASSERT_NO_FATAL_FAILURE(BuildAndRun(1, true, false, &off));
-  EXPECT_EQ(off.layers.find("windowed_router_asap_anchor"), std::string::npos);
-  EXPECT_EQ(off.layers.find("Sele"), std::string::npos);
-  ASSERT_EQ(on.y.size(), off.y.size());
-  EXPECT_EQ(std::memcmp(on.y.data(), off.y.data(), on.y.size() * sizeof(float)), 0);
+  for (bool model_shape : {false, true}) {
+    SCOPED_TRACE(model_shape);
+    EngineRun on, off;
+    ASSERT_NO_FATAL_FAILURE(BuildAndRun(1, true, true, &on,
+                                        /*inline_fills=*/true, model_shape));
+    ASSERT_NO_FATAL_FAILURE(BuildAndRun(1, true, false, &off,
+                                        /*inline_fills=*/true, model_shape));
+    EXPECT_EQ(off.layers.find("windowed_router_asap_anchor"), std::string::npos);
+    EXPECT_EQ(off.layers.find("Sele"), std::string::npos);
+    ASSERT_EQ(on.y.size(), off.y.size());
+    EXPECT_EQ(std::memcmp(on.y.data(), off.y.data(), on.y.size() * sizeof(float)), 0);
+  }
 }
 
 // The lowered graph with no fill kernel in it: the host serves the misses of
@@ -237,16 +310,21 @@ TEST(LutMoePluginGraphTest, StreamedWithoutInlineFillsIsBitIdentical) {
 }
 
 TEST(LutMoePluginGraphTest, ResidentAndStreamedLoweringAreBitIdentical) {
-  for (int rows : {1, 8}) {
-    SCOPED_TRACE(rows);
-    EngineRun resident, streamed;
-    ASSERT_NO_FATAL_FAILURE(BuildAndRun(rows, false, true, &resident));
-    ASSERT_NO_FATAL_FAILURE(BuildAndRun(rows, true, true, &streamed));
-    EXPECT_NE(resident.layers.find("lut_moe_resident_trt_"), std::string::npos);
-    EXPECT_EQ(resident.layers.find("lut_moe_prefetch"), std::string::npos);
-    ASSERT_EQ(resident.y.size(), streamed.y.size());
-    EXPECT_EQ(std::memcmp(resident.y.data(), streamed.y.data(),
-                          resident.y.size() * sizeof(float)), 0);
+  for (bool model_shape : {false, true}) {
+    SCOPED_TRACE(model_shape);
+    for (int rows : {1, 8}) {
+      SCOPED_TRACE(rows);
+      EngineRun resident, streamed;
+      ASSERT_NO_FATAL_FAILURE(BuildAndRun(rows, false, true, &resident,
+                                          /*inline_fills=*/true, model_shape));
+      ASSERT_NO_FATAL_FAILURE(BuildAndRun(rows, true, true, &streamed,
+                                          /*inline_fills=*/true, model_shape));
+      EXPECT_NE(resident.layers.find("lut_moe_resident_trt_"), std::string::npos);
+      EXPECT_EQ(resident.layers.find("lut_moe_prefetch"), std::string::npos);
+      ASSERT_EQ(resident.y.size(), streamed.y.size());
+      EXPECT_EQ(std::memcmp(resident.y.data(), streamed.y.data(),
+                            resident.y.size() * sizeof(float)), 0);
+    }
   }
 }
 
