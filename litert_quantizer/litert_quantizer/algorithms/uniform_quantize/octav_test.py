@@ -138,6 +138,22 @@ class OctavQuantizeTest(parameterized.TestCase):
     with self.subTest(name="CheckQuantParamsValues"):
       self.assertTrue(np.all(quant_params.zero_point == 0))
 
+  def test_tensorwise_float16_negative_tail(self):
+    # Each weight fits in float16 but the sum of the negative tail does not.
+    weights = np.full((256, 256), -2.0, dtype=np.float16)
+    tensor_config = qtyping.TensorQuantizationConfig(
+        num_bits=4,
+        symmetric=True,
+        granularity=qtyping.QuantGranularity.TENSORWISE,
+    )
+    quant_params = octav.get_tensor_quant_params(
+        op_info=self._get_fc_op_info(tensor_config),
+        tensor_quant_config=tensor_config,
+        tensor_content=weights,
+    )
+    np.testing.assert_allclose(quant_params.scale, 2.0 / 7)
+    np.testing.assert_array_equal(quant_params.quantized_data, -7)
+
   def test_get_tensor_quant_params_sanity_channelwise(self):
     # Test that the call generates quant params that are appropriately shaped,
     # have some clipping, and correct config values without checking the
