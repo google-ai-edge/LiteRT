@@ -357,9 +357,12 @@ struct DecoderOutputs {
 // reads and updates the state directly on the device (in its native device
 // dtype, e.g. FP16 on ML Drift GPU). Likewise, when
 // `SupportsDeviceMaskAndRope()` / `SupportsDeviceTokenEmbedding()` are true,
-// the mask, RoPE, and embedding spans below are unused and computed on device
-// (except `per_layer_inputs` computed by a host `PerLayerInputProvider`, which
-// are always passed).
+// the mask, RoPE, and embedding spans below may be left empty and computed on
+// device (except `per_layer_inputs` computed by a host `PerLayerInputProvider`,
+// which are always passed). Non-empty mask and RoPE spans override the device-
+// computed defaults only when `SupportsHostMaskAndRopeOverride()` is true;
+// callers that supply explicit host masks or RoPE tables (such as custom
+// attention masks) should check `SupportsHostMaskAndRopeOverride()`.
 // TODO(b/577601974): Replace host `absl::Span<const float>` fields with typed
 // `Buffer` handles so host-staged FP16 backends can pass native-dtype buffers
 // without an intermediate FP32 span.
@@ -591,9 +594,16 @@ class RuntimeBackend {
   virtual bool SupportsDeviceState() const { return false; }
   // True when the backend computes causal attention masks and RoPE tables on
   // device from `ForwardInputs::start_pos` and `seq_len` (for a layout with
-  // `HasLocalAttentionInputs()`, the local ones as well); the runtime then
-  // leaves the mask and RoPE spans of `ForwardInputs` empty.
+  // `HasLocalAttentionInputs()`, the local ones as well); the runtime may then
+  // leave the mask and RoPE spans of `ForwardInputs` empty.
   virtual bool SupportsDeviceMaskAndRope() const { return false; }
+  // True when the backend honors non-empty host attention mask and RoPE spans
+  // passed in `ForwardInputs` verbatim instead of ignoring or rewriting them in
+  // favor of device-computed defaults. Defaults to `false` (explicit opt-in)
+  // because backends with dynamic KV reshape or delegating wrappers may ignore
+  // or replace caller-supplied masks or RoPE tables even when
+  // `SupportsDeviceMaskAndRope()` is `false`.
+  virtual bool SupportsHostMaskAndRopeOverride() const { return false; }
   // True when the backend performs the token embedding lookup on device from
   // `ForwardInputs::token_ids`.
   virtual bool SupportsDeviceTokenEmbedding() const { return false; }

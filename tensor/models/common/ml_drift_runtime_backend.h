@@ -544,8 +544,10 @@ class MlDriftRuntimeBackend
 
   bool SupportsDeviceState() const override { return true; }
   bool SupportsDeviceMaskAndRope() const override {
-    return internal::MlDriftSupportsDeviceMaskAndRope();
+    return webgpu_state_ == nullptr &&
+           internal::MlDriftSupportsDeviceMaskAndRope();
   }
+  bool SupportsHostMaskAndRopeOverride() const override { return true; }
   bool SupportsBlockwiseInt2() const override { return true; }
   bool SupportsNativeSubblockQuantization() const override { return true; }
   bool SupportsNativeSubblockStackedExperts() const override { return false; }

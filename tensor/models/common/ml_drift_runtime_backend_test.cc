@@ -15,9 +15,12 @@ limitations under the License.
 
 #include "tensor/models/common/ml_drift_runtime_backend.h"
 
+#include <memory>
+
 #include <gtest/gtest.h>
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "tensor/examples/utils/tensor_mapping.h"
 #include "tensor/models/common/decoder_forward_pass.h"
 #include "tensor/models/common/tensor_api_decoder.h"
@@ -52,6 +55,35 @@ TEST(MlDriftRuntimeBackendTest, ReportsNativeSubblockCapabilities) {
   MlDriftRuntimeBackend<StubModelTraits> backend;
   EXPECT_TRUE(backend.SupportsNativeSubblockQuantization());
   EXPECT_FALSE(backend.SupportsNativeSubblockStackedExperts());
+}
+
+class DeviceMaskStubBackend final : public RuntimeBackend<StubConfig> {
+ public:
+  explicit DeviceMaskStubBackend(bool device_mask)
+      : device_mask_(device_mask) {}
+
+  absl::string_view Name() const override { return "stub"; }
+  bool SupportsDeviceMaskAndRope() const override { return device_mask_; }
+  absl::StatusOr<std::unique_ptr<ForwardPass>> Compile(
+      const StubConfig&, examples::TensorMapping&, int, int, bool) override {
+    return absl::UnimplementedError("stub");
+  }
+
+ private:
+  bool device_mask_;
+};
+
+TEST(MlDriftRuntimeBackendTest, ReportsMaskAndRopeOverrideContract) {
+  DeviceMaskStubBackend host_only(/*device_mask=*/false);
+  EXPECT_FALSE(host_only.SupportsHostMaskAndRopeOverride());
+
+  DeviceMaskStubBackend device_only(/*device_mask=*/true);
+  EXPECT_FALSE(device_only.SupportsHostMaskAndRopeOverride());
+
+  MlDriftRuntimeBackend<StubModelTraits> backend;
+  EXPECT_EQ(backend.SupportsDeviceMaskAndRope(),
+            internal::MlDriftSupportsDeviceMaskAndRope());
+  EXPECT_TRUE(backend.SupportsHostMaskAndRopeOverride());
 }
 
 }  // namespace

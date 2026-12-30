@@ -697,6 +697,7 @@ cc_test(
         "//tensor/examples/utils:tensor_mapping",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
     ],
 )
