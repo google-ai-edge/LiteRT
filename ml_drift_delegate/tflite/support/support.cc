@@ -297,8 +297,11 @@ bool IsNodeSupported(const TfLiteContext* absl_nonnull context,
       absl::bind_front(IsResize2DSupported, context, node, registration, error);
   auto reverse =
       absl::bind_front(IsReverseSupported, context, node, registration, error);
-  auto select =
-      absl::bind_front(IsSelectSupported, context, node, registration, error);
+  auto select = [context, node, registration,
+                 error](int supported_max_version) {
+    return IsSelectSupported(context, node, registration, supported_max_version,
+                             error);
+  };
   auto slice =
       absl::bind_front(IsSliceSupported, context, node, registration, error);
   auto softmax = [context, node, registration,
@@ -401,8 +404,8 @@ bool IsNodeSupported(const TfLiteContext* absl_nonnull context,
     case kTfLiteBuiltinRightShift:              return arith2(1);
     case kTfLiteBuiltinRound:                   return arith1(2);
     case kTfLiteBuiltinRsqrt:                   return arith1(2);
-    case kTfLiteBuiltinSelect:                  return select();
-    case kTfLiteBuiltinSelectV2:                return select();
+    case kTfLiteBuiltinSelect:                  return select(1);
+    case kTfLiteBuiltinSelectV2:                return select(2);
     case kTfLiteBuiltinSign:                    return arith1(2);
     case kTfLiteBuiltinSin:                     return arith1(2);
     case kTfLiteBuiltinSlice:                   return slice();

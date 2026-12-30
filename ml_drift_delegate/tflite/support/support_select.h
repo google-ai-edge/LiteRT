@@ -25,6 +25,7 @@ namespace litert::ml_drift::ir {
 bool IsSelectSupported(const TfLiteContext* absl_nonnull context,
                        const TfLiteNode* absl_nonnull node,
                        const TfLiteRegistration* absl_nonnull registration,
+                       int supported_max_version,
                        std::string* absl_nonnull error);
 
 }  // namespace litert::ml_drift::ir

@@ -5582,7 +5582,12 @@ class SelectV2OperationParser : public TFLiteOperationParser {
   absl::Status IsSupported(const TfLiteContext* context,
                            const TfLiteNode* tflite_node,
                            const TfLiteRegistration* registration) final {
-    ABSL_RETURN_IF_ERROR(CheckMaxSupportedOpVersion(registration, 1));
+    // Version 2 of SELECT_V2 adds uint32 values and nothing else. A model has
+    // one version for all of its SELECT_V2 ops, so ops of other types carry
+    // it as well.
+    const int max_version =
+        registration->builtin_code == kTfLiteBuiltinSelectV2 ? 2 : 1;
+    ABSL_RETURN_IF_ERROR(CheckMaxSupportedOpVersion(registration, max_version));
     ABSL_RETURN_IF_ERROR(CheckGpuDelegateCompatibility(
         tflite::GetOpSignature(context, tflite_node, registration)));
 
