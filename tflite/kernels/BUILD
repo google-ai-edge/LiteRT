@@ -1492,6 +1492,8 @@ cc_test(
         ":test_util",
         "//tflite:framework_stable",
         "//tflite/core:framework_stable",
+        "//tflite/core/c:c_api_types",
+        "//tflite/core/c:common",
         "//tflite/core/kernels:builtin_ops",
         "//tflite/schema:schema_fbs",
         "//tflite/types:half",
