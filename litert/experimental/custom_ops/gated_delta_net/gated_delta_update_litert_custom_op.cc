@@ -139,6 +139,67 @@ Expected<void> GatedDeltaUpdateCustomOpKernel::Run(
   const int D_k = q_dims[3];
   const int D_v = v_dims[3];
 
+  if (B <= 0 || H <= 0 || H_k <= 0 || N <= 0 || D_k <= 0 || D_v <= 0 ||
+      H % H_k != 0) {
+    return Unexpected(Status::kErrorInvalidArgument,
+                      "Invalid GatedDeltaUpdate geometry: dimensions must be "
+                      "positive and H must be a multiple of H_k");
+  }
+
+  // ComputeGatedDeltaUpdateRecurrent indexes every operand with strides
+  // derived from the scalars above, so each operand must hold exactly the
+  // number of elements those strides produce. The layouts are authoritative,
+  // so compare each one against its expected element count before locking.
+  const size_t expected_q =
+      static_cast<size_t>(B) * H_k * N * D_k;
+  const size_t expected_v =
+      static_cast<size_t>(B) * H * N * D_v;
+  const size_t expected_scalar = static_cast<size_t>(B) * H * N;
+  const size_t expected_rec =
+      static_cast<size_t>(B) * H * D_k * D_v;
+
+  LITERT_ASSIGN_OR_RETURN(auto k_type, inputs[1].TensorType());
+  LITERT_ASSIGN_OR_RETURN(auto beta_type, inputs[3].TensorType());
+  LITERT_ASSIGN_OR_RETURN(auto g_type, inputs[4].TensorType());
+  LITERT_ASSIGN_OR_RETURN(auto rec_type, inputs[5].TensorType());
+
+  size_t q_elems, k_elems, v_elems, beta_elems, g_elems, rec_elems;
+  LITERT_ASSIGN_OR_RETURN(q_elems, q_type.Layout().NumElements());
+  LITERT_ASSIGN_OR_RETURN(k_elems, k_type.Layout().NumElements());
+  LITERT_ASSIGN_OR_RETURN(v_elems, v_type.Layout().NumElements());
+  LITERT_ASSIGN_OR_RETURN(beta_elems, beta_type.Layout().NumElements());
+  LITERT_ASSIGN_OR_RETURN(g_elems, g_type.Layout().NumElements());
+  LITERT_ASSIGN_OR_RETURN(rec_elems, rec_type.Layout().NumElements());
+
+  if (q_elems != expected_q || k_elems != expected_q) {
+    return Unexpected(Status::kErrorInvalidArgument,
+                      "GatedDeltaUpdate: q_t and k_t must each hold "
+                          "B * H_k * N * D_k elements");
+  }
+  if (v_elems != expected_v) {
+    return Unexpected(Status::kErrorInvalidArgument,
+                      "GatedDeltaUpdate: v_t must hold B * H * N * D_v "
+                          "elements");
+  }
+  if (beta_elems != expected_scalar || g_elems != expected_scalar) {
+    return Unexpected(Status::kErrorInvalidArgument,
+                      "GatedDeltaUpdate: beta_t and g_t must each hold "
+                          "B * H * N elements");
+  }
+  if (rec_elems != expected_rec) {
+    return Unexpected(Status::kErrorInvalidArgument,
+                      "GatedDeltaUpdate: rec_state must hold "
+                          "B * H * D_k * D_v elements");
+  }
+  LITERT_ASSIGN_OR_RETURN(auto new_rec_type, outputs[1].TensorType());
+  size_t new_rec_elems;
+  LITERT_ASSIGN_OR_RETURN(new_rec_elems, new_rec_type.Layout().NumElements());
+  if (new_rec_elems != expected_rec) {
+    return Unexpected(Status::kErrorInvalidArgument,
+                      "GatedDeltaUpdate: new_rec must hold "
+                          "B * H * D_k * D_v elements");
+  }
+
   std::vector<int> valid_len_vec;
   const int* valid_len_ptr = nullptr;
   if (inputs.size() == 7) {
