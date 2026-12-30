@@ -123,6 +123,8 @@ bstorm_result bstorm_LiteRt_convert_datatype(LiteRtElementType litert_datatype,
     case kLiteRtElementTypeUInt8:
       datatype = bstorm_DataType_Uint8;
       break;
+    case kLiteRtElementTypeInt2:
+    case kLiteRtElementTypeInt4:
     case kLiteRtElementTypeInt8:
       datatype = bstorm_DataType_Int8;
       break;
