@@ -1213,7 +1213,7 @@ using TfLiteOps = std::tuple<
     graph::DivOperation, graph::AbsOperation, graph::ReluOperation,
     graph::Relu6Operation, graph::ReluN1To1Operation, graph::ZerosLikeOperation,
     graph::Relu0To1Operation, graph::LeakyReluOperation, graph::EluOperation,
-    graph::HardSwishOperation, graph::PReluOperation,
+    graph::ClampOperation, graph::HardSwishOperation, graph::PReluOperation,
     graph::L2NormalizationOperation, graph::SquareOperation,
     graph::RsqrtOperation, graph::PowOperation, graph::NegOperation,
     graph::PadOperation, graph::PadV2Operation, graph::SqrtOperation,

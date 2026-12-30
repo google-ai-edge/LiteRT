@@ -21,11 +21,14 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/statusor.h"  // from @com_google_absl
+#include "absl/types/source_location.h"  // from @com_google_absl
+#include "tensor/arithmetic.h"  // IWYU pragma: export
 #include "tensor/arithmetic_graph.h"
 #include "tensor/datatypes.h"
 #include "tensor/internal/graph.h"
 #include "tensor/internal/mixin.h"
 #include "tensor/internal/type_id.h"
+#include "tensor/tensor.h"
 #include "tflite/schema/mutable/schema_generated.h"
 #include "tflite/types/half.h"
 
@@ -37,6 +40,20 @@ template <>
 struct ApiType<tflite::half> : internal::StorageImpl<Type::kFP16, fp16_t> {};
 
 absl::StatusOr<::tflite::TensorType> ToTfLite(Type type);
+
+// Call without explicit template arguments on a single-tag tensor with
+// unquantized FP32 or FP16 input. For FP32, the exact ranges [-1, 1], [0, 1],
+// [0, 6] and [0, +infinity] use a single ReLU builtin. Other FP32 ranges and
+// all FP16 ranges use Maximum and Minimum with broadcast bounds and inherit
+// their shape and quantization behavior.
+Tensor<TfLiteMixinTag> Clamp(
+    Tensor<TfLiteMixinTag> input, float min, float max,
+    absl::SourceLocation loc = absl::SourceLocation::current());
+
+// A handle (including a setter result) has lost its backend tags. Require
+// the caller to restore the tensor type before calling Clamp.
+void Clamp(const TensorHandle&, float, float,
+           absl::SourceLocation = absl::SourceLocation::current()) = delete;
 
 namespace graph {
 
@@ -125,6 +142,15 @@ class OpMixin<ZerosLikeOperation, TfLiteMixinTag> : public TfLiteOperation {
 
 template <>
 class OpMixin<Relu0To1Operation, TfLiteMixinTag> : public TfLiteOperation {
+ public:
+  absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
+      const graph::Operation& op) const override;
+};
+
+// A Clamp built without the overload can only map to one ReLU builtin.
+// For FP16 these builtins require a delegate that supports them.
+template <>
+class OpMixin<ClampOperation, TfLiteMixinTag> : public TfLiteOperation {
  public:
   absl::StatusOr<TfLiteOpBuildInfo> ToTfLite(
       const graph::Operation& op) const override;

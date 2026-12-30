@@ -15,11 +15,13 @@ limitations under the License.
 
 #include "tensor/backends/tflite/tflite_flatbuffer_conversion.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <ios>
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -37,12 +39,18 @@ limitations under the License.
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
+// clang-format off
+// Define MaybeClamp before declaring the backend overload to exercise ADL.
+#include "tensor/models/common/transformer_blocks.h"
+// clang-format on
+
 #include "tensor/arithmetic.h"
 #include "tensor/backends/testing/numerical_test_bridge.h"
 #include "tensor/backends/testing/numerical_test_suite.h"
 #include "tensor/backends/tflite/arithmetic_tflite.h"
 #include "tensor/buffer.h"
 #include "tensor/datatypes.h"
+#include "tensor/examples/ops/transformer/transformer_ops.h"
 #include "tensor/internal/graph.h"
 #include "tensor/internal/graph_traversal.h"
 #include "tensor/internal/matchers.h"
@@ -3885,6 +3893,325 @@ TEST(SerializationTest, TensorsShareBufferAcrossSignatures) {
 
   // Verify that they share the same data pointer!
   EXPECT_EQ(t1->data.raw, t2->data.raw);
+}
+
+template <typename T>
+absl::StatusOr<std::vector<T>> RunClampGraph(TensorTf input, TensorTf output,
+                                             const std::vector<T>& data) {
+  auto bridge = TfLiteTraits::CreateBridge();
+  LRT_TENSOR_RETURN_IF_ERROR(bridge->Initialize());
+  LRT_TENSOR_RETURN_IF_ERROR(bridge->BuildGraph({input}, {output}));
+  LRT_TENSOR_RETURN_IF_ERROR(bridge->SetInput(input, AsBytes(data)));
+  LRT_TENSOR_RETURN_IF_ERROR(bridge->Execute());
+  std::vector<T> result(data.size());
+  LRT_TENSOR_RETURN_IF_ERROR(bridge->GetOutput(output, AsBytes(result)));
+  return result;
+}
+
+void ExpectClampOps(TensorHandle output,
+                    const std::vector<tflite::BuiltinOperator>& expected) {
+  std::vector<char> bytes;
+  ASSERT_THAT(Save({output}, bytes), IsOk());
+  const auto* model = tflite::GetModel(bytes.data());
+  ASSERT_THAT(model->subgraphs(), Pointee(SizeIs(1)));
+  ASSERT_NE(model->operator_codes(), nullptr);
+  const auto* sg = model->subgraphs()->Get(0);
+  ASSERT_THAT(sg->inputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(sg->outputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(sg->operators(), Pointee(SizeIs(expected.size())));
+  int lhs = sg->inputs()->Get(0);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const auto* op = sg->operators()->Get(i);
+    ASSERT_LT(op->opcode_index(), model->operator_codes()->size());
+    EXPECT_EQ(model->operator_codes()->Get(op->opcode_index())->builtin_code(),
+              expected[i]);
+    if (expected.size() == 1) {
+      EXPECT_EQ(op->builtin_options_type(), tflite::BuiltinOptions_NONE);
+      ASSERT_THAT(op->inputs(), Pointee(SizeIs(1)));
+    } else {
+      ASSERT_THAT(op->inputs(), Pointee(SizeIs(2)));
+    }
+    EXPECT_EQ(op->inputs()->Get(0), lhs);
+    ASSERT_THAT(op->outputs(), Pointee(SizeIs(1)));
+    lhs = op->outputs()->Get(0);
+  }
+  EXPECT_EQ(lhs, sg->outputs()->Get(0));
+}
+
+TEST(SerializationTest, ClampSpecialRanges) {
+  struct Case {
+    float min;
+    float max;
+    tflite::BuiltinOperator code;
+    std::vector<float> expected;
+  };
+  const Case cases[] = {
+      {-1, 1, tflite::BuiltinOperator_RELU_N1_TO_1, {-1, 0, 0.5f, 1}},
+      {0, 1, tflite::BuiltinOperator_RELU_0_TO_1, {0, 0, 0.5f, 1}},
+      {0, 6, tflite::BuiltinOperator_RELU6, {0, 0, 0.5f, 6}},
+      {0,
+       std::numeric_limits<float>::infinity(),
+       tflite::BuiltinOperator_RELU,
+       {0, 0, 0.5f, 7}},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(tc.code);
+    TensorTf input({.type = Type::kFP32, .shape = {4}});
+    auto output = Clamp(input, tc.min, tc.max);
+    ExpectClampOps(output, {tc.code});
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        auto actual, RunClampGraph<float>(input, output, {-2, 0, 0.5f, 7}));
+    EXPECT_EQ(actual, tc.expected);
+
+    TensorTf half({.type = Type::kFP16, .shape = {4}});
+    // The explicit template call here exercises a retained FP16 Clamp node.
+    ExpectClampOps(Clamp<TfLiteMixinTag>(half, tc.min, tc.max), {tc.code});
+    auto expanded = Clamp(half, tc.min, tc.max);
+    ExpectClampOps(expanded, {tflite::BuiltinOperator_MAXIMUM,
+                              tflite::BuiltinOperator_MINIMUM});
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        auto half_actual,
+        RunClampGraph<fp16_t>(half, expanded, {-2.0f, 0.0f, 0.5f, 7.0f}));
+    EXPECT_THAT(half_actual, ElementsAreArray(tc.expected));
+  }
+}
+
+template <typename T>
+void CheckGeneralClamp(Type type, tflite::TensorType saved_type) {
+  TensorTf input({.type = type, .shape = {2, 2}});
+  auto output = Clamp(input, -1.5f, 2.25f);
+  ASSERT_THAT(output.GetStatus(), IsOk());
+  EXPECT_EQ(output.GetShape(), input.GetShape());
+  std::vector<char> bytes;
+  ASSERT_THAT(Save({output}, bytes), IsOk());
+  ASSERT_NE(tflite::FlatBufferModel::VerifyAndBuildFromBuffer(bytes.data(),
+                                                              bytes.size()),
+            nullptr);
+  const auto* model = tflite::GetModel(bytes.data());
+  ASSERT_THAT(model->subgraphs(), Pointee(SizeIs(1)));
+  ASSERT_NE(model->operator_codes(), nullptr);
+  ASSERT_NE(model->buffers(), nullptr);
+  const auto* sg = model->subgraphs()->Get(0);
+  ASSERT_NE(sg->tensors(), nullptr);
+  ASSERT_THAT(sg->inputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(sg->outputs(), Pointee(SizeIs(1)));
+  ASSERT_THAT(sg->operators(), Pointee(SizeIs(2)));
+  int lhs = sg->inputs()->Get(0);
+  for (int i = 0; i < 2; ++i) {
+    const auto* op = sg->operators()->Get(i);
+    ASSERT_LT(op->opcode_index(), model->operator_codes()->size());
+    EXPECT_EQ(model->operator_codes()->Get(op->opcode_index())->builtin_code(),
+              i == 0 ? tflite::BuiltinOperator_MAXIMUM
+                     : tflite::BuiltinOperator_MINIMUM);
+    ASSERT_THAT(op->inputs(), Pointee(SizeIs(2)));
+    EXPECT_EQ(op->inputs()->Get(0), lhs);
+    const auto* bound = sg->tensors()->Get(op->inputs()->Get(1));
+    EXPECT_THAT(bound->shape(), Pointee(ElementsAre(1, 1)));
+    EXPECT_EQ(bound->type(), saved_type);
+    ASSERT_LT(bound->buffer(), model->buffers()->size());
+    const auto* buffer = model->buffers()->Get(bound->buffer());
+    ASSERT_NE(buffer->offset(), 0);
+    ASSERT_EQ(buffer->size(), sizeof(T));
+    ASSERT_LE(buffer->offset(), bytes.size());
+    ASSERT_LE(sizeof(T), bytes.size() - buffer->offset());
+    const T value = i == 0 ? -1.5f : 2.25f;
+    EXPECT_EQ(std::memcmp(bytes.data() + buffer->offset(), &value, sizeof(T)),
+              0);
+    ASSERT_THAT(op->outputs(), Pointee(SizeIs(1)));
+    lhs = op->outputs()->Get(0);
+    EXPECT_EQ(sg->tensors()->Get(lhs)->type(), saved_type);
+    EXPECT_THAT(sg->tensors()->Get(lhs)->shape(), Pointee(ElementsAre(2, 2)));
+  }
+  EXPECT_EQ(lhs, sg->outputs()->Get(0));
+
+  TensorTf lo({.type = type, .shape = {1, 1}, .buffer = -1.5f});
+  TensorTf hi({.type = type, .shape = {1, 1}, .buffer = 2.25f});
+  const std::vector<T> data{-3.0f, -0.0f, 2.0f, 3.0f};
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto actual,
+                                  RunClampGraph(input, output, data));
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+      auto reference,
+      RunClampGraph(input, Minimum(Maximum(input, lo), hi), data));
+  EXPECT_EQ(AsBytes(actual), AsBytes(reference));
+  EXPECT_THAT(actual, ElementsAre(-1.5f, -0.0f, 2.0f, 2.25f));
+}
+
+TEST(SerializationTest, ClampGeneralRange) {
+  CheckGeneralClamp<float>(Type::kFP32, tflite::TensorType_FLOAT32);
+}
+
+TEST(SerializationTest, ClampFp16Numerics) {
+  CheckGeneralClamp<fp16_t>(Type::kFP16, tflite::TensorType_FLOAT16);
+}
+
+void CheckRankFourClamp(Type type, float min, float max) {
+  TensorTf input({.type = type, .shape = {1, 2, 3, 4}});
+  TensorTf lo({.type = type, .shape = {1, 1, 1, 1}, .buffer = min});
+  TensorTf hi({.type = type, .shape = {1, 1, 1, 1}, .buffer = max});
+  std::vector<char> actual, expected;
+  ASSERT_THAT(Save({Clamp(input, min, max)}, actual), IsOk());
+  ASSERT_THAT(Save({Minimum(Maximum(input, lo), hi)}, expected), IsOk());
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(SerializationTest, ClampRankFourFp16Relu6Range) {
+  CheckRankFourClamp(Type::kFP16, 0, 6);
+}
+
+TEST(SerializationTest, ClampRankFourFp32GeneralRange) {
+  CheckRankFourClamp(Type::kFP32, -1.5f, 2.25f);
+}
+
+TEST(SerializationTest, ClampRejectsQuantization) {
+  for (Type type : {Type::kFP32, Type::kI8}) {
+    TensorTf input({.type = type, .shape = {2}});
+    input.SetQuantization(std::make_shared<PerChannelAffineQuantization>(
+        std::vector<float>{0.5f}, std::vector<int64_t>{0}, 0));
+    for (auto output :
+         {Clamp(input, 0, 6), Clamp<TfLiteMixinTag>(input, -2, 2)}) {
+      ASSERT_THAT(output.GetStatus(), IsOk());
+      std::vector<char> bytes;
+      const auto status = Save({output}, bytes);
+      EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+      EXPECT_THAT(status.message(), HasSubstr("quantization parameters"));
+    }
+  }
+}
+
+TEST(SerializationTest, GatedMlpWithQuantizedFloatClampInput) {
+  TensorTf input({.type = Type::kFP32, .shape = {1, 1, 1}});
+  input.SetQuantization(std::make_shared<PerChannelAffineQuantization>(
+      std::vector<float>{0.5f}, std::vector<int64_t>{0}, 0));
+  TensorTf w({.type = Type::kFP32, .shape = {1, 1}, .buffer = 1.0f});
+  models::common::GatedMlpClamps clamps;
+  clamps.gate_up_input = models::common::ActivationClampRange{-2, 2};
+  auto output =
+      models::common::GatedMlp(input, w, w, w, FFNActivation::kSwish, clamps);
+  ASSERT_THAT(output.GetStatus(), IsOk());
+  std::vector<char> bytes;
+  ASSERT_THAT(Save({output}, bytes), IsOk());
+  const auto* model = tflite::GetModel(bytes.data());
+  ASSERT_THAT(model->subgraphs(), Pointee(SizeIs(1)));
+  ASSERT_NE(model->operator_codes(), nullptr);
+  const auto* ops = model->subgraphs()->Get(0)->operators();
+  ASSERT_NE(ops, nullptr);
+  ASSERT_GE(ops->size(), 2);
+  for (int i = 0; i < 2; ++i) {
+    const auto index = ops->Get(i)->opcode_index();
+    ASSERT_LT(index, model->operator_codes()->size());
+    EXPECT_EQ(model->operator_codes()->Get(index)->builtin_code(),
+              i == 0 ? tflite::BuiltinOperator_MAXIMUM
+                     : tflite::BuiltinOperator_MINIMUM);
+  }
+}
+
+TEST(SerializationTest, ClampLateRegistration) {
+  Tensor<> input({.type = Type::kFP32, .shape = {2}});
+  auto output = Clamp(input, 0, 6);
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto op, GetProducer(output.GetRaw()));
+  ASSERT_NE(op, nullptr);
+  ASSERT_EQ(op->GetExtension<graph::TfLiteOperation>(), nullptr);
+  TfLiteMixinRegistrar().Register(op);
+  ASSERT_NE(op->GetExtension<graph::TfLiteOperation>(), nullptr);
+  ExpectClampOps(output, {tflite::BuiltinOperator_RELU6});
+}
+
+TEST(SerializationTest, MaybeClampUsesTfLiteOverloadAndCallerLocation) {
+  TensorTf input({.type = Type::kFP32, .shape = {}});
+  const models::common::ActivationClampRange range{-1.5f, 2.25f};
+  const int line = __LINE__ + 1;
+  auto output = models::common::MaybeClamp(input, range);
+  ExpectClampOps(output, {tflite::BuiltinOperator_MAXIMUM,
+                          tflite::BuiltinOperator_MINIMUM});
+
+  auto tensor = output.GetRaw();
+  for (int i = 0; i < 2; ++i) {
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(auto op, GetProducer(tensor));
+    ASSERT_NE(op, nullptr);
+    ASSERT_THAT(op->inputs, SizeIs(2));
+    for (const auto& t : {tensor, op->inputs[1]}) {
+      ASSERT_THAT(TensorTf(t).GetStatus(), IsOk());
+      EXPECT_TRUE(TensorTf(t).GetShape().empty());
+      EXPECT_EQ(graph::GetLocation(t).line(), line);
+      EXPECT_THAT(graph::GetLocation(t).file_name(), StrEq(__FILE__));
+    }
+    tensor = op->inputs[0];
+  }
+}
+
+TEST(SerializationTest, MaybeClampMultipleTagsReportsRequiredTypeAndRange) {
+  struct SecondTag {};
+  Tensor<TfLiteMixinTag, SecondTag> input({.type = Type::kFP32, .shape = {2}});
+  auto output = models::common::MaybeClamp(
+      input, models::common::ActivationClampRange{-1.5f, 2.25f});
+  std::vector<char> bytes;
+  const auto status = Save({output}, bytes);
+  EXPECT_EQ(status.code(), absl::StatusCode::kUnimplemented);
+  EXPECT_THAT(status.message(), HasSubstr("[-1.5, 2.25]"));
+  EXPECT_THAT(status.message(), HasSubstr("Tensor<TfLiteMixinTag>"));
+}
+
+TEST(SerializationTest, ClampUsesExactBounds) {
+  TensorTf input({.type = Type::kFP32, .shape = {2}});
+  const int line = __LINE__ + 1;
+  auto special = Clamp(input, -0.0f, 6);
+  EXPECT_EQ(graph::GetLocation(special.GetRaw()).line(), line);
+  ExpectClampOps(special, {tflite::BuiltinOperator_RELU6});
+
+  for (float max : {std::nextafter(6.0f, 7.0f), 0.0f}) {
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(
+        auto actual,
+        RunClampGraph<float>(input, Clamp(input, 0, max), {-1, 7}));
+    EXPECT_THAT(actual, ElementsAre(0, max));
+  }
+}
+
+TEST(SerializationTest, ClampRejectsNanAndPropagatesInputError) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  TensorTf input({.type = Type::kFP32, .shape = {2}});
+  for (auto output : {Clamp(input, nan, 6), Clamp(input, 0, nan)}) {
+    const auto status = output.GetStatus();
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), HasSubstr("Clamp requires min <= max"));
+  }
+  const auto error = absl::NotFoundError("missing input");
+  TensorTf invalid(error);
+  EXPECT_EQ(Clamp(invalid, 2, 1).GetStatus(), error);
+}
+
+TEST(SerializationTest, GeneralClampRequiresTfLiteOverload) {
+  TensorTf input({.type = Type::kFP32, .shape = {4}});
+  // Explicit template arguments bypass the backend overload.
+  TensorTf output = Clamp<TfLiteMixinTag>(input, -1.5f, 2.25f);
+  ASSERT_THAT(output.GetStatus(), IsOk());
+  std::vector<char> bytes;
+  const auto status = Save({output}, bytes);
+  EXPECT_EQ(status.code(), absl::StatusCode::kUnimplemented);
+  EXPECT_THAT(status.message(), HasSubstr("[-1.5, 2.25]"));
+  EXPECT_THAT(status.message(),
+              HasSubstr("tensor/backends/tflite/arithmetic_tflite.h"));
+  EXPECT_THAT(status.message(), HasSubstr("Clamp(x, min, max)"));
+  EXPECT_THAT(status.message(), HasSubstr("Tensor<TfLiteMixinTag>"));
+  EXPECT_THAT(status.message(),
+              HasSubstr("without explicit template arguments"));
+}
+
+TEST(SerializationTest, ClampRejectsInvalidBoundsAndIntegerInput) {
+  TensorTf input({.type = Type::kFP32, .shape = {4}});
+  const auto status = Clamp(input, 2, 1).GetStatus();
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(status.message(), HasSubstr("Clamp requires min <= max"));
+
+  TensorTf integer({.type = Type::kI32, .shape = {4}});
+  std::vector<char> bytes;
+  for (float min : {-1.0f, -1.5f}) {
+    TensorTf output = Clamp(integer, min, 1);
+    ASSERT_THAT(output.GetStatus(), IsOk());
+    const auto save_status = Save({output}, bytes);
+    EXPECT_EQ(save_status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(save_status.message(),
+                HasSubstr("Clamp requires FP32 or FP16"));
+  }
 }
 
 TEST(SerializationTest, IdentityPreservesQuantization) {
