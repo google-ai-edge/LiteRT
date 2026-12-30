@@ -675,6 +675,36 @@ ThrStatus thrInvocationContextDetachBuffer(ThrInvocationContext* icontext,
                                            ThrEdgeId edge_id,
                                            ThrBufferHandle handle);
 
+// Sets a dynamic dimension size of a graph input edge.
+//
+// This operation persists across dynamic shape resolutions.
+//
+// This operation will fail if:
+//  - The edge is not a graph input.
+//  - The edge's dimension is not dynamic.
+ThrStatus thrInvocationContextSetDynamicDimensionSize(
+    ThrInvocationContext* icontext, ThrEdgeId edge_id, int dimension,
+    int64_t size);
+
+// Resolves all dynamic shapes expressed by the underlying graph.
+//
+// If any dynamic dimension sizes have been set since the prior invocation,
+// this operation must be performed.
+//
+// This operation will fail if:
+//  - All dynamic graph input edge dimensions must be set.
+ThrStatus thrInvocationContextResolveDynamicShapes(
+    ThrInvocationContext* icontext);
+
+// Returns the size of a resolved dynamic dimension.
+//
+// This operation will fail if:
+//  - The edge's dimension is not dynamic.
+//  - The edge's dimension has not been resolved.
+ThrStatus thrInvocationContextGetDynamicDimensionSize(
+    ThrInvocationContext* icontext, ThrEdgeId edge_id, int dimension,
+    int64_t* size);
+
 // Let THR Proxy Scheduler prepare resources for execution.
 // At this moment, all the required buffers must be attached. All the used
 // SchedulingQuantum must be assigned.
@@ -695,31 +725,29 @@ ThrStatus thrInvocationContextPrepareForInvoke(ThrInvocationContext* icontext,
 ThrStatus thrInvocationContextPrepareForInvoke2(ThrInvocationContext* icontext,
                                                 ThrFenceType output_fence_type);
 
-// Expects the user has already attached the required arguments.
+// Triggers asynchronous execution of the invocation context's graph.
 //
-// Can be called again to re-invoke the executor. Most executors require that
-// the previous invocation has completed, but an implementation may relax this
-// constraint if able.
+// This operation will fail if:
+//  - There exists an edge without an attached buffer.
+//  - There exists an edge with an unresolved dynamic shape.
 ThrStatus thrInvocationContextInvokeOnce(ThrInvocationContext* icontext);
 
-// Waits for the ThrInvocationContext to complete execution. Returns immediately
-// if the ThrInvocationContext is not currently executing.
+// Blocks until all scheduled executions of the invocation context's graph have
+// completed.
 //
-// Note: `thrInvocationContextWait` can be called multiple times concurrently or
-// sequentially.
-// Note: When an output sync fence is not in use, users must call
-// thrInvocationContextWait after thrInvocationContextInvokeOnce.
-
+// If no executions have been scheduled, this operation is a nop.
+//
+// This operation is thread-safe with respect to `thrInvocationContextCancel`.
 ThrStatus thrInvocationContextWait(ThrInvocationContext* icontext);
 
-// Cancels the invocation of the ThrInvocationContext.
+// Cancels all scheduled executions of the invocation context's graph.
 //
-// Note: Even `thrInvocationContextCancel` is called, `thrInvocationContextWait`
-// must be called for the proper cleanup.
-// Note: It will be no-op if the underlying environment does not support
-// cancellation is not supported.
-// Note: It will be no-op if the requests are already completed.
-
+// This operation is best-effort, and thus does not guarantee that scheduled
+// executions will not complete.
+//
+// If no executions have been scheduled, this operation is a nop.
+//
+// This operation is thread-safe with respect to `thrInvocationContextWait`.
 ThrStatus thrInvocationContextCancel(ThrInvocationContext* icontext);
 
 // Attaches the given sync fence to the graph input edge. The graph execution

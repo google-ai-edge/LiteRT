@@ -102,6 +102,13 @@ struct ThrFunctions {
   decltype(&thrInvocationContextDetachBuffer)
       thr_invocation_context_detach_buffer = nullptr;
 
+  decltype(&thrInvocationContextSetDynamicDimensionSize)
+      thr_invocation_context_set_dynamic_dimension_size = nullptr;
+  decltype(&thrInvocationContextResolveDynamicShapes)
+      thr_invocation_context_resolve_dynamic_shapes = nullptr;
+  decltype(&thrInvocationContextGetDynamicDimensionSize)
+      thr_invocation_context_get_dynamic_dimension_size = nullptr;
+
   decltype(&thrInvocationContextPrepareForInvoke)
       thr_invocation_context_prepare_for_invoke = nullptr;
   decltype(&thrInvocationContextPrepareForInvoke2)
@@ -304,6 +311,15 @@ ThrStatus LoadSouthBoundSyms() {
                   thrInvocationContextAttachBuffer);
   THR_RESOLVE_SYM(gSouthBoundFns->thr_invocation_context_detach_buffer,
                   thrInvocationContextDetachBuffer);
+
+  THR_RESOLVE_SYM(
+      gSouthBoundFns->thr_invocation_context_set_dynamic_dimension_size,
+      thrInvocationContextSetDynamicDimensionSize);
+  THR_RESOLVE_SYM(gSouthBoundFns->thr_invocation_context_resolve_dynamic_shapes,
+                  thrInvocationContextResolveDynamicShapes);
+  THR_RESOLVE_SYM(
+      gSouthBoundFns->thr_invocation_context_get_dynamic_dimension_size,
+      thrInvocationContextGetDynamicDimensionSize);
 
   THR_RESOLVE_SYM(gSouthBoundFns->thr_invocation_context_prepare_for_invoke,
                   thrInvocationContextPrepareForInvoke);
@@ -590,6 +606,26 @@ ThrStatus thrInvocationContextDetachBuffer(ThrInvocationContext* icontext,
                                            ThrBufferHandle handle) {
   return THR_CALL_DYN_FN(thr_invocation_context_detach_buffer, icontext,
                          context, edge_id, handle);
+}
+
+ThrStatus thrInvocationContextSetDynamicDimensionSize(
+    ThrInvocationContext* icontext, ThrEdgeId edge_id, int dimension,
+    int64_t size) {
+  return THR_CALL_DYN_FN(thr_invocation_context_set_dynamic_dimension_size,
+                         icontext, edge_id, dimension, size);
+}
+
+ThrStatus thrInvocationContextResolveDynamicShapes(
+    ThrInvocationContext* icontext) {
+  return THR_CALL_DYN_FN(thr_invocation_context_resolve_dynamic_shapes,
+                         icontext);
+}
+
+ThrStatus thrInvocationContextGetDynamicDimensionSize(
+    ThrInvocationContext* icontext, ThrEdgeId edge_id, int dimension,
+    int64_t* size) {
+  return THR_CALL_DYN_FN(thr_invocation_context_get_dynamic_dimension_size,
+                         icontext, edge_id, dimension, size);
 }
 
 ThrStatus thrInvocationContextPrepareForInvoke(ThrInvocationContext* icontext,
