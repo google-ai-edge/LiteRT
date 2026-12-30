@@ -333,12 +333,17 @@ def constant_array(tensor: ir.Tensor) -> np.ndarray:
       type and shape.
     UnsupportedDTypeError: If the element type is not supported.
   """
-  data = tensor.weights_bytes
-  if not tensor.is_constant or data is None:
+  if not tensor.is_constant:
     raise ValueError(f"Tensor {describe_tensor(tensor)} is not a constant.")
   shape = tensor.shape
   if shape is None:
     raise ValueError(f"Constant {describe_tensor(tensor)} is unranked.")
+  data = tensor.weights_bytes
+  if data is None:
+    if 0 in shape:
+      data = b""
+    else:
+      raise ValueError(f"Tensor {describe_tensor(tensor)} is not a constant.")
   try:
     return parse_constant_buffer(data, tensor.element_type, shape)
   except ValueError as error:

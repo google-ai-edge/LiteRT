@@ -1671,6 +1671,39 @@ def _add_rms_norm_decomposition(
   return decomp
 
 
+def _strip_leading_ones(shape: tuple[int, ...]) -> tuple[int, ...]:
+  """Drops leading unit dimensions from `shape`."""
+  idx = 0
+  while idx < len(shape) and shape[idx] == 1:
+    idx += 1
+  return shape[idx:]
+
+
+def _unwrap_leading_unit_reshapes(tensor: ir.Tensor) -> ir.Tensor:
+  """Follows `RESHAPE` ops that only insert or drop leading unit dimensions."""
+  cur = tensor
+  while (
+      (def_op := cur.defining_op) is not None
+      and def_op.code == OpCode.RESHAPE
+      and def_op.inputs
+      and len(def_op.outputs) == 1
+      and _no_fused_activation(def_op)
+      and _is_static(cur)
+      and cur.quantization is None
+  ):
+    src = def_op.inputs[0]
+    if (
+        not _is_static(src)
+        or src.quantization is not None
+        or src.element_type != cur.element_type
+        or _strip_leading_ones(ir_utils.shape(src))
+        != _strip_leading_ones(ir_utils.shape(cur))
+    ):
+      break
+    cur = src
+  return cur
+
+
 def _peel_trailing_unit_reshape(
     tensor: ir.Tensor,
     consumer: ir.Op,
@@ -1893,15 +1926,19 @@ def _try_rewrite_rms_norm(
   ):
     return False
   x_shape = ir_utils.shape(x)
+  norm_shape = ir_utils.shape(norm_out)
   if (
       not x_shape
+      or not norm_shape
       or any(dim <= 0 for dim in x_shape)
-      or ir_utils.shape(norm_out) != x_shape
+      or any(dim <= 0 for dim in norm_shape)
+      or len(x_shape) > len(norm_shape)
+      or norm_shape != (1,) * (len(norm_shape) - len(x_shape)) + x_shape
   ):
     return False
 
-  var_shape = (*x_shape[:-1], 1)
-  reduced_shape = x_shape[:-1]
+  var_shape = (*norm_shape[:-1], 1)
+  reduced_shape = norm_shape[:-1]
   if ir_utils.shape(inv_for_mul) != var_shape:
     return False
   rsqrt_shape = reduced_shape if post_rsqrt_reshape is not None else var_shape
@@ -1968,7 +2005,7 @@ def _try_rewrite_rms_norm(
       var_pos,
       stat_shape,
       reduced_shape,
-      x_shape[-1],
+      norm_shape[-1],
       not has_reshape,
       x.element_type,
   )
@@ -1983,7 +2020,7 @@ def _try_rewrite_rms_norm(
   ):
     return False
   axes = [int(a) for a in ir_utils.constant_array(axes_tensor).reshape(-1)]
-  if len(axes) != 1 or axes[0] not in (-1, len(x_shape) - 1):
+  if len(axes) != 1 or axes[0] not in (-1, len(norm_shape) - 1):
     return False
 
   sq_op = sq.defining_op
@@ -1996,21 +2033,37 @@ def _try_rewrite_rms_norm(
       or not _is_static(sq)
       or sq.quantization is not None
       or sq.element_type != x.element_type
-      or ir_utils.shape(sq) != x_shape
+      or ir_utils.shape(sq) != norm_shape
   ):
     return False
+  x_base = _unwrap_leading_unit_reshapes(x)
   is_mul_sq = (
-      sq_op.code == OpCode.MUL and sq_op.inputs[0] == x and sq_op.inputs[1] == x
+      sq_op.code == OpCode.MUL
+      and _unwrap_leading_unit_reshapes(sq_op.inputs[0]) == x_base
+      and _unwrap_leading_unit_reshapes(sq_op.inputs[1]) == x_base
   )
   is_pow_sq = (
       sq_op.code == OpCode.POW
-      and sq_op.inputs[0] == x
+      and _unwrap_leading_unit_reshapes(sq_op.inputs[0]) == x_base
       and sq_op.inputs[1].is_constant
       and sq_op.inputs[1].element_type in ir_utils.FLOAT_TYPES
       and bool(np.all(ir_utils.constant_array(sq_op.inputs[1]) == 2))
   )
   if not (is_mul_sq or is_pow_sq):
     return False
+  if x_shape == norm_shape:
+    rms_input = x
+  else:
+    rms_input = next(
+        (
+            inp
+            for inp in sq_op.inputs[: (2 if is_mul_sq else 1)]
+            if _is_static(inp) and ir_utils.shape(inp) == norm_shape
+        ),
+        None,
+    )
+    if rms_input is None:
+      return False
 
   chain = [
       candidate
@@ -2053,19 +2106,19 @@ def _try_rewrite_rms_norm(
           and cand_out.quantization is None
           and cand_scale.element_type == x.element_type
           and cand_out.element_type == x.element_type
-          and ir_utils.shape(cand_out) == x_shape
+          and ir_utils.shape(cand_out) == norm_shape
       ):
         s_shape = ir_utils.shape(cand_scale)
         if (
-            1 <= len(s_shape) <= len(x_shape)
-            and s_shape[-1] == x_shape[-1]
+            1 <= len(s_shape) <= len(norm_shape)
+            and s_shape[-1] == norm_shape[-1]
             and all(dim == 1 for dim in s_shape[:-1])
         ):
           scale_mul_op = cand_op
           scale_tensor = cand_scale
           final_out = cand_out
 
-  channels = x_shape[-1]
+  channels = norm_shape[-1]
   if scale_tensor is None:
     np_dtype = dtypes.numpy_dtype(x.element_type)
     scale_tensor = ir_utils.add_constant(
@@ -2094,11 +2147,11 @@ def _try_rewrite_rms_norm(
     subgraph.remove_op(norm_mul_op)
 
   decomp = _add_rms_norm_decomposition(
-      model, x_shape, ir_utils.shape(scale_tensor), x.element_type, eps
+      model, norm_shape, ir_utils.shape(scale_tensor), x.element_type, eps
   )
   subgraph.add_op(
       OpCode.STABLEHLO_COMPOSITE,
-      [x, scale_tensor],
+      [rms_input, scale_tensor],
       [final_out],
       index=cursor,
       builtin_options=_rms_norm_options(eps, decomp.index),
