@@ -39,6 +39,10 @@ class LiteRtDispatchDeviceContextT {
   litert::Expected<LiteRtTensorBufferHandle> RegisterTensorBuffer(
       LiteRtTensorBuffer tensor_buffer);
 
+  LiteRtTensorBufferHandle RegisterEnnBuffer(EnnBufferPtr enn_buffer) {
+    return tensor_buffer_registry_.Register(enn_buffer);
+  }
+
   litert::Expected<void> UnregisterTensorBuffer(
       LiteRtTensorBufferHandle tensor_buffer_handle) {
     return tensor_buffer_registry_.Unregister(tensor_buffer_handle);

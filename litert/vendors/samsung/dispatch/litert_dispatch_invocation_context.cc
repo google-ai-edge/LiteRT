@@ -19,10 +19,13 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <fstream>
 #include <memory>
 
+#include "absl/strings/str_format.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_model.h"
@@ -33,6 +36,7 @@
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_ranked_tensor_type.h"
 #include "litert/vendors/c/litert_dispatch.h"
+#include "litert/vendors/samsung/dispatch/enn_type.h"
 #include "litert/vendors/samsung/dispatch/litert_dispatch_device_context.h"
 #include "litert/vendors/samsung/dispatch/litert_weight_binary_manager.h"
 #include "litert/vendors/samsung/schema/litert_samsung_header_generated.h"
@@ -371,7 +375,7 @@ LiteRtDispatchInvocationContextT::Create(
   }
 
   // Release ownership since we're successfully creating the context
-  model_guard.release();
+  delete model_guard.release();
 
   auto context = LiteRtDispatchInvocationContextT::UniquePtr(
       new LiteRtDispatchInvocationContextT(enn_manager, device_context,
@@ -389,17 +393,20 @@ LiteRtDispatchInvocationContextT::Create(
 }
 
 LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
-  // If committed, uncommit and unset buffers
+  // If committed, uncommit and unset buffers. If partially attached, unset
+  // buffers before closing the model so ENN does not unload with active
+  // buffers.
   if (commit_state_ == CommitState::kCommitted) {
     enn_manager_->Api().EnnBufferUncommit(model_id_);
+    enn_manager_->Api().EnnUnsetBuffers(model_id_);
+  } else if (commit_state_ == CommitState::kPartialAttach) {
     enn_manager_->Api().EnnUnsetBuffers(model_id_);
   }
 
   // Release weight buffers from global weight manager
-  auto& weight_mgr =
-      litert::samsung::WeightBinaryManager::GetInstance(enn_manager_);
   for (const auto& sig : weight_signatures_) {
-    weight_mgr.Release(sig);
+    litert::samsung::WeightBinaryManager::GetInstance(enn_manager_)
+        .Release(sig);
   }
 
   enn_manager_->Api().EnnCloseModel(model_id_);
@@ -407,9 +414,25 @@ LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
 
 litert::Expected<void>
 LiteRtDispatchInvocationContextT::TransitionToCommitted() {
-  if (enn_manager_->Api().EnnBufferCommit(model_id_) != ENN_RET_SUCCESS) {
-    return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                         "Fail to commit buffer");
+  const EnnReturn ret = enn_manager_->Api().EnnBufferCommit(model_id_);
+  if (ret != ENN_RET_SUCCESS) {
+    const EnnReturn unset_ret = enn_manager_->Api().EnnUnsetBuffers(model_id_);
+    if (unset_ret == ENN_RET_SUCCESS) {
+      std::fill(inputs_buf_.begin(), inputs_buf_.end(), nullptr);
+      std::fill(outputs_buf_.begin(), outputs_buf_.end(), nullptr);
+      attached_input_count_.store(0, std::memory_order_relaxed);
+      attached_output_count_.store(0, std::memory_order_relaxed);
+      commit_state_ = CommitState::kUncommitted;
+    } else {
+      LITERT_LOG(LITERT_WARNING,
+                 "Fail to unset buffers after commit failure (EnnReturn: %d)",
+                 static_cast<int>(unset_ret));
+      commit_state_ = CommitState::kPartialAttach;
+    }
+    return litert::Error(
+        kLiteRtStatusErrorRuntimeFailure,
+        absl::StrFormat("Fail to commit buffer (EnnReturn: %d)",
+                        static_cast<int>(ret)));
   }
   commit_state_ = CommitState::kCommitted;
   return {};
@@ -428,15 +451,9 @@ LiteRtDispatchInvocationContextT::TransitionToUncommitted() {
 litert::Expected<void>
 LiteRtDispatchInvocationContextT::UpdateStateAfterAttach() {
   if (AreAllBuffersAttached()) {
-    // Perform actual commit
-    if (enn_manager_->Api().EnnBufferCommit(model_id_) != ENN_RET_SUCCESS) {
-      return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                           "Fail to commit buffer");
-    }
-    commit_state_ = CommitState::kCommitted;
-  } else {
-    commit_state_ = CommitState::kPartialAttach;
+    return TransitionToCommitted();
   }
+  commit_state_ = CommitState::kPartialAttach;
   return {};
 }
 
@@ -478,8 +495,6 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
   if (!enn_buffer) {
     return enn_buffer.Error();
   }
-  inputs_buf_[graph_input_index] = enn_buffer.Value();
-
   // Register buffer with ENN
   if (enn_manager_->Api().EnnSetBufferByIndex(
           model_id_, ENN_DIR_IN, graph_input_index, enn_buffer.Value()) !=
@@ -487,6 +502,7 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Fail to set input buffer");
   }
+  inputs_buf_[graph_input_index] = enn_buffer.Value();
 
   attached_input_count_.fetch_add(1, std::memory_order_relaxed);
   LITERT_RETURN_IF_ERROR(UpdateStateAfterAttach());
@@ -516,7 +532,6 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
   if (!enn_buffer) {
     return enn_buffer.Error();
   }
-  outputs_buf_[graph_output_index] = enn_buffer.Value();
 
   // Register buffer with ENN
   if (enn_manager_->Api().EnnSetBufferByIndex(
@@ -525,6 +540,7 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Fail to set output buffer");
   }
+  outputs_buf_[graph_output_index] = enn_buffer.Value();
 
   attached_output_count_.fetch_add(1, std::memory_order_relaxed);
   LITERT_RETURN_IF_ERROR(UpdateStateAfterAttach());
@@ -537,6 +553,10 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::DetachInput(
   if (graph_input_index < 0 || graph_input_index >= inputs_buf_.size()) {
     return litert::Error(kLiteRtStatusErrorInvalidArgument,
                          "Invalid input index");
+  }
+
+  if (inputs_buf_[graph_input_index] == nullptr) {
+    return {};
   }
 
   // If committed, uncommit first
@@ -556,6 +576,10 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::DetachOutput(
   if (graph_output_index < 0 || graph_output_index >= outputs_buf_.size()) {
     return litert::Error(kLiteRtStatusErrorInvalidArgument,
                          "Invalid output index");
+  }
+
+  if (outputs_buf_[graph_output_index] == nullptr) {
+    return {};
   }
 
   // If committed, uncommit first
