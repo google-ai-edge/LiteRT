@@ -3282,6 +3282,250 @@ TEST(MlDriftDesktopOpenClHoistedFcTest, RoutesSmallBatchVerifyAndNarrowDecode) {
     EXPECT_TRUE(h_w1_wide);
   }
 }
+
+TEST_F(MlDriftConversionTest,
+       EvictedLazyBlockwiseWeightsInFp16ProbePromotedScaleAndZeroPoint) {
+  ml_drift::GpuInfo gpu_info;
+  ml_drift::GetGpuInfoFromDeviceDescription(
+      "QUALCOMM Adreno(TM) 750", ml_drift::GpuApi::kOpenCl, &gpu_info);
+  gpu_info.opencl_info.compute_units_count = 16;
+  gpu_info.opencl_info.extensions.push_back("cl_khr_fp16");
+  gpu_info.opencl_info.supports_fp16 = true;
+  ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                    ml_drift::CalculationsPrecision::kF16,
+                                    ml_drift::TensorStorageType::kBuffer);
+
+  constexpr int kOut = 4;
+  constexpr int kIn = 64;
+  constexpr int kBlockSize = 32;
+  constexpr int kBlocks = kOut * (kIn / kBlockSize);
+  const ml_drift::OHWI scale_shape(kOut, 1, 1, kIn / kBlockSize);
+
+  absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared_descs;
+  std::vector<float> dummy_vals(kBlocks, 0.0f);
+  ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> dummy_tensor;
+  dummy_tensor.shape = scale_shape;
+  dummy_tensor.spanned_data = absl::MakeSpan(dummy_vals);
+
+  ml_drift::TensorDescriptor f32_scale_td =
+      ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, dummy_tensor,
+                                             ml_drift::DataType::kFloat32);
+  f32_scale_td
+      .UpdateToSupportedStorageType(gpu_info, f32_scale_td.GetBHWDCShape())
+      .IgnoreError();
+  ml_drift::TensorDescriptor f32_zp_td = f32_scale_td;
+
+  const std::string weight_name = "evicted_lazy_fp16.weight";
+  shared_descs.emplace(
+      WeightParamKey(weight_name, "scale", ml_drift::DataType::kFloat32),
+      f32_scale_td);
+  shared_descs.emplace(
+      WeightParamKey(weight_name, "zp", ml_drift::DataType::kFloat32),
+      f32_zp_td);
+
+  MlDriftBuildContext ctx;
+  ctx.gpu_model_builder = &builder;
+  ctx.default_float_type = ml_drift::DataType::kFloat16;
+  ctx.shared_weight_descriptors = &shared_descs;
+
+  // Lazy BlockwiseQuantization stays unmaterialized (`scales` empty) and the
+  // raw buffer is null (evicted after `Prepare()`). Both `FullyConnected` and
+  // `EmbeddingLookup` must resolve `:scale:<kFloat32>` and `:zp:<kFloat32>`.
+  auto evicted_bq = BlockwiseQuantization::CreateLazily(
+      kBlockSize, /*quantized_dimension=*/0, kBlocks,
+      []() -> BlockwiseQuantization::MaterializedBlockwiseParams { return {}; },
+      BlockwiseQuantization::LazyOptions{
+          .zero_points =
+              BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat,
+      });
+  ASSERT_TRUE(evicted_bq->scales.empty());
+  ASSERT_FALSE(evicted_bq->IsMaterialized());
+
+  TensorMLD ids({.name = "ids", .type = Type::kI32, .shape = {1, 2}});
+  TensorMLD w({.name = weight_name,
+               .type = Type::kI4,
+               .shape = {kOut, kIn},
+               .quantization = evicted_bq});
+  ml_drift::TensorDescriptor w_gpu_desc(ml_drift::DataType::kUint4,
+                                        ml_drift::TensorStorageType::kBuffer,
+                                        ml_drift::Layout::kLinear);
+  w_gpu_desc.SetBHWCShape(ml_drift::BHWC(1, 1, 1, kOut * kIn));
+  ml_drift::GpuModelBuilder::TensorHandle w_handle =
+      builder.AddConstantTensor(std::move(w_gpu_desc));
+  shared_descs.emplace(weight_name,
+                       CopyDescriptorWithoutData(w_handle.tensor_desc));
+  ctx.graph_tensor_to_handle[TensorHandle(w).GetRaw()] = w_handle;
+
+  TensorMLD emb = EmbeddingLookup(ids, w);
+  TensorMLD out = FullyConnected(emb, w);
+
+  ASSERT_THAT(AppendGpuModelBuilder(ctx, {emb, out}), IsOk());
+  EXPECT_FALSE(evicted_bq->IsMaterialized());
+
+  const auto scale_handle_it = ctx.weight_name_to_handle.find(
+      WeightParamKey(weight_name, "scale", ml_drift::DataType::kFloat32));
+  ASSERT_NE(scale_handle_it, ctx.weight_name_to_handle.end());
+  EXPECT_EQ(scale_handle_it->second.tensor_desc.GetDataType(),
+            ml_drift::DataType::kFloat32);
+
+  const auto zp_handle_it = ctx.weight_name_to_handle.find(
+      WeightParamKey(weight_name, "zp", ml_drift::DataType::kFloat32));
+  ASSERT_NE(zp_handle_it, ctx.weight_name_to_handle.end());
+  EXPECT_EQ(zp_handle_it->second.tensor_desc.GetDataType(),
+            ml_drift::DataType::kFloat32);
+}
+
+TEST_F(MlDriftConversionTest, SpatialFcWeightsInFp16DoNotProbeFp32CachedScale) {
+  ml_drift::GpuInfo gpu_info;
+  ml_drift::GetGpuInfoFromDeviceDescription(
+      "QUALCOMM Adreno(TM) 750", ml_drift::GpuApi::kOpenCl, &gpu_info);
+  gpu_info.opencl_info.compute_units_count = 16;
+  gpu_info.opencl_info.extensions.push_back("cl_khr_fp16");
+  gpu_info.opencl_info.supports_fp16 = true;
+  ml_drift::GpuModelBuilder builder(gpu_info, ml_drift::ModelHints(),
+                                    ml_drift::CalculationsPrecision::kF16,
+                                    ml_drift::TensorStorageType::kBuffer);
+
+  constexpr int kOut = 4;
+  constexpr int kH = 2;
+  constexpr int kW = 1;
+  constexpr int kIn = 4;
+  const ml_drift::OHWI scale_shape(kOut, 1, 1, 1);
+
+  auto make_scale_desc = [&](ml_drift::DataType dt) {
+    std::vector<float> vals(kOut, 0.25f);
+    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> tensor;
+    tensor.shape = scale_shape;
+    tensor.spanned_data = absl::MakeSpan(vals);
+    ml_drift::TensorDescriptor td =
+        ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, tensor, dt);
+    td.UpdateToSupportedStorageType(gpu_info, td.GetBHWDCShape()).IgnoreError();
+    return td;
+  };
+
+  const std::string weight_name = "spatial_fc_fp16.weight";
+  absl::flat_hash_map<std::string, ml_drift::TensorDescriptor> shared_descs;
+  shared_descs.emplace(
+      WeightParamKey(weight_name, "scale", ml_drift::DataType::kFloat32),
+      make_scale_desc(ml_drift::DataType::kFloat32));
+  shared_descs.emplace(
+      WeightParamKey(weight_name, "scale", ml_drift::DataType::kFloat16),
+      make_scale_desc(ml_drift::DataType::kFloat16));
+
+  MlDriftBuildContext ctx;
+  ctx.gpu_model_builder = &builder;
+  ctx.default_float_type = ml_drift::DataType::kFloat16;
+  ctx.shared_weight_descriptors = &shared_descs;
+
+  // Spatial (`h > 1`) FC weights pass `allow_f32_scale_promotion = false`, so
+  // FP16 lowering must resolve `:scale:<kFloat16>` rather than probing
+  // `:scale:<kFloat32>` first.
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kH * kW * kIn}});
+  TensorMLD w(
+      {.name = weight_name,
+       .type = Type::kI8,
+       .shape = {kOut, kH, kW, kIn},
+       .quantization = std::make_shared<PerChannelAffineQuantization>(
+           std::vector<float>(kOut, 0.25f), std::vector<int64_t>(kOut, 0),
+           /*quantized_dimension=*/0)});
+  ml_drift::TensorDescriptor w_gpu_desc(ml_drift::DataType::kInt8,
+                                        ml_drift::TensorStorageType::kBuffer,
+                                        ml_drift::Layout::kLinear);
+  w_gpu_desc.SetBHWCShape(ml_drift::BHWC(1, 1, 1, kOut * kH * kW * kIn));
+  ml_drift::GpuModelBuilder::TensorHandle w_handle =
+      builder.AddConstantTensor(std::move(w_gpu_desc));
+  ctx.graph_tensor_to_handle[TensorHandle(w).GetRaw()] = w_handle;
+
+  TensorMLD out = FullyConnected(x, w);
+  ASSERT_THAT(AppendGpuModelBuilder(ctx, {out}), IsOk());
+
+  const auto f16_scale_it = ctx.weight_name_to_handle.find(
+      WeightParamKey(weight_name, "scale", ml_drift::DataType::kFloat16));
+  ASSERT_NE(f16_scale_it, ctx.weight_name_to_handle.end());
+  EXPECT_EQ(f16_scale_it->second.tensor_desc.GetDataType(),
+            ml_drift::DataType::kFloat16);
+  EXPECT_FALSE(ctx.weight_name_to_handle.contains(
+      WeightParamKey(weight_name, "scale", ml_drift::DataType::kFloat32)));
+
+  // Unmaterialized lazy BlockwiseQuantization with spatial (`h > 1`) FC
+  // weights must also resolve `:scale:<kFloat16>` / `:zp:<kFloat16>` without
+  // probing `:scale:<kFloat32>` / `:zp:<kFloat32>`.
+  {
+    constexpr int kBwqIn = 64;
+    constexpr int kBlockSize = 32;
+    constexpr int kBlocks = kOut * (kBwqIn / kBlockSize);
+    const ml_drift::OHWI bwq_scale_shape(kOut, 1, 1, kBwqIn / kBlockSize);
+    auto make_bwq_param_desc = [&](ml_drift::DataType dt) {
+      std::vector<float> vals(kBlocks, 0.25f);
+      ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> tensor;
+      tensor.shape = bwq_scale_shape;
+      tensor.spanned_data = absl::MakeSpan(vals);
+      ml_drift::TensorDescriptor td =
+          ml_drift::ScaleOrZeroPointToTensorDesc(gpu_info, tensor, dt);
+      td.UpdateToSupportedStorageType(gpu_info, td.GetBHWDCShape())
+          .IgnoreError();
+      return td;
+    };
+
+    const std::string bwq_name = "spatial_lazy_bwq_fp16.weight";
+    shared_descs.emplace(
+        WeightParamKey(bwq_name, "scale", ml_drift::DataType::kFloat32),
+        make_bwq_param_desc(ml_drift::DataType::kFloat32));
+    shared_descs.emplace(
+        WeightParamKey(bwq_name, "scale", ml_drift::DataType::kFloat16),
+        make_bwq_param_desc(ml_drift::DataType::kFloat16));
+    shared_descs.emplace(
+        WeightParamKey(bwq_name, "zp", ml_drift::DataType::kFloat32),
+        make_bwq_param_desc(ml_drift::DataType::kFloat32));
+    shared_descs.emplace(
+        WeightParamKey(bwq_name, "zp", ml_drift::DataType::kFloat16),
+        make_bwq_param_desc(ml_drift::DataType::kFloat16));
+
+    auto lazy_bq = BlockwiseQuantization::CreateLazily(
+        kBlockSize, /*quantized_dimension=*/0, kBlocks,
+        []() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+          return {};
+        },
+        BlockwiseQuantization::LazyOptions{
+            .zero_points =
+                BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat,
+        });
+    TensorMLD x_bwq(
+        {.name = "x_bwq", .type = Type::kFP32, .shape = {1, kH * kW * kBwqIn}});
+    TensorMLD w_bwq({.name = bwq_name,
+                     .type = Type::kI4,
+                     .shape = {kOut, kH, kW, kBwqIn},
+                     .quantization = lazy_bq});
+    ml_drift::TensorDescriptor bwq_gpu_desc(
+        ml_drift::DataType::kUint4, ml_drift::TensorStorageType::kBuffer,
+        ml_drift::Layout::kLinear);
+    bwq_gpu_desc.SetBHWCShape(ml_drift::BHWC(1, 1, 1, kOut * kH * kW * kBwqIn));
+    ml_drift::GpuModelBuilder::TensorHandle bwq_handle =
+        builder.AddConstantTensor(std::move(bwq_gpu_desc));
+    shared_descs.emplace(bwq_name,
+                         CopyDescriptorWithoutData(bwq_handle.tensor_desc));
+    ctx.graph_tensor_to_handle[TensorHandle(w_bwq).GetRaw()] = bwq_handle;
+
+    TensorMLD out_bwq = FullyConnected(x_bwq, w_bwq);
+    ASSERT_THAT(AppendGpuModelBuilder(ctx, {out_bwq}), IsOk());
+    EXPECT_FALSE(lazy_bq->IsMaterialized());
+
+    const auto bwq_f16_scale_it = ctx.weight_name_to_handle.find(
+        WeightParamKey(bwq_name, "scale", ml_drift::DataType::kFloat16));
+    ASSERT_NE(bwq_f16_scale_it, ctx.weight_name_to_handle.end());
+    EXPECT_EQ(bwq_f16_scale_it->second.tensor_desc.GetDataType(),
+              ml_drift::DataType::kFloat16);
+    EXPECT_FALSE(ctx.weight_name_to_handle.contains(
+        WeightParamKey(bwq_name, "scale", ml_drift::DataType::kFloat32)));
+    const auto bwq_f16_zp_it = ctx.weight_name_to_handle.find(
+        WeightParamKey(bwq_name, "zp", ml_drift::DataType::kFloat16));
+    ASSERT_NE(bwq_f16_zp_it, ctx.weight_name_to_handle.end());
+    EXPECT_EQ(bwq_f16_zp_it->second.tensor_desc.GetDataType(),
+              ml_drift::DataType::kFloat16);
+    EXPECT_FALSE(ctx.weight_name_to_handle.contains(
+        WeightParamKey(bwq_name, "zp", ml_drift::DataType::kFloat32)));
+  }
+}
 #endif  // _WIN32
 
 }  // namespace litert::tensor

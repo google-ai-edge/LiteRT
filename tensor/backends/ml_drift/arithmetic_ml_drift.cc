@@ -530,49 +530,16 @@ absl::Status CreateBinaryElementwiseOp(MlDriftBuildContext& ctx,
   return CheckGpuOpOk(ctx, operation);
 }
 
-// Smallest magnitude kept in FP16 for quantized FC weight scales: 2^-13 gives
-// a 2x margin above the IEEE-754 binary16 smallest normal (2^-14 = 6.1035e-5).
-// Scales below this threshold are FP16 subnormals that GPUs with FP16 FTZ
-// (e.g. Adreno 750 under `-cl-fast-relaxed-math`) flush to 0.0 and other GPUs
-// round with reduced mantissa precision.
-constexpr float kMinNormalFp16Scale = 1.220703125e-4f;
-
-bool HasSubnormalFp16Scale(absl::Span<const float> values) {
-  return absl::c_any_of(values, [](float v) {
-    const float abs_v = std::fabs(v);
-    return abs_v > 0.0f && abs_v < kMinNormalFp16Scale;
-  });
-}
-
 struct ScaleZpInfo {
   ml_drift::GpuModelBuilder::TensorHandle scale_handle;
   std::optional<ml_drift::GpuModelBuilder::TensorHandle> zero_point_handle;
   ml_drift::OHWI scale_zp_shape;
 };
 
-// Largest power-of-two shift applied to FP16-subnormal FC scales on the
-// multi-token path (see `CreatePow2RescaledFp16ScaleTensor`). Capping at 4
-// (16x) keeps FP16 output headroom at least +-4094 before multiplying by
-// `2^-shift`, avoiding FP16 accumulation overflow.
-constexpr int kMaxFp16ScalePow2Shift = 4;
-
-float MaxQuantizedWeightMagnitude(Type weight_type) {
-  switch (weight_type) {
-    case Type::kI2:
-      return 2.0f;
-    case Type::kI4:
-      return 8.0f;
-    case Type::kI8:
-      return 128.0f;
-    default:
-      return 0.0f;
-  }
-}
-
 std::string Pow2RescaledFp16ScaleKey(absl::string_view weights_name,
                                      int shift) {
-  return absl::StrCat(weights_name, ":scale_p2_", shift, ":",
-                      static_cast<int>(ml_drift::DataType::kFloat16));
+  return WeightParamKey(weights_name, absl::StrCat("scale_p2_", shift),
+                        ml_drift::DataType::kFloat16);
 }
 
 struct Pow2ScaleDesc {
@@ -580,37 +547,16 @@ struct Pow2ScaleDesc {
   ml_drift::TensorDescriptor desc;
 };
 
-// Builds an FP16 scale descriptor holding `scale * 2^shift`, with the smallest
-// `shift` that lifts every nonzero scale to at least `kMinNormalFp16Scale`.
-// Returns std::nullopt when the scales need no shift, or when no shift <=
-// `kMaxFp16ScalePow2Shift` keeps the largest rescaled dequantized weight
-// (`max_abs * max_q * 2^shift`) <= 1.0.
+// Builds an FP16 scale descriptor holding `scale * 2^shift` using
+// `ComputeFp16ScalePow2Shift`. Returns std::nullopt when no shift is needed or
+// no valid shift keeps the rescaled weights and affine offsets within bounds.
 std::optional<Pow2ScaleDesc> BuildPow2RescaledFp16ScaleDesc(
     const ml_drift::GpuInfo& gpu_info, absl::Span<const float> raw_scales,
-    const ml_drift::OHWI& scale_zp_shape, Type weight_type) {
-  const float max_q = MaxQuantizedWeightMagnitude(weight_type);
-  if (raw_scales.empty() || max_q <= 0.0f) {
-    return std::nullopt;
-  }
-  float min_abs = std::numeric_limits<float>::infinity();
-  float max_abs = 0.0f;
-  for (const float v : raw_scales) {
-    const float abs_v = std::fabs(v);
-    if (abs_v > 0.0f) {
-      min_abs = std::min(min_abs, abs_v);
-      max_abs = std::max(max_abs, abs_v);
-    }
-  }
-  if (!(min_abs < kMinNormalFp16Scale)) {
-    return std::nullopt;
-  }
-  int shift = 0;
-  while (shift < kMaxFp16ScalePow2Shift &&
-         std::ldexp(min_abs, shift) < kMinNormalFp16Scale) {
-    ++shift;
-  }
-  if (std::ldexp(min_abs, shift) < kMinNormalFp16Scale ||
-      std::ldexp(max_abs, shift) * max_q > 1.0f) {
+    absl::Span<const float> zero_points, const ml_drift::OHWI& scale_zp_shape,
+    Type weight_type) {
+  const int shift =
+      ComputeFp16ScalePow2Shift(raw_scales, zero_points, weight_type);
+  if (shift <= 0) {
     return std::nullopt;
   }
   ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> scale_values;
@@ -633,6 +579,70 @@ std::optional<Pow2ScaleDesc> BuildPow2RescaledFp16ScaleDesc(
   return result;
 }
 
+// Looks up `<tensor_name>:<param_suffix>:<int(param_type)>` in
+// `ctx.weight_name_to_handle` or imports its descriptor from
+// `ctx.shared_weight_descriptors`.
+std::optional<ml_drift::GpuModelBuilder::TensorHandle>
+FindOrImportCachedWeightParam(MlDriftBuildContext& ctx,
+                              absl::string_view tensor_name,
+                              absl::string_view param_suffix,
+                              ml_drift::DataType param_type) {
+  if (tensor_name.empty()) return std::nullopt;
+  const std::string key = WeightParamKey(tensor_name, param_suffix, param_type);
+  if (auto it = ctx.weight_name_to_handle.find(key);
+      it != ctx.weight_name_to_handle.end()) {
+    return it->second;
+  }
+  if (ctx.shared_weight_descriptors != nullptr) {
+    if (auto shared_it = ctx.shared_weight_descriptors->find(key);
+        shared_it != ctx.shared_weight_descriptors->end()) {
+      auto handle = ctx.gpu_model_builder->AddConstantTensor(
+          CopyDescriptorWithoutData(shared_it->second));
+      ctx.weight_name_to_handle.insert({key, handle});
+      return handle;
+    }
+  }
+  return std::nullopt;
+}
+
+// Probes for a cached zero-point descriptor (`kFloat32` before `float_type`
+// when `probe_f32_first` is true).
+std::optional<ml_drift::GpuModelBuilder::TensorHandle> ResolveCachedZeroPoint(
+    MlDriftBuildContext& ctx, absl::string_view tensor_name,
+    ml_drift::DataType float_type, bool probe_f32_first) {
+  if (probe_f32_first) {
+    if (auto h = FindOrImportCachedWeightParam(ctx, tensor_name, "zp",
+                                               ml_drift::DataType::kFloat32);
+        h.has_value()) {
+      return h;
+    }
+  }
+  return FindOrImportCachedWeightParam(ctx, tensor_name, "zp", float_type);
+}
+
+// Probes for cached `:scale:` and (if required) `:zp:` descriptors so
+// warm-cache stubs avoid rematerializing host parameters.
+std::optional<ScaleZpInfo> TryResolveCachedScaleAndZp(
+    MlDriftBuildContext& ctx, absl::string_view tensor_name,
+    ml_drift::DataType float_type, bool probe_f32_first, bool requires_zp,
+    const std::optional<ml_drift::GpuModelBuilder::TensorHandle>& cached_zp,
+    const ml_drift::OHWI& scale_zp_shape) {
+  if (requires_zp && !cached_zp.has_value()) return std::nullopt;
+  if (probe_f32_first) {
+    if (auto s = FindOrImportCachedWeightParam(ctx, tensor_name, "scale",
+                                               ml_drift::DataType::kFloat32);
+        s.has_value()) {
+      return ScaleZpInfo{*s, cached_zp, scale_zp_shape};
+    }
+  }
+  if (auto s =
+          FindOrImportCachedWeightParam(ctx, tensor_name, "scale", float_type);
+      s.has_value()) {
+    return ScaleZpInfo{*s, cached_zp, scale_zp_shape};
+  }
+  return std::nullopt;
+}
+
 absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
     MlDriftBuildContext& ctx, const graph::Tensor& weights,
     ml_drift::DataType float_type, bool allow_f32_scale_promotion = false) {
@@ -642,6 +652,8 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
                                       ")is not quantized.");
   }
 
+  const bool probe_f32_params =
+      allow_f32_scale_promotion && float_type == ml_drift::DataType::kFloat16;
   ml_drift::OHWI scale_zp_shape;
   const PerChannelAffineQuantization* pcq_ptr = nullptr;
   const BlockwiseQuantization* bwq_ptr = nullptr;
@@ -694,10 +706,6 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
           "num_blocks > 1."));
     }
     scale_zp_shape = ml_drift::OHWI(ohwi.o, 1, 1, num_blocks);
-    const std::string precheck_zp_key =
-        !out_info.name.empty()
-            ? absl::StrCat(out_info.name, ":zp:", static_cast<int>(float_type))
-            : std::string();
     if (bwq_ptr->scales.empty() && !bwq_ptr->IsMaterialized()) {
       // Unmaterialized or evicted lazy blockwise weights can reuse cached
       // descriptors directly without rematerializing host scales or payloads.
@@ -705,53 +713,17 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
         const bool weight_is_cached =
             ctx.shared_weight_descriptors != nullptr &&
             ctx.shared_weight_descriptors->contains(out_info.name);
-        const bool needs_zp =
-            weight_is_cached
-                ? ctx.shared_weight_descriptors->contains(precheck_zp_key)
-                : (!bwq_ptr->zero_points.IsSymmetric() ||
-                   bwq_ptr->MayHaveFloatZeroPoints());
-        const auto try_precheck_scale = [&](ml_drift::DataType cand_type)
-            -> std::optional<ScaleZpInfo> {
-          const std::string cand_key = absl::StrCat(
-              out_info.name, ":scale:", static_cast<int>(cand_type));
-          auto scale_it = ctx.weight_name_to_handle.find(cand_key);
-          auto zp_it = ctx.weight_name_to_handle.find(precheck_zp_key);
-          if (scale_it != ctx.weight_name_to_handle.end() &&
-              (!needs_zp || zp_it != ctx.weight_name_to_handle.end())) {
-            std::optional<ml_drift::GpuModelBuilder::TensorHandle> cached_zp =
-                needs_zp ? std::make_optional(zp_it->second) : std::nullopt;
-            return ScaleZpInfo{scale_it->second, cached_zp, scale_zp_shape};
-          }
-          if (ctx.shared_weight_descriptors != nullptr) {
-            auto shared_scale_it =
-                ctx.shared_weight_descriptors->find(cand_key);
-            auto shared_zp_it =
-                ctx.shared_weight_descriptors->find(precheck_zp_key);
-            if (shared_scale_it != ctx.shared_weight_descriptors->end() &&
-                (!needs_zp ||
-                 shared_zp_it != ctx.shared_weight_descriptors->end())) {
-              auto scale_handle = ctx.gpu_model_builder->AddConstantTensor(
-                  CopyDescriptorWithoutData(shared_scale_it->second));
-              ctx.weight_name_to_handle.insert({cand_key, scale_handle});
-              std::optional<ml_drift::GpuModelBuilder::TensorHandle> cached_zp;
-              if (needs_zp) {
-                cached_zp = ctx.gpu_model_builder->AddConstantTensor(
-                    CopyDescriptorWithoutData(shared_zp_it->second));
-                ctx.weight_name_to_handle.insert({precheck_zp_key, *cached_zp});
-              }
-              return ScaleZpInfo{scale_handle, cached_zp, scale_zp_shape};
-            }
-          }
-          return std::nullopt;
-        };
-        if (allow_f32_scale_promotion &&
-            float_type == ml_drift::DataType::kFloat16) {
-          if (auto cached = try_precheck_scale(ml_drift::DataType::kFloat32);
-              cached.has_value()) {
-            return *cached;
-          }
-        }
-        if (auto cached = try_precheck_scale(float_type); cached.has_value()) {
+        std::optional<ml_drift::GpuModelBuilder::TensorHandle> cached_zp =
+            ResolveCachedZeroPoint(ctx, out_info.name, float_type,
+                                   probe_f32_params);
+        const bool needs_zp = weight_is_cached
+                                  ? cached_zp.has_value()
+                                  : (!bwq_ptr->zero_points.IsSymmetric() ||
+                                     bwq_ptr->MayHaveFloatZeroPoints());
+        if (auto cached = TryResolveCachedScaleAndZp(
+                ctx, out_info.name, float_type, probe_f32_params, needs_zp,
+                cached_zp, scale_zp_shape);
+            cached.has_value()) {
           return *cached;
         }
       }
@@ -774,10 +746,6 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
   }
 
   const bool is_bufferless_stub = (out_info.buffer == nullptr);
-  const std::string zp_key =
-      out_info.name.empty()
-          ? std::string()
-          : absl::StrCat(out_info.name, ":zp:", static_cast<int>(float_type));
   // When the weight's own quantization parameters are materialized (and it is
   // not a bufferless cached-weight stub whose placeholder zero points should be
   // ignored), require `:zp:` to be cached too whenever `zero_points` is
@@ -796,57 +764,17 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
            : (bwq_ptr->IsMaterialized() &&
               !bwq_ptr->zero_points.IsSymmetric()));
   if (!out_info.name.empty()) {
-    const auto try_find_cached = [&](ml_drift::DataType candidate_scale_type)
-        -> std::optional<ScaleZpInfo> {
-      const std::string candidate_scale_key = absl::StrCat(
-          out_info.name, ":scale:", static_cast<int>(candidate_scale_type));
-      auto scale_it = ctx.weight_name_to_handle.find(candidate_scale_key);
-      if (scale_it != ctx.weight_name_to_handle.end()) {
-        auto zp_it = ctx.weight_name_to_handle.find(zp_key);
-        if (!requires_zp || zp_it != ctx.weight_name_to_handle.end()) {
-          std::optional<ml_drift::GpuModelBuilder::TensorHandle> cached_zp =
-              zp_it != ctx.weight_name_to_handle.end()
-                  ? std::make_optional(zp_it->second)
-                  : std::nullopt;
-          return ScaleZpInfo{scale_it->second, cached_zp, scale_zp_shape};
-        }
-      }
-      if (ctx.shared_weight_descriptors != nullptr) {
-        auto shared_scale_it =
-            ctx.shared_weight_descriptors->find(candidate_scale_key);
-        if (shared_scale_it != ctx.shared_weight_descriptors->end()) {
-          auto shared_zp_it = ctx.shared_weight_descriptors->find(zp_key);
-          if (!requires_zp ||
-              shared_zp_it != ctx.shared_weight_descriptors->end()) {
-            auto scale_handle = ctx.gpu_model_builder->AddConstantTensor(
-                CopyDescriptorWithoutData(shared_scale_it->second));
-            ctx.weight_name_to_handle.insert(
-                {candidate_scale_key, scale_handle});
-            std::optional<ml_drift::GpuModelBuilder::TensorHandle>
-                zero_point_handle;
-            if (shared_zp_it != ctx.shared_weight_descriptors->end()) {
-              zero_point_handle = ctx.gpu_model_builder->AddConstantTensor(
-                  CopyDescriptorWithoutData(shared_zp_it->second));
-              ctx.weight_name_to_handle.insert({zp_key, *zero_point_handle});
-            }
-            return ScaleZpInfo{scale_handle, zero_point_handle, scale_zp_shape};
-          }
-        }
-      }
-      return std::nullopt;
-    };
+    std::optional<ml_drift::GpuModelBuilder::TensorHandle> cached_zp =
+        ResolveCachedZeroPoint(ctx, out_info.name, float_type,
+                               probe_f32_params);
     // Probe for a previously promoted FP32 scale descriptor first so warm-cache
     // bufferless stubs (both per-channel stubs carrying dummy `1.0f` scales and
     // blockwise stubs carrying empty scales) resolve the cached FP32 scale
     // before falling back to `float_type`.
-    if (allow_f32_scale_promotion &&
-        float_type == ml_drift::DataType::kFloat16) {
-      if (auto cached = try_find_cached(ml_drift::DataType::kFloat32);
-          cached.has_value()) {
-        return *cached;
-      }
-    }
-    if (auto cached = try_find_cached(float_type); cached.has_value()) {
+    if (auto cached = TryResolveCachedScaleAndZp(ctx, out_info.name, float_type,
+                                                 probe_f32_params, requires_zp,
+                                                 cached_zp, scale_zp_shape);
+        cached.has_value()) {
       return *cached;
     }
   }
@@ -878,16 +806,14 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
       zero_points.Validate<float>(expected_zp_count),
       _ << "Invalid zero points for weights tensor (" << out_info.name << ")");
   const bool has_non_zero_zp = !zero_points.IsSymmetric();
-  const bool promote_scale_to_f32 =
-      allow_f32_scale_promotion && float_type == ml_drift::DataType::kFloat16 &&
-      !is_bufferless_stub && HasSubnormalFp16Scale(raw_scales);
+  const bool promote_scale_to_f32 = probe_f32_params && !is_bufferless_stub &&
+                                    NeedsFp32ScaleInFp16(raw_scales);
   const ml_drift::DataType scale_float_type =
       promote_scale_to_f32 ? ml_drift::DataType::kFloat32 : float_type;
   const std::string scale_key =
       out_info.name.empty()
           ? std::string()
-          : absl::StrCat(out_info.name,
-                         ":scale:", static_cast<int>(scale_float_type));
+          : WeightParamKey(out_info.name, "scale", scale_float_type);
 
   ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> scale_values;
   scale_values.shape = scale_zp_shape;
@@ -917,14 +843,28 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
   if (!out_info.name.empty()) {
     ctx.weight_name_to_handle.insert({scale_key, scale_handle});
   }
-  if (promote_scale_to_f32 && !out_info.name.empty() &&
+  ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> zp_values;
+  bool promote_zp_to_f32 = false;
+  if (has_non_zero_zp) {
+    zp_values.shape = scale_zp_shape;
+    LRT_TENSOR_ASSIGN_OR_RETURN(
+        zp_values.data, zero_points.CopyAs<float>(scale_values.data.size()));
+    promote_zp_to_f32 =
+        probe_f32_params && !is_bufferless_stub &&
+        HasOverflowFp16ZeroPoint(zp_values.data, scale_values.data,
+                                 out_info.type);
+  }
+  if (promote_scale_to_f32 && !promote_zp_to_f32 && !out_info.name.empty() &&
       ctx.shared_weight_descriptors != nullptr) {
     // Publish the power-of-two rescaled FP16 scale while the scales are still
     // available: the runners build the decode signature first and may release
     // the weights' host data before the multi-token signatures are lowered.
+    // Skip when zero points are promoted to FP32 because
+    // `AddDequantizedQuantizedFullyConnected` skips Pow2 rescaling in that
+    // case.
     if (std::optional<Pow2ScaleDesc> pow2 = BuildPow2RescaledFp16ScaleDesc(
             ctx.gpu_model_builder->gpu_info(), scale_values.data,
-            scale_zp_shape, out_info.type);
+            zp_values.data, scale_zp_shape, out_info.type);
         pow2.has_value()) {
       ctx.shared_weight_descriptors->try_emplace(
           Pow2RescaledFp16ScaleKey(out_info.name, pow2->shift),
@@ -933,12 +873,14 @@ absl::StatusOr<ScaleZpInfo> CreateScaleAndZeroPointToFCTensor(
   }
 
   if (has_non_zero_zp) {
-    ml_drift::Tensor<ml_drift::OHWI, ml_drift::DataType::kFloat32> zp_values;
-    zp_values.shape = scale_zp_shape;
-    LRT_TENSOR_ASSIGN_OR_RETURN(
-        zp_values.data, zero_points.CopyAs<float>(scale_values.data.size()));
+    const ml_drift::DataType zp_float_type =
+        promote_zp_to_f32 ? ml_drift::DataType::kFloat32 : float_type;
+    const std::string zp_key =
+        out_info.name.empty()
+            ? std::string()
+            : WeightParamKey(out_info.name, "zp", zp_float_type);
     auto zero_point_desc = ScaleOrZeroPointToTensorDesc(
-        ctx.gpu_model_builder->gpu_info(), zp_values, float_type);
+        ctx.gpu_model_builder->gpu_info(), zp_values, zp_float_type);
     zero_point_desc
         .UpdateToSupportedStorageType(ctx.gpu_model_builder->gpu_info(),
                                       zero_point_desc.GetBHWDCShape())
@@ -1010,16 +952,31 @@ std::optional<Pow2ScaleInfo> CreatePow2RescaledFp16ScaleTensor(
     return std::nullopt;
   }
   absl::Span<const float> raw_scales;
+  const ZeroPoints* zero_points = nullptr;
   if (auto pcq = info->quantization->As<const PerChannelAffineQuantization>();
       pcq.ok()) {
     raw_scales = pcq->scales;
+    zero_points = &pcq->zero_points;
   } else if (auto bwq = info->quantization->As<const BlockwiseQuantization>();
              bwq.ok()) {
     raw_scales = bwq->scales;
+    zero_points = &bwq->zero_points;
   }
-  std::optional<Pow2ScaleDesc> pow2 =
-      BuildPow2RescaledFp16ScaleDesc(ctx.gpu_model_builder->gpu_info(),
-                                     raw_scales, scale_zp_shape, info->type);
+  std::vector<float> zp_floats;
+  if (zero_points != nullptr && !zero_points->IsSymmetric()) {
+    const size_t num_zps =
+        static_cast<size_t>(scale_zp_shape.DimensionsProduct());
+    absl::StatusOr<std::vector<float>> copied =
+        zero_points->CopyAs<float>(num_zps);
+    if (!copied.ok() ||
+        HasOverflowFp16ZeroPoint(*copied, raw_scales, info->type)) {
+      return std::nullopt;
+    }
+    zp_floats = std::move(*copied);
+  }
+  std::optional<Pow2ScaleDesc> pow2 = BuildPow2RescaledFp16ScaleDesc(
+      ctx.gpu_model_builder->gpu_info(), raw_scales, zp_floats, scale_zp_shape,
+      info->type);
   if (!pow2.has_value()) {
     return std::nullopt;
   }
@@ -1266,6 +1223,11 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
   const bool scale_is_f32_in_f16 =
       float_type == ml_drift::DataType::kFloat16 &&
       scale_handle.tensor_desc.GetDataType() == ml_drift::DataType::kFloat32;
+  const bool zp_is_f32_in_f16 = float_type == ml_drift::DataType::kFloat16 &&
+                                zero_point_handle.has_value() &&
+                                zero_point_handle->tensor_desc.GetDataType() ==
+                                    ml_drift::DataType::kFloat32;
+  const bool has_f32_param_in_f16 = scale_is_f32_in_f16 || zp_is_f32_in_f16;
   const ml_drift::GpuModelBuilder::Weights external_weights =
       CreateExternalWeights(weights, weights_desc, weights_ohwi, scale_zp_shape,
                             &scale_handle, zp_ptr);
@@ -1274,7 +1236,8 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
       metal_out.has_value()) {
     return *metal_out;
   }
-  if (scale_is_f32_in_f16 && total_spatial > 1 && bias_ptr == nullptr) {
+  if (scale_is_f32_in_f16 && !zp_is_f32_in_f16 && total_spatial > 1 &&
+      bias_ptr == nullptr) {
     if (std::optional<Pow2ScaleInfo> pow2 = CreatePow2RescaledFp16ScaleTensor(
             ctx, weights_tensor, scale_zp_shape);
         pow2.has_value()) {
@@ -1302,7 +1265,7 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
     }
   }
   if (auto apple_inline = TryAddAppleInlineQuantizedMppFullyConnected(
-          ctx, input, external_weights, bias_ptr, scale_is_f32_in_f16);
+          ctx, input, external_weights, bias_ptr, has_f32_param_in_f16);
       apple_inline.has_value()) {
     return *apple_inline;
   }
@@ -1313,7 +1276,7 @@ ml_drift::GpuModelBuilder::TensorHandle AddDequantizedQuantizedFullyConnected(
   }
   if (auto hoisted = TryAddHoistedQuantizedFullyConnected(
           ctx.gpu_model_builder, input, external_weights, bias_ptr, op_name,
-          scale_is_f32_in_f16);
+          has_f32_param_in_f16);
       hoisted.has_value()) {
     return *hoisted;
   }
@@ -1408,7 +1371,7 @@ CreateAdditiveZeroPointTensor(MlDriftBuildContext& ctx,
                               AdditiveZeroPoints(pcq, scale_zp_shape.o));
   const ml_drift::DataType zp_add_type =
       (float_type == ml_drift::DataType::kFloat16 &&
-       HasSubnormalFp16Scale(values.data))
+       NeedsFp32ScaleInFp16(values.data))
           ? ml_drift::DataType::kFloat32
           : float_type;
   const std::string key =
@@ -3516,7 +3479,8 @@ absl::Status OpMixin<EmbeddingLookupOperation, MlDriftMixinTag>::ToMlDrift(
   if (is_quantized) {
     LRT_TENSOR_ASSIGN_OR_RETURN(
         (auto [scale_handle, zero_point_handle, scale_zp_shape]),
-        CreateScaleAndZeroPointToFCTensor(ctx, op.inputs[1], float_type));
+        CreateScaleAndZeroPointToFCTensor(ctx, op.inputs[1], float_type,
+                                          /*allow_f32_scale_promotion=*/true));
 
     ml_drift::WeightsDescription weights_desc;
     if (value_info.type == Type::kI8) {

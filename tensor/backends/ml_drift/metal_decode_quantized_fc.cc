@@ -957,11 +957,16 @@ class MetalDecodeQuantizedFc : public ml_drift::GPUOperation {
 
     const bool scale_is_fp32 =
         scale_desc.GetDataType() == ml_drift::DataType::kFloat32;
+    const bool zero_point_is_fp32 =
+        zero_point_desc != nullptr &&
+        zero_point_desc->GetDataType() == ml_drift::DataType::kFloat32;
     // Keep outer accumulator in FP32 whenever FP16 inputs meet FP32-promoted
-    // scales so FP16-subnormal scales never underflow (including `kUint8`
+    // scales or zero points so FP16-subnormal scales never underflow and
+    // FP32-promoted zero points never overflow in `half4` (including `kUint8`
     // layers whose scales can fall below 2^-18 even after the 16x prescale).
     const bool acc_r_in_fp32 =
-        scale_is_fp32 && src.GetDataType() == ml_drift::DataType::kFloat16;
+        (scale_is_fp32 || zero_point_is_fp32) &&
+        src.GetDataType() == ml_drift::DataType::kFloat16;
     const bool exact_x_grid = (x_tasks % op->work_group_size_.x) == 0;
     op->code_ = GenerateCode(
         src.GetDataType(), storage_type, UseInt2BitmaskUnpack(), acc_r_in_fp32,

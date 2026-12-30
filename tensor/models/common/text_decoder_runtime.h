@@ -575,7 +575,8 @@ bool LayoutAllowsDroppedDecodeStep(const DecoderLayout& layout);
 absl::StatusOr<LoadedCheckpoint> LoadCheckpoint(
     absl::string_view model_name, const RuntimeOptions& options,
     ExpectedWeightsFn expected_fn, NameMappingFn safetensor_mapping_fn,
-    NameMappingFn gguf_mapping_fn, bool native_subblock_quantization = false);
+    NameMappingFn gguf_mapping_fn, bool native_subblock_quantization = false,
+    bool native_subblock_stacked_experts = true);
 
 void InitHostCaches(const DecoderLayout& layout, int max_seq_len,
                     std::vector<std::vector<float>>* key_caches,
@@ -1434,10 +1435,11 @@ TextDecoderRuntime<T>::Create(const RuntimeOptions& options,
       return T::DeclareWeights(config);
     };
     LRT_TENSOR_ASSIGN_OR_RETURN(
-        loaded, runtime_internal::LoadCheckpoint(
-                    T::kName, options, expected_weights,
-                    &T::CheckpointNameMapping, &T::GgufNameMapping,
-                    backend->SupportsNativeSubblockQuantization()));
+        loaded,
+        runtime_internal::LoadCheckpoint(
+            T::kName, options, expected_weights, &T::CheckpointNameMapping,
+            &T::GgufNameMapping, backend->SupportsNativeSubblockQuantization(),
+            backend->SupportsNativeSubblockStackedExperts()));
   }
   runtime_internal::LoadedTokenizer tokenizer;
   if (effective_options.load_tokenizer) {

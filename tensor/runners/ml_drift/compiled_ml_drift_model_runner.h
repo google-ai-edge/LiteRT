@@ -22,7 +22,6 @@ limitations under the License.
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1334,10 +1333,12 @@ class CompiledMlDriftModelRunner {
           Quantization* quant = info->quantization.get();
           auto bwq = quant->As<BlockwiseQuantization>();
           if (!bwq.ok()) continue;
-          const std::string scale_key = absl::StrCat(
-              weight_name,
-              ":scale:", static_cast<int>(conversion_ctx_.default_float_type));
-          if (shared_weights_->descriptors.contains(scale_key)) {
+          const absl::StatusOr<ml_drift::BHWC> bhwc = ShapeToBHWC(info->shape);
+          const bool allow_f32 = bhwc.ok() && bhwc->h == 1 && bhwc->w == 1;
+          if (HasCachedBlockwiseWeightParam(shared_weights_->descriptors,
+                                            weight_name, "scale",
+                                            conversion_ctx_.default_float_type,
+                                            allow_f32)) {
             bwq->ReleaseMaterializedData();
           }
         }
@@ -2134,25 +2135,18 @@ class CompiledMlDriftModelRunner {
               const ml_drift::OHWI scale_shape(job.ohwi.o, 1, 1, num_blocks);
               if (bwq->NumBlocks() ==
                   static_cast<size_t>(scale_shape.DimensionsProduct())) {
-                const std::string scale_key = absl::StrCat(
-                    info.name, ":scale:", static_cast<int>(float_type));
-                const std::string f32_scale_key = absl::StrCat(
-                    info.name, ":scale:",
-                    static_cast<int>(ml_drift::DataType::kFloat32));
-                const std::string zp_key = absl::StrCat(
-                    info.name, ":zp:", static_cast<int>(float_type));
+                const bool non_spatial_fc =
+                    job.has_fc && job.ohwi.h == 1 && job.ohwi.w == 1;
+                const bool allow_f32 = non_spatial_fc || job.is_embedding;
                 bwq->EnsureMaterialized();
-                const bool need_scale =
-                    !conversion_ctx_.shared_weight_descriptors->contains(
-                        scale_key) &&
-                    !(job.has_fc && !job.is_embedding &&
-                      float_type == ml_drift::DataType::kFloat16 &&
-                      conversion_ctx_.shared_weight_descriptors->contains(
-                          f32_scale_key));
+                const bool need_scale = !HasCachedBlockwiseWeightParam(
+                    *conversion_ctx_.shared_weight_descriptors, info.name,
+                    "scale", float_type, allow_f32);
                 const bool need_zp =
                     !bwq->zero_points.IsSymmetric() &&
-                    !conversion_ctx_.shared_weight_descriptors->contains(
-                        zp_key);
+                    !HasCachedBlockwiseWeightParam(
+                        *conversion_ctx_.shared_weight_descriptors, info.name,
+                        "zp", float_type, allow_f32);
                 if (need_scale || need_zp) {
                   const ml_drift::TensorStorageType f32_2d_storage =
                       float_type == ml_drift::DataType::kFloat32
@@ -2162,21 +2156,19 @@ class CompiledMlDriftModelRunner {
                   PreparedBlockwiseScale prepared_scale =
                       BuildPreparedBlockwiseScale(
                           gpu_info, *bwq, scale_shape, info.type, float_type,
-                          default_2d_storage, f32_2d_storage, job.has_fc,
+                          default_2d_storage, f32_2d_storage, non_spatial_fc,
                           job.is_embedding);
                   LRT_TENSOR_RETURN_IF_ERROR(StorePreparedBlockwiseScale(
                       info.name, float_type, prepared_scale));
                 }
-                const bool has_scale =
-                    conversion_ctx_.shared_weight_descriptors->contains(
-                        scale_key) ||
-                    (job.has_fc && !job.is_embedding &&
-                     float_type == ml_drift::DataType::kFloat16 &&
-                     conversion_ctx_.shared_weight_descriptors->contains(
-                         f32_scale_key));
+                const bool has_scale = HasCachedBlockwiseWeightParam(
+                    *conversion_ctx_.shared_weight_descriptors, info.name,
+                    "scale", float_type, allow_f32);
                 const bool has_zp =
                     bwq->zero_points.IsSymmetric() ||
-                    conversion_ctx_.shared_weight_descriptors->contains(zp_key);
+                    HasCachedBlockwiseWeightParam(
+                        *conversion_ctx_.shared_weight_descriptors, info.name,
+                        "zp", float_type, allow_f32);
                 blockwise_params_ready = has_scale && has_zp;
               }
             }
@@ -2378,8 +2370,23 @@ class CompiledMlDriftModelRunner {
     int pow2_shift = 0;
     std::optional<ml_drift::TensorDescriptor> pow2_scale_td;
     std::optional<ml_drift::TensorDescriptor> zp_td;
+    ml_drift::DataType zp_float_type = ml_drift::DataType::kFloat32;
     absl::Status status;
   };
+
+  static bool HasCachedBlockwiseWeightParam(
+      const absl::flat_hash_map<std::string, ml_drift::TensorDescriptor>&
+          descriptors,
+      absl::string_view tensor_name, absl::string_view param_suffix,
+      ml_drift::DataType float_type, bool allow_f32_promotion) {
+    if (descriptors.contains(
+            WeightParamKey(tensor_name, param_suffix, float_type))) {
+      return true;
+    }
+    return allow_f32_promotion && float_type == ml_drift::DataType::kFloat16 &&
+           descriptors.contains(WeightParamKey(tensor_name, param_suffix,
+                                               ml_drift::DataType::kFloat32));
+  }
 
   static ml_drift::TensorStorageType DefaultBlockwiseScaleStorageType(
       const ml_drift::GpuInfo& gpu_info, ml_drift::DataType float_type) {
@@ -2408,49 +2415,48 @@ class CompiledMlDriftModelRunner {
       return result;
     }
     // Match `CreateScaleAndZeroPointToFCTensor` / `BuildPow2RescaledFp16Scale`:
-    // promote FC blockwise scales with FP16 subnormals to kFloat32 and cache
-    // the power-of-two rescaled FP16 descriptor for multi-token prefill.
-    constexpr float kMinNormalFp16Scale = 1.220703125e-4f;
-    constexpr int kMaxFp16ScalePow2Shift = 4;
-    float min_abs = std::numeric_limits<float>::infinity();
-    float max_abs = 0.0f;
-    if (has_fc && float_type == ml_drift::DataType::kFloat16) {
-      for (const float v : bwq.scales) {
-        const float abs_v = std::fabs(v);
-        if (abs_v > 0.0f) {
-          min_abs = std::min(min_abs, abs_v);
-          max_abs = std::max(max_abs, abs_v);
-        }
+    // promote blockwise scales (subnormal `< 2^-13` or `> 65504`) and
+    // overflowing zero points (`|zp| > 32768`) to `kFloat32` for non-spatial FC
+    // (`h == 1 && w == 1`) and embedding consumers, and cache pow2-rescaled
+    // FP16 scales for non-spatial FC prefill when zero points stay in FP16.
+    const bool allow_f32_promotion = has_fc || is_embedding;
+    std::vector<float> zp_floats;
+    bool promote_zp_to_f32 = false;
+    if (!bwq.zero_points.IsSymmetric()) {
+      absl::StatusOr<std::vector<float>> copied =
+          bwq.zero_points.template CopyAs<float>(bwq.scales.size());
+      if (!copied.ok()) {
+        result.status = copied.status();
+        return result;
       }
+      zp_floats = std::move(*copied);
+      promote_zp_to_f32 =
+          allow_f32_promotion && float_type == ml_drift::DataType::kFloat16 &&
+          HasOverflowFp16ZeroPoint(zp_floats, bwq.scales, weight_type);
+      result.zp_float_type =
+          promote_zp_to_f32 ? ml_drift::DataType::kFloat32 : float_type;
+      result.zp_td =
+          ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
+              gpu_info, zp_floats, scale_shape, result.zp_float_type,
+              promote_zp_to_f32 ? f32_2d_storage : default_2d_storage);
     }
-    const bool promote_to_f32 = has_fc &&
+    const bool promote_to_f32 = allow_f32_promotion &&
                                 float_type == ml_drift::DataType::kFloat16 &&
-                                min_abs < kMinNormalFp16Scale;
-    if (!promote_to_f32 || is_embedding) {
+                                NeedsFp32ScaleInFp16(bwq.scales);
+    if (!promote_to_f32) {
       result.scale_td =
           ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
               gpu_info, bwq.scales, scale_shape, float_type,
               default_2d_storage);
-    }
-    if (promote_to_f32) {
+    } else {
       result.promoted_scale_td =
           ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
               gpu_info, bwq.scales, scale_shape, ml_drift::DataType::kFloat32,
               f32_2d_storage);
-      const float max_q = weight_type == Type::kI2
-                              ? 2.0f
-                              : (weight_type == Type::kI4
-                                     ? 8.0f
-                                     : (weight_type == Type::kI8 ? 128.0f
-                                                                 : 0.0f));
-      if (max_q > 0.0f) {
-        int shift = 0;
-        while (shift < kMaxFp16ScalePow2Shift &&
-               std::ldexp(min_abs, shift) < kMinNormalFp16Scale) {
-          ++shift;
-        }
-        if (shift > 0 && std::ldexp(min_abs, shift) >= kMinNormalFp16Scale &&
-            std::ldexp(max_abs, shift) * max_q <= 1.0f) {
+      if (has_fc && !promote_zp_to_f32) {
+        const int shift =
+            ComputeFp16ScalePow2Shift(bwq.scales, zp_floats, weight_type);
+        if (shift > 0) {
           std::vector<float> rescaled(bwq.scales.size());
           for (size_t i = 0; i < bwq.scales.size(); ++i) {
             rescaled[i] = std::ldexp(bwq.scales[i], shift);
@@ -2462,18 +2468,6 @@ class CompiledMlDriftModelRunner {
                   default_2d_storage);
         }
       }
-    }
-    if (!bwq.zero_points.IsSymmetric()) {
-      absl::StatusOr<std::vector<float>> zp_floats =
-          bwq.zero_points.template CopyAs<float>(bwq.scales.size());
-      if (!zp_floats.ok()) {
-        result.status = zp_floats.status();
-        return result;
-      }
-      result.zp_td =
-          ml_drift_runner_internal::BuildBlockwiseScaleOrZpDescriptor(
-              gpu_info, *zp_floats, scale_shape, float_type,
-              default_2d_storage);
     }
     return result;
   }
@@ -2494,19 +2488,18 @@ class CompiledMlDriftModelRunner {
       }
       StoreSharedWeightDescriptor(key, std::move(*td));
     };
+    store_one(WeightParamKey(tensor_name, "scale", float_type),
+              prepared.scale_td);
     store_one(
-        absl::StrCat(tensor_name, ":scale:", static_cast<int>(float_type)),
-        prepared.scale_td);
-    store_one(absl::StrCat(tensor_name, ":scale:",
-                           static_cast<int>(ml_drift::DataType::kFloat32)),
-              prepared.promoted_scale_td);
+        WeightParamKey(tensor_name, "scale", ml_drift::DataType::kFloat32),
+        prepared.promoted_scale_td);
     if (prepared.pow2_shift > 0) {
-      store_one(absl::StrCat(tensor_name, ":scale_p2_", prepared.pow2_shift,
-                             ":",
-                             static_cast<int>(ml_drift::DataType::kFloat16)),
+      store_one(WeightParamKey(tensor_name,
+                               absl::StrCat("scale_p2_", prepared.pow2_shift),
+                               ml_drift::DataType::kFloat16),
                 prepared.pow2_scale_td);
     }
-    store_one(absl::StrCat(tensor_name, ":zp:", static_cast<int>(float_type)),
+    store_one(WeightParamKey(tensor_name, "zp", prepared.zp_float_type),
               prepared.zp_td);
     return absl::OkStatus();
   }
@@ -2548,7 +2541,12 @@ class CompiledMlDriftModelRunner {
         continue;
       }
       if (auto it = job_index.find(info->name); it != job_index.end()) {
-        if (is_fc) jobs[it->second].has_fc = true;
+        if (is_fc) {
+          if (const auto bhwc = ShapeToBHWC(info->shape);
+              bhwc.ok() && bhwc->h == 1 && bhwc->w == 1) {
+            jobs[it->second].has_fc = true;
+          }
+        }
         if (is_emb) jobs[it->second].is_embedding = true;
         continue;
       }
@@ -2579,29 +2577,24 @@ class CompiledMlDriftModelRunner {
           !conversion_ctx_.shared_weight_descriptors->contains(info->name)) {
         continue;
       }
-      const std::string scale_key =
-          absl::StrCat(info->name, ":scale:", static_cast<int>(float_type));
-      const std::string f32_scale_key = absl::StrCat(
-          info->name, ":scale:",
-          static_cast<int>(ml_drift::DataType::kFloat32));
       const bool may_have_zp =
           !bwq->zero_points.IsSymmetric() || bwq->MayHaveFloatZeroPoints();
-      const std::string zp_key =
-          absl::StrCat(info->name, ":zp:", static_cast<int>(float_type));
-      const bool scale_cached =
-          conversion_ctx_.shared_weight_descriptors->contains(scale_key) ||
-          (is_fc && float_type == ml_drift::DataType::kFloat16 &&
-           conversion_ctx_.shared_weight_descriptors->contains(f32_scale_key));
+      const bool non_spatial_fc = is_fc && ohwi.h == 1 && ohwi.w == 1;
+      const bool allow_f32 = non_spatial_fc || is_emb;
+      const bool scale_cached = HasCachedBlockwiseWeightParam(
+          *conversion_ctx_.shared_weight_descriptors, info->name, "scale",
+          float_type, allow_f32);
       const bool zp_cached =
-          !may_have_zp ||
-          conversion_ctx_.shared_weight_descriptors->contains(zp_key);
+          !may_have_zp || HasCachedBlockwiseWeightParam(
+                              *conversion_ctx_.shared_weight_descriptors,
+                              info->name, "zp", float_type, allow_f32);
       if (scale_cached && zp_cached) continue;
       job_index[info->name] = jobs.size();
       jobs.push_back(ScaleJob{.tensor_name = info->name,
                               .weight_type = info->type,
                               .shape = scale_shape,
                               .bwq = &(*bwq),
-                              .has_fc = is_fc,
+                              .has_fc = non_spatial_fc,
                               .is_embedding = is_emb});
     }
     if (jobs.empty()) return absl::OkStatus();
@@ -2865,24 +2858,19 @@ class CompiledMlDriftModelRunner {
                       !info.name.empty()) {
                     const ml_drift::DataType float_type =
                         conversion_ctx_.default_float_type;
-                    const std::string scale_key = absl::StrCat(
-                        info.name, ":scale:", static_cast<int>(float_type));
-                    const std::string f32_scale_key = absl::StrCat(
-                        info.name, ":scale:",
-                        static_cast<int>(ml_drift::DataType::kFloat32));
-                    const std::string zp_key = absl::StrCat(
-                        info.name, ":zp:", static_cast<int>(float_type));
-                    const bool has_scale =
-                        conversion_ctx_.shared_weight_descriptors->contains(
-                            scale_key) ||
-                        (float_type == ml_drift::DataType::kFloat16 &&
-                         conversion_ctx_.shared_weight_descriptors->contains(
-                             f32_scale_key));
+                    const absl::StatusOr<ml_drift::BHWC> bhwc =
+                        ShapeToBHWC(info.shape);
+                    const bool allow_f32 =
+                        bhwc.ok() && bhwc->h == 1 && bhwc->w == 1;
+                    const bool has_scale = HasCachedBlockwiseWeightParam(
+                        *conversion_ctx_.shared_weight_descriptors, info.name,
+                        "scale", float_type, allow_f32);
                     const bool has_zp =
                         (bwq->zero_points.IsSymmetric() &&
                          !bwq->MayHaveFloatZeroPoints()) ||
-                        conversion_ctx_.shared_weight_descriptors->contains(
-                            zp_key);
+                        HasCachedBlockwiseWeightParam(
+                            *conversion_ctx_.shared_weight_descriptors,
+                            info.name, "zp", float_type, allow_f32);
                     quant_ready = has_scale && has_zp;
                   }
                 }

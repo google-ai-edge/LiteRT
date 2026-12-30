@@ -1320,24 +1320,26 @@ struct MlDriftDeviceState {
                                          is_texture_packed_quantized_weight;
         if (is_quantized_weight) {
           const int scale_type_int = static_cast<int>(expected_scale_type);
-          if (!persisted_weight_names.contains(
-                  absl::StrCat(name, ":scale:", scale_type_int))) {
+          const int f32_type_int =
+              static_cast<int>(ml_drift::DataType::kFloat32);
+          // FP16 runs persist promoted scales/zero points as `<kFloat32>`
+          // (matching Metal and WebGPU warm-cache loading).
+          const auto has_param = [&](absl::string_view kind) {
+            return persisted_weight_names.contains(
+                       absl::StrCat(name, kind, scale_type_int)) ||
+                   (expected_scale_type == ml_drift::DataType::kFloat16 &&
+                    persisted_weight_names.contains(
+                        absl::StrCat(name, kind, f32_type_int)));
+          };
+          if (!has_param(":scale:")) {
             continue;
           }
           // When both `:zp:` and `.sum_i` are persisted, long-prefill INT8
           // activation convolutions require `:zp_add:` as well; do not serve a
           // bufferless stub unless `:zp_add:` is also persisted.
-          const bool has_zp_add =
-              persisted_weight_names.contains(
-                  absl::StrCat(name, ":zp_add:", scale_type_int)) ||
-              (expected_scale_type == ml_drift::DataType::kFloat16 &&
-               persisted_weight_names.contains(absl::StrCat(
-                   name, ":zp_add:",
-                   static_cast<int>(ml_drift::DataType::kFloat32))));
-          if (persisted_weight_names.contains(
-                  absl::StrCat(name, ":zp:", scale_type_int)) &&
+          if (has_param(":zp:") &&
               persisted_weight_names.contains(absl::StrCat(name, ".sum_i")) &&
-              !has_zp_add) {
+              !has_param(":zp_add:")) {
             continue;
           }
         }

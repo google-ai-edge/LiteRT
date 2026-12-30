@@ -2128,9 +2128,15 @@ class LazyBlockwiseFcTestBuffer final : public Buffer {
  public:
   LazyBlockwiseFcTestBuffer(std::vector<int4_t> data, std::vector<float> scales,
                             std::vector<float> zps)
-      : data_(std::move(data)),
-        scales_(std::move(scales)),
-        zps_(std::move(zps)) {}
+      : LazyBlockwiseFcTestBuffer(reinterpret_cast<const uint8_t*>(data.data()),
+                                  data.size(), std::move(scales),
+                                  std::move(zps)) {}
+
+  LazyBlockwiseFcTestBuffer(std::vector<int2_t> data, std::vector<float> scales,
+                            std::vector<float> zps)
+      : LazyBlockwiseFcTestBuffer(reinterpret_cast<const uint8_t*>(data.data()),
+                                  data.size(), std::move(scales),
+                                  std::move(zps)) {}
 
   static internal::TypeId TypeId() {
     return internal::TypeId::Get<LazyBlockwiseFcTestBuffer>();
@@ -2169,6 +2175,12 @@ class LazyBlockwiseFcTestBuffer final : public Buffer {
   int release_calls() const { return release_calls_; }
 
  private:
+  LazyBlockwiseFcTestBuffer(const uint8_t* bytes, size_t size,
+                            std::vector<float> scales, std::vector<float> zps)
+      : data_(bytes, bytes + size),
+        scales_(std::move(scales)),
+        zps_(std::move(zps)) {}
+
   void EnsureMaterialized() const {
     if (!materialized_.load(std::memory_order_acquire)) {
       ++materialize_calls_;
@@ -2180,12 +2192,12 @@ class LazyBlockwiseFcTestBuffer final : public Buffer {
     }
   }
 
-  std::vector<int4_t> data_;
+  std::vector<uint8_t> data_;
   std::vector<float> scales_;
   std::vector<float> zps_;
   std::weak_ptr<BlockwiseQuantization> weak_bq_;
   mutable std::atomic<bool> materialized_{false};
-  mutable std::vector<int4_t> live_data_;
+  mutable std::vector<uint8_t> live_data_;
   mutable int lock_calls_ = 0;
   mutable int materialize_calls_ = 0;
   int release_calls_ = 0;
@@ -2300,6 +2312,510 @@ TEST(CompiledMlDriftModelRunnerTest,
     }
   }
   EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(1e-3f), expected));
+}
+
+TEST(CompiledMlDriftModelRunnerTest,
+     PromotesPrepackedOverflowZpAndSubnormalScaleInFp16Streaming) {
+  constexpr int kOut = 4;
+  constexpr int kIn = 64;
+  constexpr int kBlockSize = 16;
+  constexpr int kBlocks = kOut * (kIn / kBlockSize);
+
+  std::vector<int2_t> w_q2(kOut * (kIn / 4));
+  auto get_q2 = [&](int o, int i) -> int {
+    const size_t idx = static_cast<size_t>(o) * kIn + i;
+    const int2_t& packed = w_q2[idx / 4];
+    switch (idx % 4) {
+      case 0:
+        return packed.a;
+      case 1:
+        return packed.b;
+      case 2:
+        return packed.c;
+      default:
+        return packed.d;
+    }
+  };
+  for (size_t i = 0; i < w_q2.size(); ++i) {
+    w_q2[i] = int2_t{static_cast<int8_t>((i % 4) - 2),
+                     static_cast<int8_t>(((i + 1) % 4) - 2),
+                     static_cast<int8_t>(((i + 2) % 4) - 2),
+                     static_cast<int8_t>(((i + 3) % 4) - 2)};
+  }
+  std::vector<float> scales(kBlocks);
+  std::vector<float> zps(kBlocks);
+  for (int b = 0; b < kBlocks; ++b) {
+    scales[b] = 1e-6f;
+    zps[b] = 70000.0f + static_cast<float>(b * 17);
+  }
+
+  auto lazy_buf =
+      std::make_shared<LazyBlockwiseFcTestBuffer>(w_q2, scales, zps);
+  std::weak_ptr<LazyBlockwiseFcTestBuffer> weak_buf = lazy_buf;
+  auto lazy_bq = BlockwiseQuantization::CreateLazily(
+      kBlockSize, /*quantized_dimension=*/0, kBlocks,
+      [weak_buf]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+        if (auto buf = weak_buf.lock()) {
+          return buf->EnsureParams();
+        }
+        return {};
+      },
+      BlockwiseQuantization::LazyOptions{
+          .zero_points =
+              BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat,
+      });
+  lazy_buf->BindQuantization(lazy_bq);
+
+  MlDriftClBackend::Environment shared_env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&shared_env), IsOk());
+  Runner::SharedWeightsCache shared_weights;
+  absl::flat_hash_map<std::string, std::shared_ptr<std::vector<uint8_t>>>
+      streamed_payloads;
+  shared_weights.on_pack = [&](const std::string& name,
+                               const ml_drift::TensorDescriptor& desc) {
+    auto bytes = std::make_shared<std::vector<uint8_t>>(desc.GetData().begin(),
+                                                        desc.GetData().end());
+    shared_weights.host_data.insert_or_assign(
+        name, Runner::SharedWeightsCache::HostData{
+                  .data = absl::MakeConstSpan(*bytes), .owner = bytes});
+    streamed_payloads.insert_or_assign(name, std::move(bytes));
+    return true;
+  };
+
+  TensorMLD ids({.name = "ids", .type = Type::kI32, .shape = {1, 1}});
+  TensorMLD w({.name = "token_embd.weight",
+               .type = Type::kI2,
+               .shape = {kOut, kIn},
+               .buffer = lazy_buf,
+               .quantization = lazy_bq});
+  TensorMLD y = FullyConnected(EmbeddingLookup(ids, w), w);
+  y.SetName("y");
+
+  Runner runner({ids}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                &shared_env, &shared_weights);
+  ASSERT_THAT(runner.Prepare(), IsOk());
+
+  const int f16_dt = static_cast<int>(ml_drift::DataType::kFloat16);
+  const int f32_dt = static_cast<int>(ml_drift::DataType::kFloat32);
+  EXPECT_TRUE(streamed_payloads.contains("token_embd.weight:scale:" +
+                                         std::to_string(f32_dt)));
+  EXPECT_TRUE(streamed_payloads.contains("token_embd.weight:zp:" +
+                                         std::to_string(f32_dt)));
+  EXPECT_FALSE(streamed_payloads.contains("token_embd.weight:scale:" +
+                                          std::to_string(f16_dt)));
+  EXPECT_FALSE(streamed_payloads.contains("token_embd.weight:zp:" +
+                                          std::to_string(f16_dt)));
+
+  shared_weights.on_pack = nullptr;
+  if (!shared_env.IsSupported(ml_drift::CalculationsPrecision::kF32F16)) {
+    return;
+  }
+  ASSERT_THAT(runner.BuildModel(), IsOk());
+
+  const int token_id = 1;
+  TensorMLD fed_ids({.name = "ids",
+                     .type = Type::kI32,
+                     .shape = {1, 1},
+                     .buffer = std::vector<int32_t>{token_id}});
+  ASSERT_THAT(runner.SetInput("ids", fed_ids), IsOk());
+  ASSERT_THAT(runner.Run(), IsOk());
+  LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                  runner.GetFloatOutput("y"));
+  ASSERT_EQ(actual.size(), kOut);
+
+  std::vector<float> emb(kIn);
+  for (int i = 0; i < kIn; ++i) {
+    const int blk = token_id * (kIn / kBlockSize) + (i / kBlockSize);
+    emb[i] = (static_cast<float>(get_q2(token_id, i)) - zps[blk]) * scales[blk];
+  }
+  std::vector<float> expected(kOut, 0.0f);
+  for (int o = 0; o < kOut; ++o) {
+    for (int i = 0; i < kIn; ++i) {
+      const int blk = o * (kIn / kBlockSize) + (i / kBlockSize);
+      const float w_f =
+          (static_cast<float>(get_q2(o, i)) - zps[blk]) * scales[blk];
+      expected[o] += emb[i] * w_f;
+    }
+  }
+  EXPECT_THAT(actual, testing::Pointwise(testing::FloatNear(5e-2f), expected));
+}
+
+TEST(CompiledMlDriftModelRunnerTest,
+     PromotesPrepackedOverflowScaleOverflowZpAndUntiedEmbeddingInFp16) {
+  constexpr int kOut = 4;
+  constexpr int kIn = 64;
+  constexpr int kBlockSize = 32;
+  constexpr int kBlocks = kOut * (kIn / kBlockSize);  // 2 blocks per row.
+
+  MlDriftClBackend::Environment shared_env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&shared_env), IsOk());
+  const int f16_dt = static_cast<int>(ml_drift::DataType::kFloat16);
+  const int f32_dt = static_cast<int>(ml_drift::DataType::kFloat32);
+
+  // 1) Materialized INT8 FC (`PrepareBlockwiseScalesAndZps`): normal FP16 scale
+  // + zero point needing `+128` headroom (`65400`) and overflowing scale
+  // (`70000 > 65504`).
+  {
+    std::vector<int8_t> w_i8(kOut * kIn);
+    for (int o = 0; o < kOut; ++o) {
+      for (int i = 0; i < kIn; ++i) {
+        w_i8[o * kIn + i] = static_cast<int8_t>(((o * 7 + i) % 11) - 5);
+      }
+    }
+    std::vector<float> scales(kBlocks);
+    std::vector<float> zps(kBlocks);
+    for (int o = 0; o < kOut; ++o) {
+      scales[o * 2] = 2e-4f;
+      zps[o * 2] = 65400.0f;
+      scales[o * 2 + 1] = 70000.0f;
+      zps[o * 2 + 1] = 0.0f;
+    }
+    auto w_buf = OwningCpuBuffer::Allocate<Type::kI8>(w_i8.size());
+    absl::c_copy(w_i8, w_buf->Span<int8_t>().begin());
+
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+    TensorMLD w({.name = "fc_i8_overflow.weight",
+                 .type = Type::kI8,
+                 .shape = {kOut, kIn},
+                 .buffer = w_buf,
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     scales, ZeroPoints::Float(zps), kBlockSize,
+                     /*quantized_dimension=*/0)});
+    TensorMLD y = FullyConnected(x, w);
+    y.SetName("y");
+
+    Runner::SharedWeightsCache shared_weights;
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                  &shared_env, &shared_weights);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+
+    EXPECT_TRUE(shared_weights.descriptors.contains(
+        "fc_i8_overflow.weight:scale:" + std::to_string(f32_dt)));
+    EXPECT_TRUE(shared_weights.descriptors.contains(
+        "fc_i8_overflow.weight:zp:" + std::to_string(f32_dt)));
+    EXPECT_FALSE(shared_weights.descriptors.contains(
+        "fc_i8_overflow.weight:zp:" + std::to_string(f16_dt)));
+
+    if (shared_env.IsSupported(ml_drift::CalculationsPrecision::kF32F16)) {
+      ASSERT_THAT(runner.BuildModel(), IsOk());
+      std::vector<float> x_vals(kIn);
+      for (int i = 0; i < kIn; ++i) {
+        x_vals[i] = (i < kBlockSize) ? 0.25f : 1e-5f;
+      }
+      TensorMLD fed_x({.name = "x",
+                       .type = Type::kFP32,
+                       .shape = {1, kIn},
+                       .buffer = x_vals});
+      ASSERT_THAT(runner.SetInput("x", fed_x), IsOk());
+      ASSERT_THAT(runner.Run(), IsOk());
+      LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                      runner.GetFloatOutput("y"));
+      ASSERT_EQ(actual.size(), kOut);
+
+      std::vector<float> expected(kOut, 0.0f);
+      for (int o = 0; o < kOut; ++o) {
+        for (int i = 0; i < kIn; ++i) {
+          const int blk = o * 2 + (i / kBlockSize);
+          const float w_f =
+              (static_cast<float>(w_i8[o * kIn + i]) - zps[blk]) * scales[blk];
+          expected[o] += x_vals[i] * w_f;
+        }
+        ASSERT_TRUE(std::isfinite(actual[o]));
+      }
+      EXPECT_THAT(actual,
+                  testing::Pointwise(testing::FloatNear(0.25f), expected));
+    }
+  }
+
+  // 2) Lazy FC-only INT4 weight (`only_fc_consumers == true`) streams promoted
+  //    `:scale:<kFloat32>` + `:zp:<kFloat32>` and immediately evicts host data.
+  {
+    std::vector<int4_t> w_q4(kOut * (kIn / 2));
+    for (size_t i = 0; i < w_q4.size(); ++i) {
+      w_q4[i] = int4_t{static_cast<int8_t>((i % 7) - 3),
+                       static_cast<int8_t>(((i + 2) % 7) - 3)};
+    }
+    std::vector<float> scales(kBlocks, 1e-6f);
+    std::vector<float> zps(kBlocks, 40000.0f);
+    auto lazy_buf =
+        std::make_shared<LazyBlockwiseFcTestBuffer>(w_q4, scales, zps);
+    std::weak_ptr<LazyBlockwiseFcTestBuffer> weak_buf = lazy_buf;
+    auto lazy_bq = BlockwiseQuantization::CreateLazily(
+        kBlockSize, /*quantized_dimension=*/0, kBlocks,
+        [weak_buf]() -> BlockwiseQuantization::MaterializedBlockwiseParams {
+          if (auto buf = weak_buf.lock()) {
+            return buf->EnsureParams();
+          }
+          return {};
+        },
+        BlockwiseQuantization::LazyOptions{
+            .zero_points =
+                BlockwiseQuantization::ZeroPointPresence::kMayHaveFloat,
+        });
+    lazy_buf->BindQuantization(lazy_bq);
+
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+    TensorMLD w({.name = "lazy_fc_fp16.weight",
+                 .type = Type::kI4,
+                 .shape = {kOut, kIn},
+                 .buffer = lazy_buf,
+                 .quantization = lazy_bq});
+    TensorMLD y = FullyConnected(x, w);
+    y.SetName("y");
+
+    Runner::SharedWeightsCache shared_weights;
+    absl::flat_hash_map<std::string, std::shared_ptr<std::vector<uint8_t>>>
+        streamed;
+    shared_weights.on_pack = [&](const std::string& name,
+                                 const ml_drift::TensorDescriptor& desc) {
+      auto bytes = std::make_shared<std::vector<uint8_t>>(
+          desc.GetData().begin(), desc.GetData().end());
+      shared_weights.host_data.insert_or_assign(
+          name, Runner::SharedWeightsCache::HostData{
+                    .data = absl::MakeConstSpan(*bytes), .owner = bytes});
+      streamed.insert_or_assign(name, std::move(bytes));
+      return true;
+    };
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                  &shared_env, &shared_weights);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_FALSE(lazy_buf->IsMaterialized());
+    EXPECT_FALSE(lazy_bq->IsMaterialized());
+    EXPECT_TRUE(streamed.contains("lazy_fc_fp16.weight:scale:" +
+                                  std::to_string(f32_dt)));
+    EXPECT_TRUE(
+        streamed.contains("lazy_fc_fp16.weight:zp:" + std::to_string(f32_dt)));
+    EXPECT_FALSE(
+        streamed.contains("lazy_fc_fp16.weight:zp:" + std::to_string(f16_dt)));
+  }
+
+  // 3) Untied INT4 EmbeddingLookup (`has_fc == false`, `is_embedding == true`):
+  // subnormal scale and overflowing zero point must promote to `kFloat32`.
+  {
+    std::vector<int4_t> w_q4(kOut * (kIn / 2));
+    for (size_t i = 0; i < w_q4.size(); ++i) {
+      w_q4[i] = int4_t{static_cast<int8_t>((i % 7) - 3),
+                       static_cast<int8_t>(((i + 2) % 7) - 3)};
+    }
+    std::vector<float> scales(kBlocks, 1e-6f);
+    std::vector<float> zps(kBlocks, 40000.0f);
+    auto w_buf = OwningCpuBuffer::Allocate<Type::kI4>(kOut * kIn);
+    absl::c_copy(w_q4, w_buf->Span<int4_t>().begin());
+
+    TensorMLD ids({.name = "ids", .type = Type::kI32, .shape = {1, 1}});
+    TensorMLD w({.name = "untied_emb.weight",
+                 .type = Type::kI4,
+                 .shape = {kOut, kIn},
+                 .buffer = w_buf,
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     scales, ZeroPoints::Float(zps), kBlockSize,
+                     /*quantized_dimension=*/0)});
+    TensorMLD y = EmbeddingLookup(ids, w);
+    y.SetName("y");
+
+    Runner::SharedWeightsCache shared_weights;
+    Runner runner({ids}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                  &shared_env, &shared_weights);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+
+    EXPECT_TRUE(shared_weights.descriptors.contains("untied_emb.weight:scale:" +
+                                                    std::to_string(f32_dt)));
+    EXPECT_TRUE(shared_weights.descriptors.contains("untied_emb.weight:zp:" +
+                                                    std::to_string(f32_dt)));
+    EXPECT_FALSE(shared_weights.descriptors.contains(
+        "untied_emb.weight:scale:" + std::to_string(f16_dt)));
+    EXPECT_FALSE(shared_weights.descriptors.contains("untied_emb.weight:zp:" +
+                                                     std::to_string(f16_dt)));
+
+    if (!shared_env.IsSupported(ml_drift::CalculationsPrecision::kF32F16)) {
+      return;
+    }
+    ASSERT_THAT(runner.BuildModel(), IsOk());
+    const int token_id = 2;
+    TensorMLD fed_ids({.name = "ids",
+                       .type = Type::kI32,
+                       .shape = {1, 1},
+                       .buffer = std::vector<int32_t>{token_id}});
+    ASSERT_THAT(runner.SetInput("ids", fed_ids), IsOk());
+    ASSERT_THAT(runner.Run(), IsOk());
+    LRT_TENSOR_ASSERT_OK_AND_ASSIGN(std::vector<float> actual,
+                                    runner.GetFloatOutput("y"));
+    ASSERT_EQ(actual.size(), kIn);
+
+    std::vector<float> expected(kIn);
+    for (int i = 0; i < kIn; ++i) {
+      const size_t pair_idx = (static_cast<size_t>(token_id) * kIn + i) / 2;
+      const int q = (i % 2 == 0) ? w_q4[pair_idx].a : w_q4[pair_idx].b;
+      const int blk = token_id * (kIn / kBlockSize) + (i / kBlockSize);
+      expected[i] = (static_cast<float>(q) - zps[blk]) * scales[blk];
+    }
+    EXPECT_THAT(actual,
+                testing::Pointwise(testing::FloatNear(1e-2f), expected));
+  }
+}
+
+TEST(CompiledMlDriftModelRunnerTest,
+     MixedFp16ScaleFp32ZpPow2GuardsAndSpatialFcInFp16) {
+  constexpr int kOut = 4;
+  constexpr int kIn = 64;
+  constexpr int kBlockSize = 32;
+  constexpr int kBlocks = kOut * (kIn / kBlockSize);
+
+  MlDriftClBackend::Environment shared_env;
+  ASSERT_THAT(MlDriftClBackend::InitEnvironment(&shared_env), IsOk());
+
+  std::vector<int8_t> w_i8(kOut * kIn, 1);
+  auto w_i8_buf = OwningCpuBuffer::Allocate<Type::kI8>(w_i8.size());
+  absl::c_copy(w_i8, w_i8_buf->Span<int8_t>().begin());
+
+  // 1) Mixed: normal FP16 scales with overflowing ZP (`|zp| > 32768`) keeps
+  //    `:scale:<kFloat16>` and promotes only `:zp:<kFloat32>`.
+  {
+    std::vector<float> scales(kBlocks, 2e-4f);
+    std::vector<float> zps(kBlocks, 0.0f);
+    for (int o = 0; o < kOut; ++o) {
+      zps[o * 2] = 65400.0f;
+    }
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+    TensorMLD w({.name = "fc_mixed_zp.weight",
+                 .type = Type::kI8,
+                 .shape = {kOut, kIn},
+                 .buffer = w_i8_buf,
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     scales, ZeroPoints::Float(zps), kBlockSize,
+                     /*quantized_dimension=*/0)});
+    TensorMLD y = FullyConnected(x, w);
+    y.SetName("y");
+
+    Runner::SharedWeightsCache shared_weights;
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                  &shared_env, &shared_weights);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_TRUE(shared_weights.descriptors.contains(WeightParamKey(
+        "fc_mixed_zp.weight", "scale", ml_drift::DataType::kFloat16)));
+    EXPECT_FALSE(shared_weights.descriptors.contains(WeightParamKey(
+        "fc_mixed_zp.weight", "scale", ml_drift::DataType::kFloat32)));
+    EXPECT_TRUE(shared_weights.descriptors.contains(WeightParamKey(
+        "fc_mixed_zp.weight", "zp", ml_drift::DataType::kFloat32)));
+    EXPECT_FALSE(shared_weights.descriptors.contains(WeightParamKey(
+        "fc_mixed_zp.weight", "zp", ml_drift::DataType::kFloat16)));
+  }
+
+  // 1b) Product overflow: `scale` and `zp` each fit in FP16 individually, but
+  //     `|scale| * (max_q + |zp|) > 65504`, so `:zp:` promotes to `kFloat32`.
+  {
+    std::vector<float> scales(kBlocks, 10.0f);
+    std::vector<float> zps(kBlocks, 10000.0f);
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+    TensorMLD w({.name = "fc_zp_prod_ovf.weight",
+                 .type = Type::kI8,
+                 .shape = {kOut, kIn},
+                 .buffer = w_i8_buf,
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     scales, ZeroPoints::Float(zps), kBlockSize,
+                     /*quantized_dimension=*/0)});
+    TensorMLD y = FullyConnected(x, w);
+    y.SetName("y");
+
+    Runner::SharedWeightsCache shared_weights;
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                  &shared_env, &shared_weights);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_TRUE(shared_weights.descriptors.contains(WeightParamKey(
+        "fc_zp_prod_ovf.weight", "scale", ml_drift::DataType::kFloat16)));
+    EXPECT_TRUE(shared_weights.descriptors.contains(WeightParamKey(
+        "fc_zp_prod_ovf.weight", "zp", ml_drift::DataType::kFloat32)));
+    EXPECT_FALSE(shared_weights.descriptors.contains(WeightParamKey(
+        "fc_zp_prod_ovf.weight", "zp", ml_drift::DataType::kFloat16)));
+  }
+
+  // 2) Pow2 rescaling skips when ZP is promoted to FP32 or when
+  //    `|s| * (max_q + |zp|) * 2^shift` exceeds FP16 headroom, and caches
+  //    `:scale_p2_4:<kFloat16>` when offsets stay within headroom.
+  auto make_q2_buf = [&] {
+    std::vector<int2_t> w_q2(kOut * (kIn / 4), int2_t{0, 1, -1, 0});
+    auto buf = OwningCpuBuffer::Allocate<Type::kI2>(kOut * kIn);
+    absl::c_copy(w_q2, buf->Span<int2_t>().begin());
+    return buf;
+  };
+  struct Pow2Case {
+    std::string name;
+    float hi_scale;
+    float hi_zp;
+    bool expect_pow2;
+  };
+  const Pow2Case pow2_cases[] = {
+      {"fc_pow2_zp_f32.weight", 1e-5f, 40000.0f, false},
+      {"fc_pow2_zp_ovf.weight", 0.03f, 30000.0f, false},
+      {"fc_pow2_zp_ok.weight", 0.03f, 1.0f, true},
+  };
+  for (const auto& tc : pow2_cases) {
+    SCOPED_TRACE(tc.name);
+    std::vector<float> scales(kBlocks);
+    std::vector<float> zps(kBlocks);
+    for (int o = 0; o < kOut; ++o) {
+      scales[o * 2] = 1e-5f;
+      zps[o * 2] = 0.0f;
+      scales[o * 2 + 1] = tc.hi_scale;
+      zps[o * 2 + 1] = tc.hi_zp;
+    }
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kIn}});
+    TensorMLD w({.name = tc.name,
+                 .type = Type::kI2,
+                 .shape = {kOut, kIn},
+                 .buffer = make_q2_buf(),
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     scales, ZeroPoints::Float(zps), kBlockSize,
+                     /*quantized_dimension=*/0)});
+    TensorMLD y = FullyConnected(x, w);
+    y.SetName("y");
+
+    Runner::SharedWeightsCache shared_weights;
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                  &shared_env, &shared_weights);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_TRUE(shared_weights.descriptors.contains(
+        WeightParamKey(tc.name, "scale", ml_drift::DataType::kFloat32)));
+    EXPECT_EQ(
+        shared_weights.descriptors.contains(
+            WeightParamKey(tc.name, "scale_p2_4", ml_drift::DataType::kFloat16)),
+        tc.expect_pow2);
+  }
+
+  // 3) Spatial (`h > 1`) blockwise FC weights must not promote scales or ZPs
+  //    to FP32 during pre-packing, matching `arithmetic_ml_drift.cc`.
+  {
+    constexpr int kH = 2;
+    auto spatial_buf =
+        OwningCpuBuffer::Allocate<Type::kI8>(kOut * kH * kIn);
+    absl::Span<int8_t> spatial_span = spatial_buf->Span<int8_t>();
+    absl::c_fill(spatial_span, int8_t{1});
+    std::vector<float> scales(kBlocks, 1e-6f);
+    std::vector<float> zps(kBlocks, 40000.0f);
+    TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, kH * kIn}});
+    TensorMLD w({.name = "spatial_fc_bwq.weight",
+                 .type = Type::kI8,
+                 .shape = {kOut, kH, 1, kIn},
+                 .buffer = spatial_buf,
+                 .quantization = std::make_shared<BlockwiseQuantization>(
+                     scales, ZeroPoints::Float(zps), kBlockSize,
+                     /*quantized_dimension=*/0)});
+    TensorMLD y = FullyConnected(x, w);
+    y.SetName("y");
+
+    Runner::SharedWeightsCache shared_weights;
+    Runner runner({x}, {y}, ml_drift::CalculationsPrecision::kF32F16,
+                  &shared_env, &shared_weights);
+    ASSERT_THAT(runner.Prepare(), IsOk());
+    EXPECT_TRUE(shared_weights.descriptors.contains(WeightParamKey(
+        "spatial_fc_bwq.weight", "scale", ml_drift::DataType::kFloat16)));
+    EXPECT_TRUE(shared_weights.descriptors.contains(WeightParamKey(
+        "spatial_fc_bwq.weight", "zp", ml_drift::DataType::kFloat16)));
+    EXPECT_FALSE(shared_weights.descriptors.contains(WeightParamKey(
+        "spatial_fc_bwq.weight", "scale", ml_drift::DataType::kFloat32)));
+    EXPECT_FALSE(shared_weights.descriptors.contains(WeightParamKey(
+        "spatial_fc_bwq.weight", "zp", ml_drift::DataType::kFloat32)));
+  }
 }
 
 }  // namespace

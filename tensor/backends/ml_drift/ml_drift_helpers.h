@@ -16,12 +16,14 @@ limitations under the License.
 #ifndef THIRD_PARTY_ODML_LITERT_TENSOR_BACKENDS_ML_DRIFT_ML_DRIFT_HELPERS_H_
 #define THIRD_PARTY_ODML_LITERT_TENSOR_BACKENDS_ML_DRIFT_ML_DRIFT_HELPERS_H_
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/base/nullability.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/functional/any_invocable.h"  // from @com_google_absl
@@ -32,6 +34,7 @@ limitations under the License.
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
+#include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/gpu_model_builder.h"  // from @ml_drift
 #include "ml_drift/common/model_hints.h"  // from @ml_drift
@@ -280,6 +283,125 @@ absl::Status CheckOutputSameNumElements(MlDriftBuildContext& ctx, const T& op) {
 template <typename T>
 absl::Status CheckGpuOpOk(MlDriftBuildContext& ctx, const T& op) {
   return CheckOutputSameNumElements(ctx, op);
+}
+
+// Smallest magnitude kept in FP16 for quantized FC weight scales: 2^-13 gives
+// a 2x margin above the IEEE-754 binary16 smallest normal (2^-14 = 6.1035e-5).
+// Smaller nonzero scales flush to 0.0 on GPUs with FP16 FTZ (e.g. Adreno 750
+// under `-cl-fast-relaxed-math`) or lose mantissa precision on other GPUs.
+inline constexpr float kMinNormalFp16Scale = 1.220703125e-4f;
+inline constexpr float kMaxNormalFp16Value = 65504.0f;
+// Leaves headroom for the unsigned storage range shift (`<= 128` for `kI8`)
+// added to `zero_point` in FP16 quantized FC kernels (`range_shift + zp`).
+inline constexpr float kMaxSafeFp16ZeroPoint = 32768.0f;
+// Largest power-of-two shift applied to FP16-subnormal FC scales on the
+// multi-token path so FP16 output headroom stays at least +-4094 before `*
+// 2^-s`.
+inline constexpr int kMaxFp16ScalePow2Shift = 4;
+
+// Returns true when any nonzero scale requires `kFloat32` to avoid FP16 FTZ
+// underflow (`< kMinNormalFp16Scale`) or FP16 overflow (`> 65504`).
+inline bool NeedsFp32ScaleInFp16(absl::Span<const float> values) {
+  return absl::c_any_of(values, [](float v) {
+    const float abs_v = std::fabs(v);
+    return (abs_v > 0.0f && abs_v < kMinNormalFp16Scale) ||
+           abs_v > kMaxNormalFp16Value;
+  });
+}
+
+inline float MaxQuantizedWeightMagnitude(Type weight_type) {
+  switch (weight_type) {
+    case Type::kI2:
+      return 2.0f;
+    case Type::kI4:
+      return 8.0f;
+    case Type::kI8:
+      return 128.0f;
+    default:
+      return 0.0f;
+  }
+}
+
+// Returns true when any zero point exceeds the safe FP16 range-shift headroom
+// (`|zp| > kMaxSafeFp16ZeroPoint`) or when `|scale| * (max_q + |zp|)` would
+// overflow `half4` (`> kMaxNormalFp16Value`) when computing
+// `-w_scale * (range_shift + w_zp)`.
+inline bool HasOverflowFp16ZeroPoint(absl::Span<const float> values,
+                                     absl::Span<const float> scales,
+                                     Type weight_type) {
+  const float max_q = MaxQuantizedWeightMagnitude(weight_type);
+  for (size_t i = 0; i < values.size(); ++i) {
+    const float abs_zp = std::fabs(values[i]);
+    if (abs_zp > kMaxSafeFp16ZeroPoint) {
+      return true;
+    }
+    if (!scales.empty()) {
+      const float s = scales.size() == 1
+                          ? scales[0]
+                          : (i < scales.size() ? scales[i] : 0.0f);
+      if (std::fabs(s) * (max_q + abs_zp) > kMaxNormalFp16Value) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Returns the smallest power-of-two shift in `[1, kMaxFp16ScalePow2Shift]` that
+// lifts every nonzero `raw_scales` entry to at least `kMinNormalFp16Scale`,
+// keeping `|s| * max_q * 2^shift <= 1.0` and (when `zero_points` is non-empty)
+// keeping the rescaled affine offset `|s| * (max_q + |zp|) * 2^shift` within
+// `kMaxNormalFp16Value / 2^kMaxFp16ScalePow2Shift` so
+// `-w_scale * (range_shift + w_zp)` stays inside FP16 headroom. Returns `0`
+// when no shift is needed or no valid shift exists.
+inline int ComputeFp16ScalePow2Shift(absl::Span<const float> raw_scales,
+                                     absl::Span<const float> zero_points,
+                                     Type weight_type) {
+  const float max_q = MaxQuantizedWeightMagnitude(weight_type);
+  if (raw_scales.empty() || max_q <= 0.0f) {
+    return 0;
+  }
+  float min_abs = 0.0f;
+  float max_abs = 0.0f;
+  for (const float v : raw_scales) {
+    const float abs_v = std::fabs(v);
+    if (abs_v > 0.0f) {
+      if (min_abs == 0.0f || abs_v < min_abs) min_abs = abs_v;
+      if (abs_v > max_abs) max_abs = abs_v;
+    }
+  }
+  if (min_abs == 0.0f || !(min_abs < kMinNormalFp16Scale)) {
+    return 0;
+  }
+  int shift = 0;
+  while (shift < kMaxFp16ScalePow2Shift &&
+         std::ldexp(min_abs, shift) < kMinNormalFp16Scale) {
+    ++shift;
+  }
+  if (std::ldexp(min_abs, shift) < kMinNormalFp16Scale ||
+      std::ldexp(max_abs, shift) * max_q > 1.0f) {
+    return 0;
+  }
+  constexpr float kMaxRescaledFp16Offset =
+      kMaxNormalFp16Value / static_cast<float>(1 << kMaxFp16ScalePow2Shift);
+  for (size_t i = 0; i < zero_points.size(); ++i) {
+    const float s = raw_scales.size() == 1
+                        ? raw_scales[0]
+                        : (i < raw_scales.size() ? raw_scales[i] : max_abs);
+    if (std::ldexp(std::fabs(s), shift) * (max_q + std::fabs(zero_points[i])) >
+        kMaxRescaledFp16Offset) {
+      return 0;
+    }
+  }
+  return shift;
+}
+
+// Shared descriptor cache key for `<tensor_name>:<param_suffix>:<dtype>`.
+inline std::string WeightParamKey(absl::string_view tensor_name,
+                                  absl::string_view param_suffix,
+                                  ml_drift::DataType param_type) {
+  return absl::StrCat(tensor_name, ":", param_suffix, ":",
+                      static_cast<int>(param_type));
 }
 }  // namespace litert::tensor
 

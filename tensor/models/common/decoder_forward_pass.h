@@ -609,9 +609,20 @@ class RuntimeBackend {
   // weights with per-block `float_zero_points` (e.g. ML Drift and YNNPACK).
   virtual bool SupportsBlockwiseInt2() const { return false; }
   // True when the backend supports `Type::kI2` and `block_size = 16` blockwise
-  // weights, enabling lossless GGUF `Q2_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`
-  // unpacking without re-quantizing to `block_size = 32` `Type::kI4`/`kI8`.
+  // weights, enabling lossless GGUF `Q2_K`, `Q3_K`, `Q5_0`, `Q5_1`, `Q6_K`,
+  // `IQ4_NL`, and `IQ4_XS` unpacking without re-quantizing to `block_size = 32`
+  // `Type::kI4`/`kI8` (e.g. YNNPACK and ML Drift).
   virtual bool SupportsNativeSubblockQuantization() const { return false; }
+  // True when stacked 3-D MoE expert matrices (`*_exps.weight`) also support
+  // unclamped native sub-block weights (`Type::kI2`, `block_size = 16`, and
+  // FP32 scale/zero-point promotion). Backends whose fused MoE kernels lack
+  // those paths (e.g. ML Drift) return `false` so dense projections stay
+  // lossless while stacked experts fall back to `block_size = 32` `Type::kI4`
+  // (`Q2_K`/`Q3_K`/`IQ4_NL`/`IQ4_XS`), paired `Type::kI8` (`Q6_K`), or
+  // per-channel `Type::kI8` (`Q5_0`/`Q5_1`).
+  virtual bool SupportsNativeSubblockStackedExperts() const {
+    return SupportsNativeSubblockQuantization();
+  }
   // Opens any persistent on-disk weight cache before graph construction so
   // `HasPreloadedWeight` can skip redundant checkpoint unpacking and load-time
   // re-quantization on warm starts.
