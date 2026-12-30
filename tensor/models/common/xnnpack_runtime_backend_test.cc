@@ -19,6 +19,7 @@ limitations under the License.
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -5632,6 +5633,212 @@ TEST(SharedXnnpackStateTest, PrepackGraphWeightsRecordsStatsOnSingleWorker) {
   EXPECT_EQ(single_stats.workers, 1u);
   EXPECT_EQ(single_stats.sum_us, single_stats.max_task_us);
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+TEST(SharedXnnpackStateTest, RejectsWritableParentDirAndUnsafeTargetsOnPosix) {
+  constexpr int kDim = 32;
+  constexpr absl::string_view kModelToken = "posix_cache_tok";
+  std::vector<float> w_vals(kDim * kDim, 0.0f);
+  w_vals[0] = 1.5f;
+  TensorHandle w({.name = "blk.0.attn_q.weight",
+                  .type = Type::kFP32,
+                  .shape = {kDim, kDim},
+                  .buffer = w_vals});
+  DecoderLayout layout;
+  layout.hidden_size = kDim;
+  layout.vocab_size = kDim;
+  Tensor<XnnpackMixinTag> x(
+      {.name = "x", .type = Type::kFP32, .shape = {1, kDim}});
+  TensorHandle out(FullyConnected(x, Tensor<XnnpackMixinTag>(w)));
+  const uint64_t model_hash = ComputeModelCompatibilityHash(layout, {out});
+
+  auto make_dir = [](absl::string_view name, mode_t mode) {
+    const std::string dir = absl::StrCat(::testing::TempDir(), "/", name);
+    mkdir(dir.c_str(), 0700);
+    chmod(dir.c_str(), mode);
+    return dir;
+  };
+  auto read_bytes = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    EXPECT_TRUE(in.good());
+    const std::streamoff sz = in.tellg();
+    std::string data(sz > 0 ? static_cast<size_t>(sz) : 0, '\0');
+    in.seekg(0, std::ios::beg);
+    if (!data.empty()) in.read(data.data(), static_cast<std::streamsize>(sz));
+    return data;
+  };
+  auto write_bytes = [](const std::string& path, const std::string& data) {
+    std::ofstream out_file(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out_file.good());
+    out_file.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(out_file.good());
+  };
+  auto expect_no_tmp_files = [](const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    ASSERT_NE(d, nullptr);
+    const absl::Cleanup close_d = [d] { closedir(d); };
+    while (dirent* ent = readdir(d)) {
+      EXPECT_EQ(std::strstr(ent->d_name, ".tmp."), nullptr)
+          << "Unexpected leftover temp file: " << ent->d_name;
+    }
+  };
+  auto save_once = [&](const std::string& path) {
+    SharedXnnpackState state(path, SharedXnnpackState::kDefaultKvStrideAlignment,
+                             std::string(kModelToken));
+    ASSERT_OK(state.EnsureInitialized());
+    state.PrepareWeightCacheForModel(model_hash);
+    ASSERT_OK_AND_ASSIGN(XnnpackRunner runner, XnnpackRunner::Create({out}));
+    runner.SetWeightsCache(state.weights_cache());
+    runner.SetWorkspace(state.workspace());
+    state.SetFinalized(false);
+    ASSERT_OK(runner.PrepareRuntime());
+    state.SetFinalized(true);
+    state.SaveWeightCacheIfNeeded();
+  };
+  auto has_preloaded = [&](const std::string& path) {
+    SharedXnnpackState state(path, SharedXnnpackState::kDefaultKvStrideAlignment,
+                             std::string(kModelToken));
+    EXPECT_OK(state.EnsureInitialized());
+    state.PrepareWeightCacheForModel(model_hash);
+    return state.HasPreloadedDiskCache();
+  };
+  auto can_begin_stream = [&](const std::string& path) {
+    SharedXnnpackState state(path, SharedXnnpackState::kDefaultKvStrideAlignment,
+                             std::string(kModelToken));
+    EXPECT_OK(state.EnsureInitialized());
+    state.PrepareWeightCacheForModel(model_hash);
+    return state.BeginColdDiskCacheStream();
+  };
+
+  // Positive baseline: save and preload a valid cache in a private directory.
+  const std::string priv_dir = make_dir("xnwc_private", 0700);
+  const std::string valid_path = absl::StrCat(priv_dir, "/valid.xnwc");
+  save_once(valid_path);
+  ASSERT_TRUE(has_preloaded(valid_path));
+  const std::string valid_bytes = read_bytes(valid_path);
+  ASSERT_FALSE(valid_bytes.empty());
+
+  // World-writable (0777) and group-writable (0770) parent directories are
+  // rejected for load, save, and streaming.
+  const std::string writable_dir = make_dir("xnwc_writable", 0700);
+  const std::string group_writable_dir = make_dir("xnwc_group_writable", 0700);
+  const std::string writable_existing =
+      absl::StrCat(writable_dir, "/existing.xnwc");
+  const std::string group_existing =
+      absl::StrCat(group_writable_dir, "/existing.xnwc");
+  write_bytes(writable_existing, valid_bytes);
+  write_bytes(group_existing, valid_bytes);
+  chmod(writable_dir.c_str(), 0777);
+  chmod(group_writable_dir.c_str(), 0770);
+  for (const auto& [dir, existing] :
+       std::vector<std::pair<std::string, std::string>>{
+           {writable_dir, writable_existing},
+           {group_writable_dir, group_existing}}) {
+    EXPECT_FALSE(has_preloaded(existing));
+    const std::string new_path = absl::StrCat(dir, "/cache.xnwc");
+    save_once(new_path);
+    struct stat st{};
+    EXPECT_NE(lstat(new_path.c_str(), &st), 0);
+    EXPECT_FALSE(can_begin_stream(new_path));
+  }
+
+  // Symlink (to a valid cache), FIFO, group-writable (0660), and world-writable
+  // (0602) existing targets are rejected without loading, blocking, or
+  // clobbering.
+  const std::string link = absl::StrCat(priv_dir, "/link.xnwc");
+  ASSERT_EQ(symlink(valid_path.c_str(), link.c_str()), 0);
+  const std::string fifo = absl::StrCat(priv_dir, "/fifo.xnwc");
+  ASSERT_EQ(mkfifo(fifo.c_str(), 0600), 0);
+  const std::string group_file = absl::StrCat(priv_dir, "/group.xnwc");
+  const std::string world_file = absl::StrCat(priv_dir, "/world.xnwc");
+  write_bytes(group_file, valid_bytes);
+  write_bytes(world_file, valid_bytes);
+  chmod(group_file.c_str(), 0660);
+  chmod(world_file.c_str(), 0602);
+
+  for (const std::string& bad : {link, fifo, group_file, world_file}) {
+    EXPECT_FALSE(has_preloaded(bad));
+    save_once(bad);
+    EXPECT_FALSE(can_begin_stream(bad));
+  }
+  struct stat st{};
+  ASSERT_EQ(lstat(link.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISLNK(st.st_mode));
+  ASSERT_EQ(lstat(fifo.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISFIFO(st.st_mode));
+  ASSERT_EQ(lstat(group_file.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_EQ(st.st_mode & 0777, 0660);
+  EXPECT_EQ(read_bytes(group_file), valid_bytes);
+  ASSERT_EQ(lstat(world_file.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_EQ(st.st_mode & 0777, 0602);
+  EXPECT_EQ(read_bytes(world_file), valid_bytes);
+
+  // Embedded NUL bytes in cache paths are rejected before creating/truncating
+  // the prefix.
+  const std::string nul_prefix = absl::StrCat(priv_dir, "/nul_cache.xnwc");
+  const std::string nul_path =
+      absl::StrCat(nul_prefix, absl::string_view("\0extra", 6));
+  EXPECT_FALSE(has_preloaded(nul_path));
+  save_once(nul_path);
+  EXPECT_FALSE(can_begin_stream(nul_path));
+  EXPECT_NE(lstat(nul_prefix.c_str(), &st), 0);
+
+  // Cold-stream finish rejects replacing a symlink planted after begin.
+  const std::string planted_path = absl::StrCat(priv_dir, "/planted.xnwc");
+  std::vector<std::byte> kernels(4);
+  {
+    SharedXnnpackState state(planted_path,
+                             SharedXnnpackState::kDefaultKvStrideAlignment,
+                             std::string(kModelToken));
+    ASSERT_OK(state.EnsureInitialized());
+    state.PrepareWeightCacheForModel(42);
+    ASSERT_TRUE(state.BeginColdDiskCacheStream());
+    for (const auto& [offset, payload] :
+         InsertColdStreamEntries(state, kernels)) {
+      ASSERT_TRUE(state.FlushColdStreamEntry(offset, payload));
+    }
+    ASSERT_EQ(symlink(valid_path.c_str(), planted_path.c_str()), 0);
+    EXPECT_TRUE(state.FinishColdDiskCacheStream());
+  }
+  ASSERT_EQ(lstat(planted_path.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISLNK(st.st_mode));
+
+  // Cold-stream finish stays pinned to the original dir_fd and pending_fd even
+  // if a parent symlink is repointed mid-stream.
+  const std::string dir_a = make_dir("xnwc_pin_a", 0700);
+  const std::string dir_b = make_dir("xnwc_pin_b", 0700);
+  const std::string sym_parent = absl::StrCat(priv_dir, "/pin_parent");
+  ASSERT_EQ(symlink(dir_a.c_str(), sym_parent.c_str()), 0);
+  const std::string pinned_path = absl::StrCat(sym_parent, "/pinned.xnwc");
+  {
+    SharedXnnpackState state(pinned_path,
+                             SharedXnnpackState::kDefaultKvStrideAlignment,
+                             std::string(kModelToken));
+    ASSERT_OK(state.EnsureInitialized());
+    state.PrepareWeightCacheForModel(42);
+    ASSERT_TRUE(state.BeginColdDiskCacheStream());
+    for (const auto& [offset, payload] :
+         InsertColdStreamEntries(state, kernels)) {
+      ASSERT_TRUE(state.FlushColdStreamEntry(offset, payload));
+    }
+    ASSERT_EQ(unlink(sym_parent.c_str()), 0);
+    ASSERT_EQ(symlink(dir_b.c_str(), sym_parent.c_str()), 0);
+    EXPECT_TRUE(state.FinishColdDiskCacheStream());
+  }
+  const std::string expected_in_a = absl::StrCat(dir_a, "/pinned.xnwc");
+  const std::string unexpected_in_b = absl::StrCat(dir_b, "/pinned.xnwc");
+  ASSERT_EQ(lstat(expected_in_a.c_str(), &st), 0);
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_NE(lstat(unexpected_in_b.c_str(), &st), 0);
+
+  for (const std::string& dir :
+       {priv_dir, writable_dir, group_writable_dir, dir_a, dir_b}) {
+    expect_no_tmp_files(dir);
+  }
+}
+#endif  // defined(__linux__) || defined(__APPLE__)
 
 }  // namespace
 }  // namespace litert::tensor::models::common::xnnpack_internal

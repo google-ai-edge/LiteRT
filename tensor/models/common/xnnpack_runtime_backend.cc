@@ -66,11 +66,17 @@ limitations under the License.
 #include "absl/base/no_destructor.h"  // from @com_google_absl
 #endif
 #include "absl/base/thread_annotations.h"  // from @com_google_absl
+#if defined(__linux__) || defined(__APPLE__)
+#include "absl/cleanup/cleanup.h"  // from @com_google_absl
+#endif
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/log/absl_check.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#if defined(__linux__) || defined(__APPLE__)
+#include "absl/status/statusor.h"  // from @com_google_absl
+#endif
 #include "absl/strings/match.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
@@ -93,6 +99,7 @@ limitations under the License.
 #include "tensor/models/common/decoder_forward_pass.h"
 #include "tensor/models/common/transformer_blocks.h"
 #include "tensor/models/common/weight_cache_hash.h"
+#include "tensor/runners/ml_drift/cache_file_util.h"
 #include "tensor/runners/xnnpack/runner.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/anonymous_memory.h"
@@ -434,19 +441,28 @@ bool WriteDiskCacheHeader(std::ostream& out, uint32_t magic, uint32_t version,
   return out.good() && pos >= 0;
 }
 
+#if !defined(__linux__) && !defined(__APPLE__)
 std::string MakeDiskCacheTempPath(absl::string_view base_path,
                                   absl::string_view tag = ".tmp.") {
-  static std::atomic<uint64_t> tmp_counter{0};
-  const uint64_t suffix = tmp_counter.fetch_add(1, std::memory_order_relaxed);
-#if defined(_WIN32)
-  const uint64_t pid = static_cast<uint64_t>(_getpid());
-#elif defined(__linux__) || defined(__APPLE__)
-  const uint64_t pid = static_cast<uint64_t>(getpid());
-#else
-  const uint64_t pid = 0;
-#endif
-  return absl::StrCat(base_path, tag, pid, ".", suffix);
+  return absl::StrCat(base_path, tag, RandomTempSuffix());
 }
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+// Returns true if non-empty `name` (without embedded NUL bytes) in validated
+// directory `dir_fd` does not exist or is a regular file owned by the current
+// effective user and not writable by group or other users (without following
+// symlinks).
+bool IsSafeExistingCacheTargetPosix(int dir_fd, const std::string& name) {
+  if (name.empty() || absl::StrContains(name, '\0')) return false;
+  struct stat st{};
+  if (::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    return errno == ENOENT;
+  }
+  return S_ISREG(st.st_mode) && st.st_uid == ::geteuid() &&
+         (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+#endif
 
 #if defined(_WIN32)
 // Replaces `dst_path` with `src_path` on Windows. When `allow_rename_aside` is
@@ -863,10 +879,10 @@ class BufferedPosixWriter {
   BufferedPosixWriter& operator=(const BufferedPosixWriter&) = delete;
   ~BufferedPosixWriter() { Close(); }
 
-  bool Open(const std::string& path) {
+  bool OpenAt(int dir_fd, const std::string& name) {
     Close();
-    fd_ = ::open(path.c_str(),
-                 O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    fd_ = ::openat(dir_fd, name.c_str(),
+                   O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd_ < 0) return false;
     buf_.resize(kBufferBytes);
     buf_used_ = 0;
@@ -1073,11 +1089,20 @@ class BufferedWin32Writer {
 
 struct SharedXnnpackState::ColdDiskStreamState {
   absl::Mutex write_mu;
-  std::string tmp_path;
 #if defined(__linux__) || defined(__APPLE__)
+  int dir_fd = -1;
+  std::string final_name;
+  std::string tmp_name;
   BufferedPosixWriter writer;
+  ~ColdDiskStreamState() {
+    writer.Close();
+    if (dir_fd >= 0) ::close(dir_fd);
+  }
 #elif defined(_WIN32)
+  std::string tmp_path;
   BufferedWin32Writer writer;
+#else
+  std::string tmp_path;
 #endif
   uint64_t count_pos = 0;
   uint64_t entry_count ABSL_GUARDED_BY(write_mu) = 0;
@@ -3217,8 +3242,24 @@ bool SharedXnnpackState::BeginColdDiskCacheStream() {
     return false;
   }
   auto stream = std::make_shared<ColdDiskStreamState>();
+#if defined(__linux__) || defined(__APPLE__)
+  if (absl::StrContains(weight_cache_path_, '\0')) return false;
+  absl::StatusOr<ValidatedParentDir> dir =
+      OpenValidatedParentDir(weight_cache_path_);
+  if (!dir.ok()) return false;
+  if (!IsSafeExistingCacheTargetPosix(dir->fd, dir->file_name)) {
+    ::close(dir->fd);
+    return false;
+  }
+  stream->dir_fd = dir->fd;
+  stream->final_name = std::move(dir->file_name);
+  stream->tmp_name = absl::StrCat(stream->final_name, ".tmp.",
+                                  RandomTempSuffix());
+  if (!stream->writer.OpenAt(stream->dir_fd, stream->tmp_name)) return false;
+#else
   stream->tmp_path = MakeDiskCacheTempPath(weight_cache_path_);
   if (!stream->writer.Open(stream->tmp_path)) return false;
+#endif
   const uint32_t magic = kDiskCacheMagic;
   const uint32_t version = kDiskCacheVersion;
   const uint64_t model_hash = model_hash_;
@@ -3232,7 +3273,11 @@ bool SharedXnnpackState::BeginColdDiskCacheStream() {
        stream->writer.WriteString(weight_cache_model_token_);
   if (!ok) {
     stream->writer.Close();
+#if defined(__linux__) || defined(__APPLE__)
+    ::unlinkat(stream->dir_fd, stream->tmp_name.c_str(), 0);
+#else
     std::remove(stream->tmp_path.c_str());
+#endif
     return false;
   }
   cold_stream_ = std::move(stream);
@@ -3391,7 +3436,13 @@ bool SharedXnnpackState::FinishColdDiskCacheStream() {
     stream->write_ok = false;
   }
   if (!ok) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (stream->dir_fd >= 0 && !stream->tmp_name.empty()) {
+      ::unlinkat(stream->dir_fd, stream->tmp_name.c_str(), 0);
+    }
+#else
     std::remove(stream->tmp_path.c_str());
+#endif
     // Nothing was claimed, so the in-memory index is still complete.
     if (empty && write_ok) {
       return true;
@@ -3401,27 +3452,31 @@ bool SharedXnnpackState::FinishColdDiskCacheStream() {
   }
 #if defined(__linux__) || defined(__APPLE__)
   ClearColdStreamIndexLocked();
-  const std::string final_path = weight_cache_path_;
   LoadWeightCacheFromDiskLocked(model_hash_, /*use_model_token=*/false,
-                                stream->tmp_path);
+                                /*path=*/{}, pending_fd);
   if (disk_loaded_count_ == 0) {
     ::close(pending_fd);
-    std::remove(stream->tmp_path.c_str());
+    ::unlinkat(stream->dir_fd, stream->tmp_name.c_str(), 0);
     return false;
   }
   JoinDiskSyncThreadLocked();
   disk_sync_flush_us_.store(-1, std::memory_order_relaxed);
   disk_sync_succeeded_.store(-1, std::memory_order_relaxed);
-  disk_sync_thread_ = std::thread([this, fd = pending_fd, tmp = stream->tmp_path,
-                                   dst = final_path]() {
+  const int dir_fd = std::exchange(stream->dir_fd, -1);
+  disk_sync_thread_ = std::thread([this, fd = pending_fd, dir_fd,
+                                   tmp_name = stream->tmp_name,
+                                   final_name = stream->final_name]() {
     const absl::Time start = absl::Now();
     const bool synced = FsyncFd(fd);
     const bool closed = ::close(fd) == 0;
     const bool renamed =
-        synced && closed && std::rename(tmp.c_str(), dst.c_str()) == 0;
+        synced && closed &&
+        IsSafeExistingCacheTargetPosix(dir_fd, final_name) &&
+        ::renameat(dir_fd, tmp_name.c_str(), dir_fd, final_name.c_str()) == 0;
     if (!renamed) {
-      std::remove(tmp.c_str());
+      ::unlinkat(dir_fd, tmp_name.c_str(), 0);
     }
+    ::close(dir_fd);
     disk_sync_flush_us_.store(
         std::max<int64_t>(0, absl::ToInt64Microseconds(absl::Now() - start)),
         std::memory_order_relaxed);
@@ -3507,7 +3562,13 @@ void SharedXnnpackState::AbortColdDiskCacheStreamLocked() {
     stream->writer.Close();
   }
 #endif
+#if defined(__linux__) || defined(__APPLE__)
+  if (stream->dir_fd >= 0 && !stream->tmp_name.empty()) {
+    ::unlinkat(stream->dir_fd, stream->tmp_name.c_str(), 0);
+  }
+#else
   std::remove(stream->tmp_path.c_str());
+#endif
   ClearColdStreamIndexLocked();
 }
 
@@ -4038,18 +4099,25 @@ void SharedXnnpackState::SaveWeightCacheIfNeeded() {
   // Always write to a unique temporary file and atomically replace
   // `weight_cache_path_` rather than mutating a file that may be
   // memory-mapped by `disk_mmap_ptr_`.
-  const std::string tmp_path = MakeDiskCacheTempPath(weight_cache_path_);
 #if defined(__linux__) || defined(__APPLE__)
-  // Create the temp file exclusively and without following symlinks, so a
-  // link pre-planted at the predictable path in a shared directory cannot
-  // redirect (and truncate) the write to another file.
+  if (absl::StrContains(weight_cache_path_, '\0')) return;
+  absl::StatusOr<ValidatedParentDir> dir =
+      OpenValidatedParentDir(weight_cache_path_);
+  if (!dir.ok()) return;
+  const absl::Cleanup close_dir = [dir_fd = dir->fd] { ::close(dir_fd); };
+  if (!IsSafeExistingCacheTargetPosix(dir->fd, dir->file_name)) return;
+  const std::string tmp_name =
+      absl::StrCat(dir->file_name, ".tmp.", RandomTempSuffix());
+  // Create the temp file exclusively and without following symlinks relative to
+  // the validated parent directory descriptor.
   const int tmp_fd =
-      open(tmp_path.c_str(),
-           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      ::openat(dir->fd, tmp_name.c_str(),
+               O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (tmp_fd < 0) return;
   FdOutputStreamBuf out_buf(tmp_fd);
   std::ostream out(&out_buf);
 #else
+  const std::string tmp_path = MakeDiskCacheTempPath(weight_cache_path_);
   std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
   if (!out) return;
 #endif
@@ -4069,7 +4137,11 @@ void SharedXnnpackState::SaveWeightCacheIfNeeded() {
   out.close();
 #endif
   if (!ok) {
+#if defined(__linux__) || defined(__APPLE__)
+    ::unlinkat(dir->fd, tmp_name.c_str(), 0);
+#else
     std::remove(tmp_path.c_str());
+#endif
     return;
   }
 #if defined(_WIN32)
@@ -4085,6 +4157,15 @@ void SharedXnnpackState::SaveWeightCacheIfNeeded() {
     disk_saved_entries_ += write_order.size();
   } else {
     std::remove(tmp_path.c_str());
+  }
+#elif defined(__linux__) || defined(__APPLE__)
+  if (IsSafeExistingCacheTargetPosix(dir->fd, dir->file_name) &&
+      ::renameat(dir->fd, tmp_name.c_str(), dir->fd,
+                 dir->file_name.c_str()) == 0) {
+    saved_entries_count_ = entry_ptrs_.size();
+    disk_saved_entries_ += write_order.size();
+  } else {
+    ::unlinkat(dir->fd, tmp_name.c_str(), 0);
   }
 #else
   if (std::rename(tmp_path.c_str(), weight_cache_path_.c_str()) == 0) {
@@ -4159,11 +4240,11 @@ void SharedXnnpackState::InvalidateLoadedDiskCacheLocked() {
 
 void SharedXnnpackState::LoadWeightCacheFromDiskLocked(
     uint64_t expected_model_hash, bool use_model_token,
-    absl::string_view path) {
+    absl::string_view path, int pinned_fd) {
   if (weight_cache_path_.empty()) return;
   const absl::Time start = absl::Now();
   LoadWeightCacheEntriesFromDiskLocked(expected_model_hash, use_model_token,
-                                       path);
+                                       path, pinned_fd);
   if (disk_loaded_count_ == 0) return;
   uint64_t total_bytes = 0;
   for (size_t i = 0; i < entry_meta_.size(); ++i) {
@@ -4193,7 +4274,7 @@ void SharedXnnpackState::LoadWeightCacheFromDiskLocked(
 
 void SharedXnnpackState::LoadWeightCacheEntriesFromDiskLocked(
     uint64_t expected_model_hash, bool use_model_token,
-    absl::string_view path) {
+    absl::string_view path, int pinned_fd) {
   const std::string load_path =
       path.empty() ? weight_cache_path_ : std::string(path);
   // Fixed-size header and per-entry metadata; v5 additionally stores
@@ -4220,6 +4301,7 @@ void SharedXnnpackState::LoadWeightCacheEntriesFromDiskLocked(
   void* mapped = nullptr;
   size_t file_size = 0;
 #if defined(_WIN32)
+  (void)pinned_fd;
   // A streamed cold cache maps its temporary file while the writer still
   // holds it open for writing (`FinishColdDiskCacheStream()`).
   const DWORD share_mode = FILE_SHARE_READ | FILE_SHARE_DELETE |
@@ -4251,22 +4333,34 @@ void SharedXnnpackState::LoadWeightCacheEntriesFromDiskLocked(
     (void)UnmapViewOfFile(ptr);
   };
 #else
-  // Do not follow a symlink at the cache path or block on a FIFO there, and
-  // only map regular files (`fd` is never read, so `O_NONBLOCK` is harmless).
-  const int fd = open(load_path.c_str(),
-                      O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd < 0) return;
+  int fd = -1;
+  bool owns_fd = false;
+  if (pinned_fd >= 0) {
+    fd = pinned_fd;
+  } else {
+    if (absl::StrContains(load_path, '\0')) return;
+    absl::StatusOr<ValidatedParentDir> dir = OpenValidatedParentDir(load_path);
+    if (!dir.ok()) return;
+    const absl::Cleanup close_dir = [dir_fd = dir->fd] { ::close(dir_fd); };
+    absl::StatusOr<int> fd_or =
+        OpenValidatedCacheFileForRead(dir->fd, dir->file_name, load_path);
+    if (!fd_or.ok()) return;
+    fd = *fd_or;
+    owns_fd = true;
+  }
+  absl::Cleanup close_fd = [fd, owns_fd] {
+    if (owns_fd) ::close(fd);
+  };
   struct stat st{};
   if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
       st.st_size <= static_cast<off_t>(kHeaderBytes) ||
       static_cast<uint64_t>(st.st_size) >
           static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-    close(fd);
     return;
   }
   file_size = static_cast<size_t>(st.st_size);
   mapped = mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
-  close(fd);
+  std::move(close_fd).Invoke();
   if (mapped == MAP_FAILED) return;
   const auto unmap_local = [](void* ptr, size_t sz) { (void)munmap(ptr, sz); };
 #endif
@@ -4398,6 +4492,7 @@ void SharedXnnpackState::LoadWeightCacheEntriesFromDiskLocked(
   }
 #endif
 #else
+  (void)pinned_fd;
   std::ifstream in(load_path, std::ios::binary | std::ios::ate);
   if (!in) return;
   const std::streamoff file_size = in.tellg();
