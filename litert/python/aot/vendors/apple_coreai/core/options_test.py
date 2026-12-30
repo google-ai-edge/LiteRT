@@ -88,7 +88,11 @@ class CompilerOptionsTest(parameterized.TestCase):
             "DEPTH_TO_SPACE": ("primitive", "composite"),
             "FULLY_CONNECTED": ("matmul", "conv"),
             "BATCH_MATMUL": ("matmul", "conv"),
-            "DEQUANTIZE": ("dequantize", "blockwise_shift_scale"),
+            "DEQUANTIZE": (
+                "dequantize",
+                "blockwise_shift_scale",
+                "materialize",
+            ),
             "EMBEDDING_LOOKUP": ("auto", "gather", "one_hot"),
             "STABLEHLO_COMPOSITE:odml.rms_norm": (
                 "composite",

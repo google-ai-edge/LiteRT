@@ -310,6 +310,17 @@ class ConstantArrayTest(googletest.TestCase):
     with self.assertRaisesRegex(ValueError, "'x'.* not a constant"):
       dtypes.constant_array(tensor)
 
+  def test_reads_zero_sized_constant_without_weights_bytes(self):
+    model = ir.Model.create()
+    tensor = model.add_subgraph("main").add_tensor(
+        shape=(0,), element_type=ElementType.INT32, name="empty"
+    )
+    self.assertTrue(tensor.is_constant)
+    self.assertIsNone(tensor.weights_bytes)
+    array = dtypes.constant_array(tensor)
+    self.assertEqual(array.shape, (0,))
+    self.assertEqual(array.dtype, np.int32)
+
 
 class DescribeTensorTest(googletest.TestCase):
 
