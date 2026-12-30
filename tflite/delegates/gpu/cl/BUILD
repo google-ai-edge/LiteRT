@@ -31,6 +31,7 @@ package(
 
 _API_NO_GL_DEPS = [
     ":cl_command_queue",
+    ":cl_device",
     ":cl_errors",
     ":cl_event",
     ":environment",
@@ -41,6 +42,7 @@ _API_NO_GL_DEPS = [
     "@com_google_absl//absl/memory",
     "@com_google_absl//absl/types:span",
     "//tflite/delegates/gpu:api",
+    "//tflite/delegates/gpu:spi",
     "//tflite/delegates/gpu:tflite_profile",
     "//tflite/delegates/gpu/cl/kernels:converter",
     "//tflite/delegates/gpu/common:data_type",
@@ -73,25 +75,122 @@ config_setting(
 
 # copybara:uncomment_begin(google-only)
 # cc_library(
+#     name = "api_internal",
+#     hdrs = ["api_internal.h"],
+#     visibility = ["//visibility:private"],
+#     deps = [
+#         ":cl_device",
+#         ":environment",
+#         "@org_tensorflow//third_party/GL:EGL_headers",
+#         "//tflite/delegates/gpu:api",
+#         "//tflite/delegates/gpu:spi",
+#         "//tflite/delegates/gpu/common:status",
+#     ],
+# )
+#
+# # Provides only NewInferenceEnvironmentNoGl (without linking GL/EGL interop).
+# # NewInferenceEnvironment is defined in :api.
+# cc_library(
 #     name = "api_no_gl",
 #     srcs = ["api.cc"],
 #     hdrs = ["api.h"],
-#     defines = ["CL_DELEGATE_NO_GL"],
-#     deps = _API_NO_GL_DEPS + ["@org_tensorflow//third_party/GL:EGL_headers"],
+#     deps = _API_NO_GL_DEPS + [
+#         ":api_internal",
+#         "@org_tensorflow//third_party/GL:EGL_headers",
+#     ],
+# )
+#
+# cc_test(
+#     name = "api_no_gl_test",
+#     srcs = ["api_no_gl_test.cc"],
+#     tags = [
+#         "noasan",
+#         "nomsan",
+#         "notsan",
+#         "requires-gpu-sm90",
+#     ],
+#     deps = [
+#         ":api_no_gl",
+#         ":cl_context",
+#         ":cl_device",
+#         ":opencl_wrapper",
+#         "@org_tensorflow//third_party/GL:EGL_headers",
+#         "@com_google_absl//absl/status",
+#         "//tflite/delegates/gpu:api",
+#         "//tflite/delegates/gpu/common:data_type",
+#         "//tflite/delegates/gpu/common:model",
+#         "//tflite/delegates/gpu/common:operations",
+#         "//tflite/delegates/gpu/common:shape",
+#         "@com_google_googletest//:gtest_main_no_heapcheck",
+#     ],
+# )
+#
+# cc_test(
+#     name = "api_internal_test",
+#     srcs = ["api_internal_test.cc"],
+#     tags = [
+#         "noasan",
+#         "nomsan",
+#         "notsan",
+#         "requires-gpu-sm90",
+#     ],
+#     deps = [
+#         ":api_internal",
+#         ":api_no_gl",
+#         ":cl_context",
+#         ":cl_device",
+#         ":environment",
+#         ":opencl_wrapper",
+#         "@org_tensorflow//third_party/GL:EGL_headers",
+#         "@com_google_absl//absl/status",
+#         "//tflite/delegates/gpu:api",
+#         "//tflite/delegates/gpu:spi",
+#         "//tflite/delegates/gpu/common:data_type",
+#         "//tflite/delegates/gpu/common:model",
+#         "//tflite/delegates/gpu/common:operations",
+#         "//tflite/delegates/gpu/common:shape",
+#         "@com_google_googletest//:gtest_main_no_heapcheck",
+#     ],
 # )
 # copybara:uncomment_end
 
+# Internally, :api adds the GL interop hooks (api_gl.cc) on top of :api_no_gl,
+# which owns api.cc. The open-source build has no :api_no_gl, so there :api
+# compiles api.cc and api_internal.h directly.
 cc_library(
     name = "api",
-    srcs = ["api.cc"],
+    srcs = [
+        "api_gl.cc",
+    ] + if_google(
+        [],
+        [
+            "api.cc",
+            "api_internal.h",
+        ],
+    ),
     hdrs = ["api.h"],
     deps = select({
         ":opencl_delegate_no_gl": [],
         "//conditions:default": [
-            ":egl_sync",
+            ":cl_memory",
             ":gl_interop",
         ],
-    }) + _API_NO_GL_DEPS,
+    }) + if_google(
+        [
+            ":api_internal",
+            ":api_no_gl",
+            ":cl_device",
+            ":environment",
+            "@com_google_absl//absl/types:span",
+            "//tflite/delegates/gpu:api",
+            "//tflite/delegates/gpu:spi",
+            "//tflite/delegates/gpu/common:model",
+            "//tflite/delegates/gpu/common:status",
+        ],
+        _API_NO_GL_DEPS,
+        # Keep EGL_headers as a separate list literal for Copybara's buildozer
+        # `remove deps` transform in copy.bara.sky and lite/transforms.bara.sky.
+    ),
 )
 
 cc_library(
