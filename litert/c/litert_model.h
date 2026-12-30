@@ -306,6 +306,12 @@ LiteRtStatus LiteRtGetModelSignature(LiteRtModel model,
                                      LiteRtParamIndex signature_index,
                                      LiteRtSignature* signature);
 
+// Returns the serialized size of the model in bytes (including external
+// weights), e.g. when no LiteRtCompiledModel exists yet or compilation fails.
+// Internal API; not in LiteRtRuntimeCApiStruct.
+LiteRtStatus LiteRtGetModelSize(LiteRtModelConst model,
+                                uint64_t* model_size_bytes);
+
 // Destroy the given model, freeing any memory it owns.
 void LiteRtDestroyModel(LiteRtModel model);
 

@@ -18,6 +18,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <ios>
+#include <iterator>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <type_traits>
@@ -606,6 +609,63 @@ TEST(CompiledModelTest, CpuModelCreationExecutesInParallelWithoutGlobalLock) {
   absl::MutexLock lock(rendezvous.mutex);
   EXPECT_EQ(rendezvous.entered, 2);
   EXPECT_FALSE(rendezvous.timed_out);
+}
+
+TEST(CompiledModelTest, GetCompiledModelSizeRejectsNullArguments) {
+  const std::string path = testing::GetTestFilePath(kModelFileName);
+  ScopedCpuModelTestInputs inputs;
+  ScopedCpuModelTestInputs::Create(path, &inputs);
+  LiteRtCompiledModel compiled_model = nullptr;
+  uint64_t size_bytes = 0;
+
+  const LiteRtStatus create_status = LiteRtCreateCompiledModel(
+      inputs.environment, inputs.model, inputs.options, &compiled_model);
+  const LiteRtStatus null_model_status =
+      LiteRtGetCompiledModelSize(/*compiled_model=*/nullptr, &size_bytes);
+  const LiteRtStatus null_out_status = LiteRtGetCompiledModelSize(
+      compiled_model, /*model_size_bytes=*/nullptr);
+  LiteRtDestroyCompiledModel(compiled_model);
+
+  ASSERT_EQ(create_status, kLiteRtStatusOk);
+  EXPECT_EQ(null_model_status, kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(null_out_status, kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(CompiledModelTest, GetCompiledModelSizeMatchesFileAndBufferModels) {
+  const std::string path = testing::GetTestFilePath(kModelFileName);
+  std::ifstream file(path, std::ios::binary);
+  const std::vector<char> bytes((std::istreambuf_iterator<char>(file)),
+                                std::istreambuf_iterator<char>());
+  ScopedCpuModelTestInputs inputs;
+  ScopedCpuModelTestInputs::Create(path, &inputs);
+  LiteRtModel buffer_model = nullptr;
+  LiteRtCompiledModel file_compiled = nullptr;
+  LiteRtCompiledModel buffer_compiled = nullptr;
+  uint64_t file_model_size = 0;
+  uint64_t buffer_model_size = 0;
+
+  const LiteRtStatus file_compile_status = LiteRtCreateCompiledModel(
+      inputs.environment, inputs.model, inputs.options, &file_compiled);
+  const LiteRtStatus file_size_status =
+      LiteRtGetCompiledModelSize(file_compiled, &file_model_size);
+  const LiteRtStatus buf_load_status = LiteRtCreateModelFromBuffer(
+      inputs.environment, bytes.data(), bytes.size(), &buffer_model);
+  const LiteRtStatus buf_compile_status = LiteRtCreateCompiledModel(
+      inputs.environment, buffer_model, inputs.options, &buffer_compiled);
+  LiteRtDestroyModel(buffer_model);
+  const LiteRtStatus buf_size_status =
+      LiteRtGetCompiledModelSize(buffer_compiled, &buffer_model_size);
+  LiteRtDestroyCompiledModel(buffer_compiled);
+  LiteRtDestroyCompiledModel(file_compiled);
+
+  ASSERT_FALSE(bytes.empty());
+  EXPECT_EQ(file_compile_status, kLiteRtStatusOk);
+  EXPECT_EQ(file_size_status, kLiteRtStatusOk);
+  EXPECT_EQ(buf_load_status, kLiteRtStatusOk);
+  EXPECT_EQ(buf_compile_status, kLiteRtStatusOk);
+  EXPECT_EQ(buf_size_status, kLiteRtStatusOk);
+  EXPECT_EQ(file_model_size, bytes.size());
+  EXPECT_EQ(buffer_model_size, bytes.size());
 }
 
 }  // namespace

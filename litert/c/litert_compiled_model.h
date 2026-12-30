@@ -132,6 +132,12 @@ LiteRtStatus LiteRtGetCompiledModelOutputTensorLayouts(
 LiteRtStatus LiteRtGetCompiledModelEnvironment(
     LiteRtCompiledModel compiled_model, LiteRtEnvironment* environment);
 
+// Returns the serialized size of the source model in bytes (including external
+// weights), captured at init for calls where LiteRtModel may be gone (e.g.
+// inference). Internal API; not in LiteRtRuntimeCApiStruct.
+LiteRtStatus LiteRtGetCompiledModelSize(LiteRtCompiledModelConst compiled_model,
+                                        uint64_t* model_size_bytes);
+
 // Runs the model of the given signature synchronously, with the provided
 // input/output LiteRtTensorBuffer.
 //

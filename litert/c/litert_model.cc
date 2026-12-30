@@ -757,6 +757,15 @@ LiteRtStatus LiteRtCreateModelFromAllocation(LiteRtEnvironment environment,
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtGetModelSize(LiteRtModelConst model,
+                                uint64_t* model_size_bytes) {
+  if (!model || !model_size_bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *model_size_bytes = litert::internal::GetSerializedModelSizeBytes(*model);
+  return kLiteRtStatusOk;
+}
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

@@ -17,9 +17,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -588,6 +590,36 @@ void SetTflFlatbuffer(LiteRtModelT& litert_model,
 const LiteRtModelT::TflFlatbuffer& GetTflFlatbuffer(
     const LiteRtModelT& litert_model) {
   return litert_model.tfl_flatbuffer_;
+}
+
+uint64_t GetSerializedModelSizeBytes(const LiteRtModelT& litert_model) {
+  const auto* fb = GetTflFlatbuffer(litert_model).FlatbufferModelPtr();
+  if (fb == nullptr) {
+    return 0;
+  }
+  uint64_t total = fb->allocation() != nullptr ? fb->allocation()->bytes() : 0;
+
+  // IMPORTANT: Needed only for `external_buffers` (e.g. split-weight LLMs);
+  // without it, models with `external_buffers` return the wrong size.
+  // Deduplicate by (group, offset, length) instead of `id`, because shared
+  // weights (e.g. prefill/decode) can reuse one slice under distinct IDs.
+  const auto* packed = fb->GetModel();
+  if (packed == nullptr || packed->external_buffers() == nullptr) {
+    return total;
+  }
+  absl::flat_hash_set<std::tuple<uint32_t, uint64_t, uint64_t>> seen;
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  for (const auto* ext : *packed->external_buffers()) {
+    if (ext == nullptr || ext->id() == 0 ||
+        !seen.emplace(ext->group(), ext->offset(), ext->length()).second) {
+      continue;
+    }
+    if (ext->length() > kMax - total) {
+      return kMax;
+    }
+    total += ext->length();
+  }
+  return total;
 }
 // new stuff end
 

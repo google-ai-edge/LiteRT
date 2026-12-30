@@ -249,6 +249,9 @@ class LiteRtCompiledModelT {
   // Returns the environment associated with the compiled model.
   litert::Expected<LiteRtEnvironmentT*> GetEnvironment() { return env_; }
 
+  // Returns the serialized size of the source model in bytes.
+  uint64_t GetModelSizeBytes() const { return model_size_bytes_; }
+
   // Returns the profiler used by the compiled model.
   litert::Expected<LiteRtProfilerT*> GetProfiler() { return profiler_; }
 
@@ -641,6 +644,9 @@ class LiteRtCompiledModelT {
   // Size of the flatbuffer model. Note that this is only available when
   // fb_model_fd_ refers to a file.
   size_t fb_model_size_ = 0;
+
+  // Serialized size of the source model in bytes (file- or buffer-backed).
+  uint64_t model_size_bytes_ = 0;
 
 #if !defined(LITERT_DISABLE_NPU)
   // The compilation cache used to store the compiled model. If the model is
