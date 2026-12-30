@@ -86,6 +86,11 @@ class CustomBuffer {
                LiteRtTensorBufferType buffer_type, HwMemoryInfo* hw_memory_info)
       : env_(env), buffer_type_(buffer_type), hw_memory_info_(hw_memory_info) {}
 
+  // Validates copy compatibility with `src` and returns the registered copy
+  // callback, or nullptr when both buffers wrap the same hardware memory.
+  Expected<CopyCustomTensorBuffer> ResolveCopyFunc(
+      const CustomBuffer& src) const;
+
   LiteRtEnvironment env_;
   const LiteRtTensorBufferType buffer_type_;
   HwMemoryInfoPtr hw_memory_info_;
