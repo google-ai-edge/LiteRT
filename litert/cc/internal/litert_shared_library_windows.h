@@ -57,7 +57,8 @@ inline std::string GetWindowsErrorString(DWORD error_code) {
   std::string message(message_buffer, size);
   LocalFree(message_buffer);
 
-  while (!message.empty() && std::isspace(message.back())) {
+  while (!message.empty() &&
+         std::isspace(static_cast<unsigned char>(message.back()))) {
     message.pop_back();
   }
 

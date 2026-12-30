@@ -38,7 +38,8 @@ std::string GetLastErrorString() {
     std::string error_message = message_buffer;
     LocalFree(message_buffer);
     // Remove trailing whitespace
-    while (!error_message.empty() && std::isspace(error_message.back())) {
+    while (!error_message.empty() &&
+           std::isspace(static_cast<unsigned char>(error_message.back()))) {
       error_message.pop_back();
     }
     return error_message;
