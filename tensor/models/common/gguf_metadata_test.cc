@@ -1664,5 +1664,50 @@ TEST(GgufMetadataTest, SupportsRegisteredCustomArchAndTwoShardHeader) {
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST(GgufMetadataTest, SynthesizesO200kBasePreTokenizerForInkling2AndLlama4) {
+  for (absl::string_view pre : {"inkling2", "llama4", "gpt-4o", "o200k_base"}) {
+    SCOPED_TRACE(pre);
+    gguf_context* gguf = gguf_init_empty();
+    const absl::Cleanup cleanup = [gguf] { gguf_free(gguf); };
+
+    gguf_set_val_str(gguf, "general.architecture", "muse-glimmer");
+    gguf_set_val_str(gguf, "tokenizer.ggml.model", "gpt2");
+    const std::string pre_str(pre);
+    gguf_set_val_str(gguf, "tokenizer.ggml.pre", pre_str.c_str());
+    const char* tokens[] = {"2",    "0",     "6",         "20",    "202", "H",
+                            "e",    "l",     "o",         "W",     "r",   "d",
+                            "He",   "Hel",   "Hell",      "Hello", "Wo",  "Wor",
+                            "Worl", "World", "HelloWorld"};
+    const int32_t token_types[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                                   1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const char* merges[] = {"2 0",   "20 2",   "H e",        "He l",
+                            "Hel l", "Hell o", "W o",        "Wo r",
+                            "Wor l", "Worl d", "Hello World"};
+    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens, 21);
+    gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32,
+                      token_types, 21);
+    gguf_set_arr_str(gguf, "tokenizer.ggml.merges", merges, 11);
+
+    const std::string path =
+        absl::StrCat(::testing::TempDir(), "/o200k_", pre, ".gguf");
+    gguf_write_to_file(gguf, path.c_str(), /*only_meta=*/true);
+
+    ASSERT_OK_AND_ASSIGN(const std::string tok_json,
+                         SynthesizeHfTokenizerJsonFromGguf(path));
+#if defined(LITERT_TENSOR_ENABLE_TOKENIZERS_CPP)
+    std::unique_ptr<tokenizers::Tokenizer> tok =
+        tokenizers::Tokenizer::FromBlobJSON(tok_json);
+    ASSERT_NE(tok, nullptr);
+    // o200k_base groups up to 3 digits (`"2026"` -> `"202"`, `"6"`) and splits
+    // CamelCase (`"HelloWorld"` -> `"Hello"`, `"World"`), unlike Qwen/Llama-3.
+    EXPECT_THAT(tok->Encode("2026"), ElementsAre(4, 2));
+    EXPECT_THAT(tok->Encode("HelloWorld"), ElementsAre(15, 19));
+#else
+    EXPECT_FALSE(tok_json.empty());
+    EXPECT_NE(tok_json.find(R"(\\p{N}{1,3})"), std::string::npos);
+#endif
+  }
+}
+
 }  // namespace
 }  // namespace litert::tensor::models::common

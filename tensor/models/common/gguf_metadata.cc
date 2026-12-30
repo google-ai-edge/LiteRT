@@ -1757,6 +1757,9 @@ absl::StatusOr<std::string> SynthesizeHfTokenizerJsonFromGguf(
   //        - `"qwen2"` / `"qwen35"` (and `qwen*` default): NFC normalizer +
   //          Qwen2/Llama-3 contraction/Unicode-category regex split;
   //        - `"gpt2"`: no normalizer + GPT-2 regex split;
+  //        - `"inkling2"` / `"llama4"` / `"gpt-4o"` / `"o200k_base"`: no
+  //          normalizer + o200k_base regex split (3-digit chunks and CamelCase
+  //          splitting);
   //        - `"llama-bpe"` / `"llama3"` / `"smollm"` / default BPE: no
   //          normalizer + Llama-3/Qwen2 contraction/Unicode-category regex;
   //      followed by `ByteLevel(add_prefix_space=false, trim_offsets=false,
@@ -1948,8 +1951,15 @@ absl::StatusOr<std::string> SynthesizeHfTokenizerJsonFromGguf(
       R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
   constexpr absl::string_view kGpt2Regex =
       R"('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+)";
-  const absl::string_view split_regex =
-      (pre_type == "gpt2") ? kGpt2Regex : kQwenLlama3Regex;
+  constexpr absl::string_view kO200kBaseRegex =
+      R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  absl::string_view split_regex = kQwenLlama3Regex;
+  if (pre_type == "gpt2") {
+    split_regex = kGpt2Regex;
+  } else if (pre_type == "inkling2" || pre_type == "llama4" ||
+             pre_type == "gpt-4o" || pre_type == "o200k_base") {
+    split_regex = kO200kBaseRegex;
+  }
 
   const nlohmann::json byte_level = {
       {"type", "ByteLevel"},
