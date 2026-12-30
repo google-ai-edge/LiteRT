@@ -576,6 +576,20 @@ class QualcommOptions : public ConcreteOptionsBase {
     return val;
   }
 
+  void SetHtpConcurrentDeserializationPatchDir(const std::string& patch_dir) {
+    LrtQualcommOptionsSetHtpConcurrentDeserializationPatchDir(
+        options_, patch_dir.c_str());
+  }
+  StringView GetHtpConcurrentDeserializationPatchDir() {
+    const char* val;
+    auto status = LrtQualcommOptionsGetHtpConcurrentDeserializationPatchDir(
+        options_, &val);
+    if (status == kLiteRtStatusErrorNotFound) {
+      return "";
+    }
+    return val;
+  }
+
   void SetNumHvxThreads(std::uint32_t num_hvx_threads) {
     LrtQualcommOptionsSetNumHvxThreads(options_, num_hvx_threads);
   }

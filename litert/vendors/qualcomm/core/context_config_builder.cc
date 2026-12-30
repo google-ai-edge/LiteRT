@@ -3,11 +3,57 @@
 
 #include "litert/vendors/qualcomm/core/context_config_builder.h"
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "HTP/QnnHtpContext.h"  // from @qairt
+#include "litert/vendors/qualcomm/core/utils/log.h"
+
 namespace qnn {
+
+std::optional<HtpConcurrentDeserializationPatchConfig>
+HtpConcurrentDeserializationPatchConfig::Open(std::string_view patch_path) {
+#if defined(_WIN32)
+  QNN_LOG_WARNING("Concurrent deserialization patch is unsupported on Windows");
+  return std::nullopt;
+#else
+  const std::string path(patch_path);
+  const int patch_fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (patch_fd < 0) {
+    QNN_LOG_WARNING("Failed to open concurrent deserialization patch: %s",
+                    path.c_str());
+    return std::nullopt;
+  }
+  // Serializes loads of the same context binary, which share this file.
+  // Released when the fd is closed in the destructor.
+  if (flock(patch_fd, LOCK_EX) != 0) {
+    QNN_LOG_WARNING("Failed to lock concurrent deserialization patch: %s",
+                    path.c_str());
+    close(patch_fd);
+    return std::nullopt;
+  }
+  return HtpConcurrentDeserializationPatchConfig(patch_fd);
+#endif
+}
+
+HtpConcurrentDeserializationPatchConfig::
+    ~HtpConcurrentDeserializationPatchConfig() {
+#if !defined(_WIN32)
+  if (config_.concurrentDeserializationPatchFd >= 0) {
+    close(config_.concurrentDeserializationPatchFd);
+  }
+#endif
+}
 
 ContextConfigs::ContextConfigs(std::vector<ContextConfigVariant> entries)
     : entries_(std::move(entries)) {
