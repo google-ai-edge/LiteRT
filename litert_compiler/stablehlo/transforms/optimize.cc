@@ -20,13 +20,17 @@ limitations under the License.
 #include <vector>
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Location.h"
-#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Support/LLVM.h"
@@ -174,6 +178,34 @@ LogicalResult RemoveReshapeAroundDotGeneral(stablehlo::ReshapeOp reshape_after,
   return success();
 }
 
+// `tfl.transpose` enforces `TFL_TransposeOperandHasEffectiveRankAtMost<0, 8>`
+// (at most 8 non-unit dimensions for static shapes, since
+// `ConvertTransposeToDecreaseRank` only squeezes static tensors; dynamic shapes
+// cannot be squeezed and must stay within rank 8 for the CPU transpose kernel).
+constexpr int64_t kMaxTflTransposeRank = 8;
+
+bool ExceedsMaxTflTransposeRank(ArrayRef<int64_t> shape) {
+  if (ShapedType::isDynamicShape(shape)) {
+    return static_cast<int64_t>(shape.size()) > kMaxTflTransposeRank;
+  }
+  return llvm::count_if(shape, [](int64_t dim) { return dim != 1; }) >
+         kMaxTflTransposeRank;
+}
+
+bool NeedsConvertDotTranspose(int64_t rank, ArrayRef<int64_t> batch_dims,
+                              ArrayRef<int64_t> contracting_dims, bool is_lhs) {
+  const int64_t num_batch = batch_dims.size();
+  const int64_t num_contracting = contracting_dims.size();
+  if (!llvm::equal(batch_dims, llvm::seq<int64_t>(0, num_batch))) {
+    return true;
+  }
+  const int64_t contracting_start = is_lhs ? rank - num_contracting : num_batch;
+  return !llvm::equal(
+      contracting_dims,
+      llvm::seq<int64_t>(contracting_start,
+                         contracting_start + num_contracting));
+}
+
 // Convert:
 //   %y0 = dot_general(%x0, %w)
 //   %y1 = dot_general(%x1, %w)
@@ -192,6 +224,9 @@ LogicalResult LiftDotConcatLHS(stablehlo::ConcatenateOp concat,
       concat.getInputs()[0].getDefiningOp<stablehlo::DotGeneralOp>();
   if (!first_dot)
     return rewriter.notifyMatchFailure(concat, "Operand is not dot_general");
+  if (first_dot.hasExtensions())
+    return rewriter.notifyMatchFailure(
+        first_dot, "dot_general with extensions is not supported");
   if (!first_dot.getLhs().getType().hasStaticShape())
     return rewriter.notifyMatchFailure(
         first_dot, "All dot_general LHS must be statically shaped");
@@ -222,6 +257,9 @@ LogicalResult LiftDotConcatLHS(stablehlo::ConcatenateOp concat,
     auto dot = value.getDefiningOp<stablehlo::DotGeneralOp>();
     if (!dot)
       return rewriter.notifyMatchFailure(concat, "Operand is not dot_general");
+    if (dot.hasExtensions())
+      return rewriter.notifyMatchFailure(
+          dot, "dot_general with extensions is not supported");
 
     if (dot.getRhs() != first_dot.getRhs())
       return rewriter.notifyMatchFailure(
@@ -232,6 +270,9 @@ LogicalResult LiftDotConcatLHS(stablehlo::ConcatenateOp concat,
     if (dot.getPrecisionConfig() != first_dot.getPrecisionConfig())
       return rewriter.notifyMatchFailure(
           dot, "dot_general ops have different precision configs");
+    if (dot.getAlgorithmAttr() != first_dot.getAlgorithmAttr())
+      return rewriter.notifyMatchFailure(
+          dot, "dot_general ops have different algorithms");
     if (!dot.getLhs().getType().hasStaticShape())
       return rewriter.notifyMatchFailure(
           dot, "all dot_general LHS must be statically shaped");
@@ -278,9 +319,20 @@ LogicalResult LiftDotConcatLHS(stablehlo::ConcatenateOp concat,
         mlir::dyn_cast<ShapedType>(v.getType()).getShape()[new_concat_dim];
   }
 
+  const auto dim_nums = first_dot.getDotDimensionNumbers();
+  if (ExceedsMaxTflTransposeRank(new_concat_shape) &&
+      NeedsConvertDotTranspose(new_concat_shape.size(),
+                               dim_nums.getLhsBatchingDimensions(),
+                               dim_nums.getLhsContractingDimensions(),
+                               /*is_lhs=*/true)) {
+    return rewriter.notifyMatchFailure(
+        concat, "lifted concat LHS exceeds TFLite transpose rank limit");
+  }
+
   auto new_concat = stablehlo::ConcatenateOp::create(
-      rewriter, concat->getLoc(), concat.getType().clone(new_concat_shape),
-      all_dot_lhs, new_concat_dim);
+      rewriter, concat->getLoc(),
+      first_dot.getLhs().getType().clone(new_concat_shape), all_dot_lhs,
+      new_concat_dim);
   rewriter.replaceOpWithNewOp<stablehlo::DotGeneralOp>(
       concat, concat.getType(), new_concat, first_dot.getRhs(),
       first_dot.getDotDimensionNumbers(), first_dot.getPrecisionConfigAttr(),
@@ -310,9 +362,13 @@ LogicalResult LiftDotConcatLHSAndRHS(stablehlo::ConcatenateOp concat,
       concat.getInputs()[0].getDefiningOp<stablehlo::DotGeneralOp>();
   if (!first_dot)
     return rewriter.notifyMatchFailure(concat, "Operand is not dot_general");
-  if (!first_dot.getLhs().getType().hasStaticShape())
+  if (first_dot.hasExtensions())
     return rewriter.notifyMatchFailure(
-        first_dot, "All dot_general LHS must be statically shaped");
+        first_dot, "dot_general with extensions is not supported");
+  if (!first_dot.getLhs().getType().hasStaticShape() ||
+      !first_dot.getRhs().getType().hasStaticShape())
+    return rewriter.notifyMatchFailure(
+        first_dot, "All dot_general operands must be statically shaped");
   if (!first_dot->hasOneUse())
     return rewriter.notifyMatchFailure(first_dot, "Op has multiple uses");
 
@@ -329,10 +385,28 @@ LogicalResult LiftDotConcatLHSAndRHS(stablehlo::ConcatenateOp concat,
     return rewriter.notifyMatchFailure(
         concat, "Not concating on the first batching dim");
 
+  const int64_t lhs_batch_dim =
+      first_dot.getDotDimensionNumbers().getLhsBatchingDimensions()[0];
+  const int64_t rhs_batch_dim =
+      first_dot.getDotDimensionNumbers().getRhsBatchingDimensions()[0];
+  ArrayRef<int64_t> first_lhs_shape = first_dot.getLhs().getType().getShape();
+  ArrayRef<int64_t> first_rhs_shape = first_dot.getRhs().getType().getShape();
+  const auto match_non_batch_dims = [](ArrayRef<int64_t> a, ArrayRef<int64_t> b,
+                                       int64_t batch_dim) {
+    if (a.size() != b.size()) return false;
+    for (int64_t i = 0; i < static_cast<int64_t>(a.size()); ++i) {
+      if (i != batch_dim && a[i] != b[i]) return false;
+    }
+    return true;
+  };
+
   for (auto value : concat.getInputs().drop_front()) {
     auto dot = value.getDefiningOp<stablehlo::DotGeneralOp>();
     if (!dot)
       return rewriter.notifyMatchFailure(concat, "Operand is not dot_general");
+    if (dot.hasExtensions())
+      return rewriter.notifyMatchFailure(
+          dot, "dot_general with extensions is not supported");
 
     if (dot.getDotDimensionNumbers() != first_dot.getDotDimensionNumbers())
       return rewriter.notifyMatchFailure(
@@ -340,10 +414,19 @@ LogicalResult LiftDotConcatLHSAndRHS(stablehlo::ConcatenateOp concat,
     if (dot.getPrecisionConfig() != first_dot.getPrecisionConfig())
       return rewriter.notifyMatchFailure(
           dot, "dot_general ops have different precision configs");
+    if (dot.getAlgorithmAttr() != first_dot.getAlgorithmAttr())
+      return rewriter.notifyMatchFailure(
+          dot, "dot_general ops have different algorithms");
     if (!dot.getLhs().getType().hasStaticShape() ||
         !dot.getRhs().getType().hasStaticShape())
       return rewriter.notifyMatchFailure(
           dot, "all dot_general operands must be statically shaped");
+    if (!match_non_batch_dims(dot.getLhs().getType().getShape(),
+                              first_lhs_shape, lhs_batch_dim) ||
+        !match_non_batch_dims(dot.getRhs().getType().getShape(),
+                              first_rhs_shape, rhs_batch_dim))
+      return rewriter.notifyMatchFailure(
+          dot, "dot_general operands have mismatched non-batch dimensions");
     if (dot.getLhs().getType().getElementType() !=
             first_dot.getLhs().getType().getElementType() ||
         dot.getRhs().getType().getElementType() !=
@@ -359,31 +442,42 @@ LogicalResult LiftDotConcatLHSAndRHS(stablehlo::ConcatenateOp concat,
   }
 
   // Now get the output shapes of the lifted concat ops.
-  const int64_t lhs_batch_dim =
-      first_dot.getDotDimensionNumbers().getLhsBatchingDimensions()[0];
-  SmallVector<int64_t> lhs_new_concat_shape(
-      first_dot.getLhs().getType().getShape());
+  SmallVector<int64_t> lhs_new_concat_shape(first_lhs_shape);
   lhs_new_concat_shape[lhs_batch_dim] = 0;
   for (auto v : all_dot_lhs) {
     lhs_new_concat_shape[lhs_batch_dim] +=
         mlir::dyn_cast<ShapedType>(v.getType()).getShape()[lhs_batch_dim];
   }
-  const int64_t rhs_batch_dim =
-      first_dot.getDotDimensionNumbers().getRhsBatchingDimensions()[0];
-  SmallVector<int64_t> rhs_new_concat_shape(
-      first_dot.getRhs().getType().getShape());
+  SmallVector<int64_t> rhs_new_concat_shape(first_rhs_shape);
   rhs_new_concat_shape[rhs_batch_dim] = 0;
   for (auto v : all_dot_rhs) {
     rhs_new_concat_shape[rhs_batch_dim] +=
         mlir::dyn_cast<ShapedType>(v.getType()).getShape()[rhs_batch_dim];
   }
 
+  const auto dim_nums = first_dot.getDotDimensionNumbers();
+  if ((ExceedsMaxTflTransposeRank(lhs_new_concat_shape) &&
+       NeedsConvertDotTranspose(lhs_new_concat_shape.size(),
+                                dim_nums.getLhsBatchingDimensions(),
+                                dim_nums.getLhsContractingDimensions(),
+                                /*is_lhs=*/true)) ||
+      (ExceedsMaxTflTransposeRank(rhs_new_concat_shape) &&
+       NeedsConvertDotTranspose(rhs_new_concat_shape.size(),
+                                dim_nums.getRhsBatchingDimensions(),
+                                dim_nums.getRhsContractingDimensions(),
+                                /*is_lhs=*/false))) {
+    return rewriter.notifyMatchFailure(
+        concat, "lifted concat operand exceeds TFLite transpose rank limit");
+  }
+
   auto lhs_new_concat = stablehlo::ConcatenateOp::create(
-      rewriter, concat->getLoc(), concat.getType().clone(lhs_new_concat_shape),
-      all_dot_lhs, lhs_batch_dim);
+      rewriter, concat->getLoc(),
+      first_dot.getLhs().getType().clone(lhs_new_concat_shape), all_dot_lhs,
+      lhs_batch_dim);
   auto rhs_new_concat = stablehlo::ConcatenateOp::create(
-      rewriter, concat->getLoc(), concat.getType().clone(rhs_new_concat_shape),
-      all_dot_rhs, rhs_batch_dim);
+      rewriter, concat->getLoc(),
+      first_dot.getRhs().getType().clone(rhs_new_concat_shape), all_dot_rhs,
+      rhs_batch_dim);
   rewriter.replaceOpWithNewOp<stablehlo::DotGeneralOp>(
       concat, concat.getType(), lhs_new_concat, rhs_new_concat,
       first_dot.getDotDimensionNumbers(), first_dot.getPrecisionConfigAttr(),
@@ -580,7 +674,8 @@ LogicalResult ConvertReshapeDotRhsToBatchedDot(stablehlo::DotGeneralOp dot,
       reshape.getOperand().getType().getShape();
   ArrayRef<int64_t> dot_param_shape = reshape.getType().getShape();
   if (orig_param_shape.size() != dot_param_shape.size() + 1 ||
-      orig_param_shape.front() != 1) {
+      orig_param_shape.front() != 1 ||
+      orig_param_shape.drop_front() != dot_param_shape) {
     return rewriter.notifyMatchFailure(reshape, "unsupported reshape pattern");
   }
 
@@ -701,6 +796,131 @@ class SimplifyBroadcastInDimsReshape
   }
 };
 
+bool IsConstantOrFoldableConstant(Value val) {
+  while (Operation* op = val.getDefiningOp()) {
+    if (op->hasTrait<OpTrait::ConstantLike>()) {
+      return true;
+    }
+    if (auto transpose = dyn_cast<stablehlo::TransposeOp>(op)) {
+      val = transpose.getOperand();
+    } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
+      val = reshape.getOperand();
+    } else if (auto convert = dyn_cast<stablehlo::ConvertOp>(op)) {
+      val = convert.getOperand();
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+// Rewrites unbatched `dot_general(const_lhs, nonconst_rhs)` into
+// `transpose(dot_general(nonconst_rhs, const_lhs))` so that constant weights
+// land on the RHS, enabling `tfl.fully_connected` lowering and TFLite hybrid
+// quantization (which requires weights on the RHS) for both static and dynamic
+// activation shapes. Batched contractions are excluded to avoid perturbing
+// rank-3+ `tfl.batch_matmul` delegate lowerings.
+LogicalResult SwapConstantLhsDotGeneral(stablehlo::DotGeneralOp op,
+                                        PatternRewriter& rewriter) {
+  if (op.hasExtensions() || !IsConstantOrFoldableConstant(op.getLhs()) ||
+      IsConstantOrFoldableConstant(op.getRhs())) {
+    return failure();
+  }
+  auto dim_nums = op.getDotDimensionNumbers();
+  if (!dim_nums.getLhsBatchingDimensions().empty()) {
+    return failure();
+  }
+  auto lhs_type = dyn_cast<RankedTensorType>(op.getLhs().getType());
+  auto rhs_type = dyn_cast<RankedTensorType>(op.getRhs().getType());
+  auto res_type = dyn_cast<RankedTensorType>(op.getType());
+  if (!lhs_type || !rhs_type || !res_type ||
+      !isa<FloatType>(lhs_type.getElementType()) ||
+      !isa<FloatType>(rhs_type.getElementType()) ||
+      !isa<FloatType>(res_type.getElementType()) ||
+      res_type.getEncoding() != nullptr) {
+    return failure();
+  }
+
+  const int64_t num_lhs_out =
+      lhs_type.getRank() - dim_nums.getLhsContractingDimensions().size();
+  const int64_t num_rhs_out =
+      rhs_type.getRank() - dim_nums.getRhsContractingDimensions().size();
+
+  ArrayRef<int64_t> res_shape = res_type.getShape();
+  const bool needs_transpose = num_lhs_out > 0 && num_rhs_out > 0;
+  if ((needs_transpose && ExceedsMaxTflTransposeRank(res_shape)) ||
+      (ExceedsMaxTflTransposeRank(rhs_type.getShape()) &&
+       NeedsConvertDotTranspose(rhs_type.getRank(), /*batch_dims=*/{},
+                                dim_nums.getRhsContractingDimensions(),
+                                /*is_lhs=*/true)) ||
+      (ExceedsMaxTflTransposeRank(lhs_type.getShape()) &&
+       NeedsConvertDotTranspose(lhs_type.getRank(), /*batch_dims=*/{},
+                                dim_nums.getLhsContractingDimensions(),
+                                /*is_lhs=*/false))) {
+    return failure();
+  }
+  SmallVector<int64_t> swapped_shape;
+  swapped_shape.reserve(res_shape.size());
+  llvm::append_range(swapped_shape, res_shape.drop_front(num_lhs_out));
+  llvm::append_range(swapped_shape, res_shape.take_front(num_lhs_out));
+
+  auto swapped_dim_nums = stablehlo::DotDimensionNumbersAttr::get(
+      op.getContext(),
+      /*lhsBatchingDimensions=*/{},
+      /*rhsBatchingDimensions=*/{},
+      /*lhsContractingDimensions=*/dim_nums.getRhsContractingDimensions(),
+      /*rhsContractingDimensions=*/dim_nums.getLhsContractingDimensions());
+
+  ArrayAttr swapped_precision_config = op.getPrecisionConfigAttr();
+  if (swapped_precision_config) {
+    if (swapped_precision_config.size() == 2) {
+      swapped_precision_config = rewriter.getArrayAttr(
+          {swapped_precision_config[1], swapped_precision_config[0]});
+    } else if (swapped_precision_config.size() == 1) {
+      swapped_precision_config = rewriter.getArrayAttr(
+          {stablehlo::PrecisionAttr::get(op.getContext(),
+                                         stablehlo::Precision::DEFAULT),
+           swapped_precision_config[0]});
+    }
+  }
+
+  stablehlo::DotAlgorithmAttr swapped_algorithm = op.getAlgorithmAttr();
+  if (swapped_algorithm) {
+    swapped_algorithm = stablehlo::DotAlgorithmAttr::get(
+        op.getContext(), swapped_algorithm.getRhsPrecisionType(),
+        swapped_algorithm.getLhsPrecisionType(),
+        swapped_algorithm.getAccumulationType(),
+        swapped_algorithm.getRhsComponentCount(),
+        swapped_algorithm.getLhsComponentCount(),
+        swapped_algorithm.getNumPrimitiveOperations(),
+        swapped_algorithm.getAllowImpreciseAccumulation());
+  }
+
+  Value swapped_dot = stablehlo::DotGeneralOp::create(
+      rewriter, op.getLoc(),
+      RankedTensorType::get(swapped_shape, res_type.getElementType()),
+      op.getRhs(), op.getLhs(), swapped_dim_nums, swapped_precision_config,
+      swapped_algorithm);
+
+  if (!needs_transpose) {
+    rewriter.replaceOp(op, swapped_dot);
+    return success();
+  }
+
+  SmallVector<int64_t> perm;
+  perm.reserve(res_shape.size());
+  for (int64_t i = 0; i < num_lhs_out; ++i) {
+    perm.push_back(num_rhs_out + i);
+  }
+  for (int64_t i = 0; i < num_rhs_out; ++i) {
+    perm.push_back(i);
+  }
+
+  rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+      op, res_type, swapped_dot, rewriter.getDenseI64ArrayAttr(perm));
+  return success();
+}
+
 class OptimizePass
     : public PassWrapper<OptimizePass, OperationPass<func::FuncOp>> {
  public:
@@ -718,6 +938,7 @@ class OptimizePass
     patterns.add(FuseSliceConcat);
     patterns.add(ConvertReshapeDotRhsToBatchedDot);
     patterns.add(MergeConsecutivePad);
+    patterns.add(SwapConstantLhsDotGeneral);
     patterns.add<SimplifyBroadcastInDimsReshape>(&getContext());
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();
