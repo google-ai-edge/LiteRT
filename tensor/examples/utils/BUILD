@@ -149,10 +149,15 @@ cc_library(
     name = "safetensor_loader",
     srcs = ["safetensor_loader.cc"],
     hdrs = ["safetensor_loader.h"],
-    local_defines = ["LITERT_TENSOR_ENABLE_PERFETTO"],
+    # Perfetto v53.0 passes `-Wno-pragma-system-header-outside-header`, which
+    # MSVC `cl.exe` rejects; `safetensor_loader.cc` stubs `TRACE_EVENT` when
+    # `LITERT_TENSOR_ENABLE_PERFETTO` is unset.
+    local_defines = select({
+        "//litert:windows": [],
+        "//conditions:default": ["LITERT_TENSOR_ENABLE_PERFETTO"],
+    }),
     deps = [
         ":minijson",
-        ":perfetto_session",
         ":safetensors",
         "//tensor",
         "//tensor:buffer",
@@ -168,8 +173,13 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
-        "@perfetto//:libperfetto_client_experimental",
-    ],
+    ] + select({
+        "//litert:windows": [],
+        "//conditions:default": [
+            ":perfetto_session",
+            "@perfetto//:libperfetto_client_experimental",
+        ],
+    }),
 )
 
 cc_library(
