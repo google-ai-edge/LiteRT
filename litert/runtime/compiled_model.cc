@@ -125,7 +125,6 @@
 #include "litert/runtime/tensor_identifier.h"
 #include "litert/runtime/tfl_utils.h"
 #if !defined(LITERT_DISABLE_EXTERNAL_WEIGHTS)
-#include "litert/c/internal/litert_weight_stream_sources.h"
 #include "litert/runtime/weight_stream_sources.h"
 #include "weight_loader/external_weight_loader_litert.h"
 #include "weight_loader/streaming/stream_packing.h"
@@ -1387,6 +1386,8 @@ Expected<void> LiteRtCompiledModelT::InitializeModel(
     LiteRtModelT& model, LiteRtHwAcceleratorSet hw_accelerators,
     LiteRtOptions options, LiteRtEnvironmentT& env) {
   LITERT_PERFETTO_TRACE_EVENT("CompiledModel Graph Loading");
+  // Capture before plugins or caching can replace the model.
+  model_size_bytes_ = litert::internal::GetSerializedModelSizeBytes(model);
   // Windows charges a copy-on-write view of the model file in full; the model
   // is written to only through MakeModelBufferWritable. A model for NPU or GPU
   // has its view made read-only: their weights are copied out (to the NPU or

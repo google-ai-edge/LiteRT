@@ -15,7 +15,10 @@
 #include "litert/core/model/model.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1466,6 +1469,70 @@ TEST(PrintingTest, Subgraph) {
   EXPECT_EQ(absl::StrFormat("%v", subgraph.Ops()),
             "tfl.add{fa=RELU}(3d_i32<2x2x2>,1d_i32<2>)->(3d_i32<2x2x2>)/"
             "tfl.add{fa=RELU}(3d_i32<2x2x2>,1d_i32<2>)->(3d_i32<2x2x2>)");
+}
+
+std::unique_ptr<::tflite::ExternalBufferT> MakeExternalBuffer(
+    uint32_t id, uint32_t group, uint64_t offset, uint64_t length) {
+  auto ext = std::make_unique<::tflite::ExternalBufferT>();
+  ext->id = id;
+  ext->group = group;
+  ext->offset = offset;
+  ext->length = length;
+  return ext;
+}
+
+TEST(ModelTest, GetSerializedModelSizeBytesReturnsZeroWithoutFlatbuffer) {
+  LiteRtModelT model;
+
+  const uint64_t size_bytes = GetSerializedModelSizeBytes(model);
+
+  EXPECT_EQ(size_bytes, 0u);
+}
+
+TEST(ModelTest, GetSerializedModelSizeBytesSumsFlatbufferAndUniqueExternal) {
+  ::tflite::ModelT tfl_model;
+  tfl_model.external_buffers.push_back(
+      MakeExternalBuffer(/*id=*/1, /*group=*/0, /*offset=*/0, /*length=*/128));
+  tfl_model.external_buffers.push_back(MakeExternalBuffer(
+      /*id=*/2, /*group=*/0, /*offset=*/128, /*length=*/256));
+  // Distinct ID referencing the same slice as id=1 must not be double-counted.
+  tfl_model.external_buffers.push_back(
+      MakeExternalBuffer(/*id=*/3, /*group=*/0, /*offset=*/0, /*length=*/128));
+  // Same (offset, length) in a different group is a distinct slice.
+  tfl_model.external_buffers.push_back(
+      MakeExternalBuffer(/*id=*/4, /*group=*/1, /*offset=*/0, /*length=*/128));
+  // Sentinel id=0 is ignored.
+  tfl_model.external_buffers.push_back(MakeExternalBuffer(
+      /*id=*/0, /*group=*/0, /*offset=*/512, /*length=*/1024));
+  OwningBufferRef<uint8_t> bytes = SerializeFlatbuffer(tfl_model);
+  const uint64_t flatbuffer_size = bytes.Size();
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto wrapper, FlatbufferWrapper::CreateFromBuffer(std::move(bytes)));
+  LiteRtModelT model;
+  SetTflFlatbuffer(model, std::move(*wrapper));
+
+  const uint64_t size_bytes = GetSerializedModelSizeBytes(model);
+
+  EXPECT_EQ(size_bytes, flatbuffer_size + 128u + 256u + 128u);
+}
+
+TEST(ModelTest, GetSerializedModelSizeBytesSaturatesOnOverflow) {
+  constexpr uint64_t kHalfPlusOne =
+      (std::numeric_limits<uint64_t>::max() / 2) + 1;
+  ::tflite::ModelT tfl_model;
+  tfl_model.external_buffers.push_back(MakeExternalBuffer(
+      /*id=*/1, /*group=*/0, /*offset=*/0, /*length=*/kHalfPlusOne));
+  tfl_model.external_buffers.push_back(MakeExternalBuffer(
+      /*id=*/2, /*group=*/0, /*offset=*/1, /*length=*/kHalfPlusOne));
+  OwningBufferRef<uint8_t> bytes = SerializeFlatbuffer(tfl_model);
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto wrapper, FlatbufferWrapper::CreateFromBuffer(std::move(bytes)));
+  LiteRtModelT model;
+  SetTflFlatbuffer(model, std::move(*wrapper));
+
+  const uint64_t size_bytes = GetSerializedModelSizeBytes(model);
+
+  EXPECT_EQ(size_bytes, std::numeric_limits<uint64_t>::max());
 }
 
 }  // namespace

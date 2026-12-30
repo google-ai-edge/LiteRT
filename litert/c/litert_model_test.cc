@@ -973,4 +973,40 @@ TEST(LiteRtModelTest, TestCheckSameUnrankedType) {
   EXPECT_FALSE(LiteRtIsSameUnrankedTensorType(&type3, &type4));
 }
 
+TEST(LiteRtModelTest, GetModelSizeRejectsNullArguments) {
+  LiteRtModelT model;
+  uint64_t size_bytes = 0;
+
+  const LiteRtStatus null_model_status =
+      LiteRtGetModelSize(/*model=*/nullptr, &size_bytes);
+  const LiteRtStatus null_out_status =
+      LiteRtGetModelSize(&model, /*model_size_bytes=*/nullptr);
+
+  EXPECT_EQ(null_model_status, kLiteRtStatusErrorInvalidArgument);
+  EXPECT_EQ(null_out_status, kLiteRtStatusErrorInvalidArgument);
+}
+
+TEST(LiteRtModelTest, GetModelSizeMatchesBufferSize) {
+  auto runtime = litert::testing::MakeRuntimeFromTestFile("one_mul.tflite");
+  ASSERT_TRUE(runtime);
+  const auto buf = (*runtime)->Flatbuffer().Buf();
+  LiteRtEnvironment environment = nullptr;
+  ASSERT_EQ(LiteRtCreateEnvironment(/*num_options=*/0, /*options=*/nullptr,
+                                    &environment),
+            kLiteRtStatusOk);
+  LiteRtModel model = nullptr;
+  ASSERT_EQ(LiteRtCreateModelFromBuffer(environment, buf.Data(), buf.Size(),
+                                        &model),
+            kLiteRtStatusOk);
+  uint64_t size_bytes = 0;
+
+  const LiteRtStatus size_status = LiteRtGetModelSize(model, &size_bytes);
+  LiteRtDestroyModel(model);
+  LiteRtDestroyEnvironment(environment);
+
+  EXPECT_EQ(size_status, kLiteRtStatusOk);
+  EXPECT_GT(buf.Size(), 0u);
+  EXPECT_EQ(size_bytes, buf.Size());
+}
+
 }  // namespace

@@ -141,6 +141,15 @@ LiteRtStatus LiteRtGetCompiledModelEnvironment(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus LiteRtGetCompiledModelSize(LiteRtCompiledModelConst compiled_model,
+                                        uint64_t* model_size_bytes) {
+  if (!compiled_model || !model_size_bytes) {
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  *model_size_bytes = compiled_model->GetModelSizeBytes();
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus LiteRtGetCompiledModelOutputTensorLayouts(
     LiteRtCompiledModel compiled_model, LiteRtParamIndex signature_index,
     size_t num_layouts, LiteRtLayout* layouts, bool update_allocation) {

@@ -138,6 +138,10 @@ void SetTflFlatbuffer(LiteRtModelT& litert_model,
 const ::litert::internal::FlatbufferWrapper& GetTflFlatbuffer(
     const LiteRtModelT& litert_model);
 
+// Returns the serialized size of `litert_model` in bytes (FlatBuffer plus
+// unique external buffer slices). Saturates at `UINT64_MAX`.
+uint64_t GetSerializedModelSizeBytes(const LiteRtModelT& litert_model);
+
 }  // namespace litert::internal
 
 //
