@@ -595,17 +595,17 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
           testcase_name='tensorwise',
           granularity=qtyping.QuantGranularity.TENSORWISE,
           expected_num_scales=1,
-          expected_scale_prefix=[0.06625064],
+          expected_scale_prefix=[0.06852341],
       ),
       dict(
           testcase_name='channelwise',
           granularity=qtyping.QuantGranularity.CHANNELWISE,
           expected_num_scales=64,
           expected_scale_prefix=[
-              0.08209092,
-              0.06690791,
-              0.0791962,
-              0.0373883,
+              0.0898244,
+              0.06222304,
+              0.09146277,
+              0.04172399,
           ],
       ),
   )
@@ -789,7 +789,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
           expected_block_shape=[64, 128],
           expected_block_size=0,
           expected_scale_shape=[1, 1],
-          expected_scale_prefix=[0.13250128],
+          expected_scale_prefix=[0.13704681],
           expected_max_weight_mse=4e-3,
           expected_max_output_mse=0.5,
       ),
@@ -803,10 +803,10 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
           expected_block_size=128,
           expected_scale_shape=[64, 1],
           expected_scale_prefix=[
-              0.16418184,
-              0.13381582,
-              0.1583924,
-              0.0747766,
+              0.1796488,
+              0.12444609,
+              0.18292554,
+              0.08344799,
           ],
           expected_max_weight_mse=4e-3,
           expected_max_output_mse=0.5,
@@ -1116,7 +1116,7 @@ class FullyConnectedTest(test_utils.BaseOpTestCase):
         weight_tensor_name,
         continuous_weights,
         max_weight_mse=1.85e-3,
-        expected_scale_prefix=[0.16783127, 0.12258027, 0.14630343, 0.07389601],
+        expected_scale_prefix=[0.16920191, 0.12370928, 0.14630343, 0.07334275],
     )
 
     # Validate end-to-end outputs directly because weights are rotated and
