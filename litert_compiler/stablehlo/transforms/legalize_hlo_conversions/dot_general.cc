@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <utility>
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
@@ -103,14 +104,7 @@ class DotDimensionsInfo {
       batch_dimensions_.sizes.push_back(type.getDimSize(dim));
     }
 
-    // Create a sorted contracting dimensions array. This currently doesn't
-    // support dynamic tensors.
-    llvm::SmallVector<int64_t, 4> sorted_contracting_dimensions =
-        llvm::to_vector(contracting_dimensions);
-    if (type.hasStaticShape()) {
-      llvm::sort(sorted_contracting_dimensions);
-    }
-    for (const int64_t dim : sorted_contracting_dimensions) {
+    for (const int64_t dim : contracting_dimensions) {
       contracting_dimensions_.axes.push_back(dim);
       contracting_dimensions_.sizes.push_back(type.getDimSize(dim));
     }
@@ -265,13 +259,30 @@ Value ConvertDot(PatternRewriter& rewriter, Value lhs, Value rhs,
   auto rhs_type = mlir::cast<ShapedType>(rhs.getType());
   ImplicitLocOpBuilder builder(loc, rewriter);
 
+  // Sort contracting dimension pairs together so both operands contract in the
+  // same order (avoiding unnecessary transposes while preserving pairing for
+  // both static and dynamic operands).
+  llvm::SmallVector<std::pair<int64_t, int64_t>, 4> contracting_pairs;
+  for (auto [lhs_dim, rhs_dim] :
+       llvm::zip(dot_dimension_numbers.getLhsContractingDimensions(),
+                 dot_dimension_numbers.getRhsContractingDimensions())) {
+    contracting_pairs.emplace_back(lhs_dim, rhs_dim);
+  }
+  llvm::sort(contracting_pairs);
+  llvm::SmallVector<int64_t, 4> lhs_contracting_dims;
+  llvm::SmallVector<int64_t, 4> rhs_contracting_dims;
+  for (auto [lhs_dim, rhs_dim] : contracting_pairs) {
+    lhs_contracting_dims.push_back(lhs_dim);
+    rhs_contracting_dims.push_back(rhs_dim);
+  }
+
   // Collects lhs and rhs dimensions information.
   DotDimensionsInfo lhs_dot_dimensions_info(
       lhs_type, dot_dimension_numbers.getLhsBatchingDimensions(),
-      dot_dimension_numbers.getLhsContractingDimensions());
+      lhs_contracting_dims);
   DotDimensionsInfo rhs_dot_dimensions_info(
       rhs_type, dot_dimension_numbers.getRhsBatchingDimensions(),
-      dot_dimension_numbers.getRhsContractingDimensions());
+      rhs_contracting_dims);
 
   // Transposes lhs shape to be in the order of {batch_dimensions,
   // out_dimensions, contracting dimensions}.
