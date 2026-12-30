@@ -39,14 +39,15 @@ def _tensorrt_rtx_archive(file_name, sha256):
     """A TensorRT-RTX SDK archive, as "<URL> <SHA-256> <directory to strip>"."""
     return "%s/%s %s TensorRT-RTX-1.7.1.116" % (_TENSORRT_RTX_URL, file_name, sha256)
 
-# The compiler, the runtime and the C++ core libraries of the CUDA toolkit, by
-# platform. The Windows ARM64 toolkit is the one for cross-compiling on an
-# x86_64 host: the x86_64 compiler with the ARM64 runtime.
+# The compiler, runtime, C++ core libraries, and (on Linux x86_64) NVTX3 headers
+# of the CUDA toolkit, by platform. The Windows ARM64 toolkit is the one for
+# cross-compiling on an x86_64 host: the x86_64 compiler with the ARM64 runtime.
 _CUDA_ARCHIVES = {
     "linux_x86_64": [
         _cuda_archive("cuda_nvcc", "linux-x86_64", "12.9.86", "7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35"),
         _cuda_archive("cuda_cudart", "linux-x86_64", "12.9.79", "1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99"),
         _cuda_archive("cuda_cccl", "linux-x86_64", "12.9.27", "8b1a5095669e94f2f9afd7715533314d418179e9452be61e2fde4c82a3e542aa"),
+        _cuda_archive("cuda_nvtx", "linux-x86_64", "12.9.79", "819bc39192955e6ba2067de39b85f30e157de462945e54b12bfdeda429d793fb"),
     ],
     "windows_x86_64": [
         _cuda_archive("cuda_nvcc", "windows-x86_64", "12.9.86", "227b109663b5e57d2718bcabb24a4ba0d9d4e52d958e327dc476f7c28691be85"),
