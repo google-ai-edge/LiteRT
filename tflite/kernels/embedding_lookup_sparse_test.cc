@@ -157,5 +157,40 @@ TEST(EmbeddingLookupSparseOpTest, Indices3DTest) {
               })));
 }
 
+// The bucket selected by `indices` lies outside the output tensor, so the
+// lookup contributes nothing and the combiner must not scale that bucket
+// either. This exercises the finalization that runs after the loop.
+TEST(EmbeddingLookupSparseOpTest, OutOfRangeBucketTest) {
+  EmbeddingLookupSparseOpModel m(CombinerType_MEAN, {1}, {1, 2}, {2},
+                                 {4, 3, 2});
+  m.SetInput({1}, {1 << 26, 0}, {3, 2}, {1.0});
+  m.Set3DWeightMatrix(
+      [](int i, int j, int k) { return i + j / 10.0f + k / 100.0f; });
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({
+                                 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,  // -
+                                 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,  // -
+                                 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,  // -
+                             })));
+}
+
+// Same, with a second lookup in an in-range bucket, which exercises the
+// finalization of the previous bucket from inside the loop.
+TEST(EmbeddingLookupSparseOpTest, OutOfRangeBucketFollowedByValidBucketTest) {
+  EmbeddingLookupSparseOpModel m(CombinerType_MEAN, {2}, {2, 2}, {2},
+                                 {4, 3, 2});
+  m.SetInput({1, 0}, {1 << 26, 0, 0, 0}, {3, 2}, {1.0, 2.0});
+  m.Set3DWeightMatrix(
+      [](int i, int j, int k) { return i + j / 10.0f + k / 100.0f; });
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({
+                                 0.00, 0.01, 0.10, 0.11, 0.20, 0.21,  // Row 0
+                                 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,  // -
+                                 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,  // -
+                             })));
+}
+
 }  // namespace
 }  // namespace tflite
