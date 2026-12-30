@@ -434,6 +434,64 @@ class DequantizeTest(op_test_harness.OpTestCase, parameterized.TestCase):
     )
     self.assert_outputs_close(outputs, {"y": expected})
 
+  def test_materialize_lowering_folds_blockwise_int4_constant(self):
+    rows, columns, block = 3, 8, 4
+    codes = _codes(ElementType.INT4, (rows, columns))
+    scales = (
+        np.arange(1, rows * columns // block + 1).reshape(rows, -1) * 0.125
+    ).astype(np.float16)
+    builder = _dequantize_model(
+        (rows, columns),
+        ElementType.INT4,
+        None,
+        constant=codes,
+    )
+    model = _with_blockwise_quantization(
+        builder.build(), "x", scales, None, block
+    )
+    compiled = self.compile_model(
+        _with_input_ir(model, (rows, columns)),
+        _REGISTRY,
+        options=CompilerOptions(lowerings={"DEQUANTIZE": "materialize"}),
+    )
+    self.assertNotIn("blockwise_shift_scale", compiled.module_text)
+    self.assertNotIn("coreai.dequantize", compiled.module_text)
+    self.assertNotIn("si4", compiled.module_text)
+    outputs = op_test_harness.run_graph(
+        compiled, [np.zeros((rows, columns), np.float32)]
+    )
+    expanded_scales = np.repeat(scales.astype(np.float64), block, axis=-1)
+    expected = codes.astype(np.float64) * expanded_scales
+    self.assert_outputs_close(outputs, {"y": expected})
+
+  def test_materialize_lowering_folds_int8_constant_and_keeps_dynamic_dequant(
+      self,
+  ):
+    codes = _codes(ElementType.INT8, (3, 4))
+    params = quantization([0.1, 0.2, 0.3], [0, 1, -1], 0)
+    const_model = _with_input(
+        _dequantize_model((3, 4), ElementType.INT8, params, constant=codes)
+    )
+    opts = CompilerOptions(lowerings={"DEQUANTIZE": "materialize"})
+    const_compiled = self.compile_model(const_model, _REGISTRY, options=opts)
+    self.assertNotIn("blockwise_shift_scale", const_compiled.module_text)
+    self.assertNotIn("coreai.dequantize", const_compiled.module_text)
+    outputs = op_test_harness.run_graph(
+        const_compiled, [np.zeros((3, 4), np.float32)]
+    )
+    self.assert_outputs_close(
+        outputs, {"y": _dequantize(codes, [0.1, 0.2, 0.3], [0, 1, -1], 0)}
+    )
+
+    dynamic_model = _dequantize_model(
+        (2, 5), ElementType.INT8, quantization(0.05, -3)
+    )
+    dynamic_compiled = self.compile_model(
+        dynamic_model.to_bytes(), _REGISTRY, options=opts
+    )
+    self.assertNotIn("blockwise_shift_scale", dynamic_compiled.module_text)
+    self.assertIn("coreai.dequantize", dynamic_compiled.module_text)
+
   def test_float16_output(self):
     codes = _codes(ElementType.INT8, (4,))
     model = _dequantize_model(

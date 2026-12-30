@@ -36,6 +36,10 @@ py_library(
     name = "target",
     srcs = ["target.py"],
     # copybara:uncomment type_checking = True,
+    visibility = [
+        "//litert:litert_python_internal_users",
+        "//litert:litert_python_users",
+    ],
     deps = [
         "//litert/python/aot/core:aot_types",
     ],
@@ -55,6 +59,10 @@ py_library(
     name = "apple_coreai_backend",
     srcs = ["apple_coreai_backend.py"],
     # copybara:uncomment type_checking = True,
+    visibility = [
+        "//litert:litert_python_internal_users",
+        "//litert:litert_python_users",
+    ],
     deps = [
         ":target",
         "//litert/python/aot/core:aot_types",
