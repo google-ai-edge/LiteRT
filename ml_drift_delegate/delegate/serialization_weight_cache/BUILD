@@ -26,7 +26,6 @@ cc_library(
     visibility = [
         "//ml_drift_delegate:__subpackages__",
         "//tensor/runners/ml_drift:__pkg__",
-        "//third_party/odml/infra/ml_drift_delegate:__subpackages__",
     ],
     deps = ["//tflite:minimal_logging"],
 )
@@ -66,10 +65,7 @@ cc_library(
     name = "mmap_handle",
     srcs = ["mmap_handle.cc"],
     hdrs = ["mmap_handle.h"],
-    visibility = [
-        "//ml_drift_delegate:__subpackages__",
-        "//third_party/odml/infra/ml_drift_delegate:__subpackages__",
-    ],
+    visibility = ["//ml_drift_delegate:__subpackages__"],
     deps = [
         ":file_util",
         ":windows_util",
@@ -225,7 +221,6 @@ cc_library(
     visibility = [
         "//ml_drift_delegate:__subpackages__",
         "//tensor/runners/ml_drift:__pkg__",
-        "//third_party/odml/infra:__subpackages__",
     ],
     deps = [
         ":build_identifier",
