@@ -21,6 +21,11 @@ package(
 )
 
 cc_library(
+    name = "windows_cpu_topology",
+    hdrs = ["windows_cpu_topology.h"],
+)
+
+cc_library(
     name = "xnnpack_accelerator",
     srcs = ["xnnpack_accelerator.cc"],
     hdrs = ["xnnpack_accelerator.h"],
@@ -38,7 +43,13 @@ cc_library(
         "//tflite/c:c_api_types",
         "//tflite/core/c:private_common",
         "//tflite/delegates/xnnpack:xnnpack_delegate",
-    ],
+    ] + select({
+        "//litert:windows": [
+            ":windows_cpu_topology",
+            "@pthreadpool",
+        ],
+        "//conditions:default": [],
+    }),
     alwayslink = 1,  # Keep the symbols in Windows and macOS.
 )
 
@@ -53,6 +64,7 @@ cc_test(
         "//conditions:default": [],
     }),
     deps = [
+        ":windows_cpu_topology",
         "//litert/c:litert_common",
         "//litert/c:litert_environment",
         "//litert/c:litert_model",

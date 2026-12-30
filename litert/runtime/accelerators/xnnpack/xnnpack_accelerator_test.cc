@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,7 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/options/litert_cpu_options.h"
+#include "litert/runtime/accelerators/xnnpack/windows_cpu_topology.h"
 #include "litert/runtime/compiled_model.h"
 #include "litert/test/common.h"
 #include "litert/test/matchers.h"
@@ -177,6 +180,100 @@ TEST_F(XnnpackAcceleratorTest, ReferenceKernelModeDoesNotCreateDelegate) {
       std::vector<std::string> delegate_kernels,
       CompileOnCpuAndListDelegateKernels(environment_, model_, &cpu_options));
   EXPECT_THAT(delegate_kernels, IsEmpty());
+}
+
+TEST_F(XnnpackAcceleratorTest, MultiThreadDelegateConfiguresCleanly) {
+  LITERT_ASSERT_OK_AND_ASSIGN(CpuOptions cpu_options, CpuOptions::Create());
+  LITERT_ASSERT_OK(cpu_options.SetKernelMode(kLiteRtCpuKernelModeDelegate));
+  LITERT_ASSERT_OK(cpu_options.SetNumThreads(4));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      std::vector<std::string> delegate_kernels,
+      CompileOnCpuAndListDelegateKernels(environment_, model_, &cpu_options));
+  EXPECT_THAT(delegate_kernels, ElementsAre(kXnnpackDelegateKernelName));
+}
+
+TEST(WindowsCpuTopologyTest, EmptyInputProducesEmptyPlan) {
+  const internal::WindowsCpuTopologyPlan plan =
+      internal::BuildWindowsCpuTopologyPlan({});
+  EXPECT_THAT(plan.physical_cores, IsEmpty());
+  EXPECT_THAT(plan.p_core_cpu_set_ids, IsEmpty());
+  EXPECT_EQ(plan.physical_p_cores, 0);
+  EXPECT_FALSE(plan.HasHybridPCores());
+}
+
+TEST(WindowsCpuTopologyTest, HomogeneousSmtDeduplicatesPhysicalCores) {
+  // Model an 8-core / 16-thread homogeneous SMT CPU (e.g., Coffee/Comet Lake)
+  // with reversed sibling order to verify deterministic primary LP selection.
+  std::vector<internal::CpuSetDescriptor> cpu_sets;
+  for (uint8_t core = 0; core < 8; ++core) {
+    cpu_sets.push_back(
+        {static_cast<uint32_t>(256 + core * 2 + 1), /*group=*/0,
+         static_cast<uint8_t>(core * 2 + 1), core, /*efficiency_class=*/0});
+    cpu_sets.push_back(
+        {static_cast<uint32_t>(256 + core * 2), /*group=*/0,
+         static_cast<uint8_t>(core * 2), core, /*efficiency_class=*/0});
+  }
+
+  const internal::WindowsCpuTopologyPlan plan =
+      internal::BuildWindowsCpuTopologyPlan(cpu_sets);
+  EXPECT_FALSE(plan.HasHybridPCores());
+  EXPECT_THAT(plan.p_core_cpu_set_ids, IsEmpty());
+  ASSERT_EQ(plan.physical_cores.size(), 8);
+  for (size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(plan.physical_cores[i].group, 0);
+    EXPECT_EQ(plan.physical_cores[i].core_index, i);
+    EXPECT_EQ(plan.physical_cores[i].logical_processor_index, i * 2);
+  }
+}
+
+TEST(WindowsCpuTopologyTest, HybridCpuPrioritizesPCoresAndTracksCpuSets) {
+  // Model a 4P (8T) + 4E (4T) hybrid CPU with E-cores listed first.
+  std::vector<internal::CpuSetDescriptor> cpu_sets;
+  for (uint8_t core = 4; core < 8; ++core) {
+    cpu_sets.push_back({static_cast<uint32_t>(300 + core), /*group=*/0,
+                        static_cast<uint8_t>(8 + (core - 4)), core,
+                        /*efficiency_class=*/0});
+  }
+  for (uint8_t core = 0; core < 4; ++core) {
+    cpu_sets.push_back({static_cast<uint32_t>(256 + core * 2), /*group=*/0,
+                        static_cast<uint8_t>(core * 2), core,
+                        /*efficiency_class=*/1});
+    cpu_sets.push_back({static_cast<uint32_t>(256 + core * 2 + 1), /*group=*/0,
+                        static_cast<uint8_t>(core * 2 + 1), core,
+                        /*efficiency_class=*/1});
+  }
+
+  const internal::WindowsCpuTopologyPlan plan =
+      internal::BuildWindowsCpuTopologyPlan(cpu_sets);
+  EXPECT_TRUE(plan.HasHybridPCores());
+  EXPECT_EQ(plan.physical_p_cores, 4);
+  EXPECT_EQ(plan.p_core_cpu_set_ids.size(), 8);
+  ASSERT_EQ(plan.physical_cores.size(), 8);
+  // First 4 slots must be the 4 distinct physical P-cores.
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(plan.physical_cores[i].efficiency_class, 1);
+    EXPECT_EQ(plan.physical_cores[i].core_index, i);
+    EXPECT_EQ(plan.physical_cores[i].logical_processor_index, i * 2);
+  }
+  // Remaining 4 slots are the E-cores.
+  for (size_t i = 4; i < 8; ++i) {
+    EXPECT_EQ(plan.physical_cores[i].efficiency_class, 0);
+  }
+}
+
+TEST(WindowsCpuTopologyTest, MultiGroupCoresAreNotCollapsed) {
+  std::vector<internal::CpuSetDescriptor> cpu_sets = {
+      {/*id=*/1, /*group=*/0, /*logical_processor_index=*/0, /*core_index=*/0,
+       /*efficiency_class=*/0},
+      {/*id=*/2, /*group=*/1, /*logical_processor_index=*/0, /*core_index=*/0,
+       /*efficiency_class=*/0},
+  };
+  const internal::WindowsCpuTopologyPlan plan =
+      internal::BuildWindowsCpuTopologyPlan(cpu_sets);
+  ASSERT_EQ(plan.physical_cores.size(), 2);
+  EXPECT_EQ(plan.physical_cores[0].group, 0);
+  EXPECT_EQ(plan.physical_cores[1].group, 1);
 }
 
 }  // namespace
