@@ -14,12 +14,14 @@
 
 #include "litert/core/build_stamp.h"
 
+#include <cstdint>
 #include <string>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "litert/c/litert_common.h"
+#include "litert/cc/litert_buffer_ref.h"
 #include "litert/test/matchers.h"
 
 namespace litert::internal {
@@ -44,6 +46,21 @@ TEST(TestBuildStamp, MakeBuildStamp) {
   auto [man, model] = *pstamp;
   EXPECT_EQ(man, kSocMan);
   EXPECT_EQ(model, kSocModel);
+}
+
+TEST(TestBuildStamp, ParseBuildStampWithUnterminatedFields) {
+  // A stamp that did not come from MakeBuildStamp, with both fixed size fields
+  // filled to the last byte.
+  const std::string serialized(kSocManufacturerMaxLen + kSocModelMaxLen + 2,
+                               'a');
+  OwningBufferRef<uint8_t> buf(
+      reinterpret_cast<const uint8_t*>(serialized.data()), serialized.size());
+
+  auto pstamp = ParseBuildStamp(buf);
+  ASSERT_TRUE(pstamp);
+  auto [man, model] = *pstamp;
+  EXPECT_EQ(man.size(), kSocManufacturerMaxLen + 1);
+  EXPECT_EQ(model.size(), kSocModelMaxLen + 1);
 }
 
 }  // namespace

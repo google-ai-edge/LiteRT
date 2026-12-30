@@ -14,6 +14,7 @@
 
 #include "litert/core/build_stamp.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <tuple>
 
@@ -31,6 +32,14 @@ struct BuildStamp {
   char soc_manufacturer[kSocManufacturerMaxLen + 1] = {};
   char soc_model[kSocModelMaxLen + 1] = {};
 };
+
+// Views one fixed size field of a serialized build stamp. A stamp that did not
+// come from MakeBuildStamp may fill the field completely, so the view is
+// bounded by the field rather than by a terminator that may not be there.
+absl::string_view FieldView(const char* field, size_t size) {
+  const absl::string_view view(field, size);
+  return view.substr(0, view.find('\0'));
+}
 
 }  // namespace
 
@@ -56,8 +65,9 @@ Expected<std::tuple<absl::string_view, absl::string_view>> ParseBuildStamp(
     return Unexpected(kLiteRtStatusErrorInvalidArgument);
   }
   const BuildStamp* stamp = reinterpret_cast<const BuildStamp*>(buf.Data());
-  return std::make_tuple(absl::string_view(stamp->soc_manufacturer),
-                         absl::string_view(stamp->soc_model));
+  return std::make_tuple(
+      FieldView(stamp->soc_manufacturer, sizeof(stamp->soc_manufacturer)),
+      FieldView(stamp->soc_model, sizeof(stamp->soc_model)));
 }
 
 }  // namespace litert::internal
