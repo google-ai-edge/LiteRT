@@ -87,6 +87,8 @@ bool IsTransposeSupported(const TfLiteContext* absl_nonnull context,
   if (!CheckTensorDtype(input_tensor, supported_dtypes, "inputs[0]", *error)) {
     return false;
   }
+  // Constant inputs are not supported; they should be constant-folded.
+  if (!CheckNotConstant(input_tensor, "inputs[0]", *error)) return false;
   const int output_id = outputs->data[0];
   const TfLiteTensor& output_tensor = context->tensors[output_id];
   if (!CheckTensorDtype(output_tensor, supported_dtypes, "outputs[0]",
