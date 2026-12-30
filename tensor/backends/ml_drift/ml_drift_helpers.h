@@ -91,6 +91,13 @@ struct MlDriftBuildContext {
   absl::flat_hash_map<graph::Tensor, ml_drift::GpuModelBuilder::TensorHandle>
       graph_tensor_to_handle;
 
+  // Monotonic emission order (1-based; 0 = unproduced input or constant) for
+  // produced ML Drift values, used by commutative elementwise lowering to place
+  // the later-emitted produced operand at input 0 for `LinkNodes` fusion.
+  absl::flat_hash_map<ml_drift::GpuModelBuilder::ValueId, size_t>
+      producer_order;
+  size_t next_producer_order = 1;
+
   // Handles of constant tensors uploaded in their own layout ([B]HWC) because
   // their handle in `graph_tensor_to_handle` has the layout of another
   // consumer, e.g. the packed weights of a fully connected op. See

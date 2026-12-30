@@ -3528,4 +3528,168 @@ TEST_F(MlDriftConversionTest, SpatialFcWeightsInFp16DoNotProbeFp32CachedScale) {
 }
 #endif  // _WIN32
 
+TEST_F(MlDriftConversionTest,
+       CommutativeMulBroadcastInput0VisitsBroadcastBeforeFullProducer) {
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  TensorMLD g({.name = "g", .type = Type::kFP32, .shape = {1, 1, 1, 4}});
+  TensorMLD w({.name = "w",
+               .type = Type::kFP32,
+               .shape = {4, 4},
+               .buffer = std::vector<float>(16, 0.25f)});
+  TensorMLD broadcast_prod = Relu(g);
+  TensorMLD fc_prod = FullyConnected(x, w);
+  // Broadcast operand is on input 0; full-shape FC is on input 1.
+  TensorMLD out = Mul(broadcast_prod, fc_prod);
+
+  ASSERT_OK_AND_ASSIGN(auto map, AppendGpuModelBuilder(context_, {out}));
+  const ml_drift::ValueId b_id = map.at(broadcast_prod.GetRaw()).id;
+  const ml_drift::ValueId fc_id = map.at(fc_prod.GetRaw()).id;
+  // Broadcast producer must be emitted strictly before FC producer so swapping
+  // `fc_prod` to input 0 lets `LinkNodes` fuse `Mul` into `fc_prod`.
+  EXPECT_LT(context_.producer_order.at(b_id),
+            context_.producer_order.at(fc_id));
+  ml_drift::GpuModel model;
+  ASSERT_OK(context_.gpu_model_builder->GetGpuModel(
+      {map.at(x.GetRaw()).id, map.at(g.GetRaw()).id},
+      {map.at(out.GetRaw()).id}, &model));
+  ASSERT_EQ(model.nodes.size(), 2u);
+  bool found_mul = false;
+  for (const ml_drift::GpuNode& node : model.nodes) {
+    EXPECT_THAT(node.outputs, Not(Contains(fc_id)));
+    if (absl::StrContains(node.name, "mul")) {
+      found_mul = true;
+      EXPECT_THAT(node.inputs, Contains(b_id));
+      ASSERT_GE(node.inputs.size(), 2u);
+      EXPECT_NE(node.inputs[0], b_id);
+    }
+  }
+  EXPECT_TRUE(found_mul);
+}
+
+TEST_F(MlDriftConversionTest,
+       CommutativeMulMixedRankBroadcastMatchesBhwcShape) {
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 2, 4}});
+  TensorMLD g({.name = "g", .type = Type::kFP32, .shape = {1, 1, 1, 4}});
+  TensorMLD w({.name = "w",
+               .type = Type::kFP32,
+               .shape = {4, 4},
+               .buffer = std::vector<float>(16, 0.25f)});
+  TensorMLD broadcast_prod = Relu(g);
+  TensorMLD fc_prod = FullyConnected(x, w);
+  // 4D broadcast input 0 + 3D full-shape input 1 produce 4D output {1,1,2,4}.
+  TensorMLD out = Mul(broadcast_prod, fc_prod);
+
+  ASSERT_OK_AND_ASSIGN(auto map, AppendGpuModelBuilder(context_, {out}));
+  const ml_drift::ValueId b_id = map.at(broadcast_prod.GetRaw()).id;
+  const ml_drift::ValueId fc_id = map.at(fc_prod.GetRaw()).id;
+  EXPECT_LT(context_.producer_order.at(b_id),
+            context_.producer_order.at(fc_id));
+  ml_drift::GpuModel model;
+  ASSERT_OK(context_.gpu_model_builder->GetGpuModel(
+      {map.at(x.GetRaw()).id, map.at(g.GetRaw()).id},
+      {map.at(out.GetRaw()).id}, &model));
+  ASSERT_EQ(model.nodes.size(), 2u);
+  bool found_mul = false;
+  for (const ml_drift::GpuNode& node : model.nodes) {
+    EXPECT_THAT(node.outputs, Not(Contains(fc_id)));
+    if (absl::StrContains(node.name, "mul")) {
+      found_mul = true;
+      EXPECT_THAT(node.inputs, Contains(b_id));
+      ASSERT_GE(node.inputs.size(), 2u);
+      EXPECT_NE(node.inputs[0], b_id);
+    }
+  }
+  EXPECT_TRUE(found_mul);
+}
+
+TEST_F(MlDriftConversionTest, AliasingNoOpDoesNotOverwriteProducerOrder) {
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  TensorMLD y({.name = "y", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  // Float pass-through `Dequantize` aliases its input handle without emitting
+  // a new GPU node, so it must neither record an order for unproduced `x` nor
+  // bump `first_prod` above `second_prod`.
+  TensorMLD aliased_input = Dequantize(x);
+  TensorMLD first_prod = Relu(aliased_input);
+  TensorMLD second_prod = Relu(y);
+  TensorMLD aliased_first = Dequantize(first_prod);
+  // Request `first_prod`, `second_prod`, then `aliased_first` in order so
+  // `aliased_first` lowers strictly after `second_prod`.
+  ASSERT_OK_AND_ASSIGN(
+      auto map,
+      AppendGpuModelBuilder(context_, {first_prod, second_prod, aliased_first}));
+  const ml_drift::ValueId x_id = map.at(x.GetRaw()).id;
+  const ml_drift::ValueId first_id = map.at(first_prod.GetRaw()).id;
+  const ml_drift::ValueId second_id = map.at(second_prod.GetRaw()).id;
+  EXPECT_EQ(map.at(aliased_input.GetRaw()).id, x_id);
+  EXPECT_EQ(map.at(aliased_first.GetRaw()).id, first_id);
+  EXPECT_EQ(context_.producer_order.count(x_id), 0u);
+  EXPECT_LT(context_.producer_order.at(first_id),
+            context_.producer_order.at(second_id));
+}
+
+TEST_F(MlDriftConversionTest,
+       CommutativeAddPrefersProducedOverPreRegisteredHighIdInput) {
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  TensorMLD high_input(
+      {.name = "high_input", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  // `Sub` runs before `Add` and registers `sub_prod` (its output) before
+  // `high_input` (its input 0), so by the time `Add` lowers, both operands are
+  // already in `graph_tensor_to_handle` with `high_input.id > sub_prod.id`.
+  TensorMLD sub_prod = Sub(high_input, x);
+  TensorMLD out = Add(high_input, sub_prod);
+
+  ASSERT_OK_AND_ASSIGN(auto map, AppendGpuModelBuilder(context_, {out}));
+  const ml_drift::ValueId in_id = map.at(high_input.GetRaw()).id;
+  const ml_drift::ValueId sub_id = map.at(sub_prod.GetRaw()).id;
+  EXPECT_GT(in_id, sub_id);
+  EXPECT_EQ(context_.producer_order.count(in_id), 0u);
+  EXPECT_GT(context_.producer_order.at(sub_id), 0u);
+  ml_drift::GpuModel model;
+  ASSERT_OK(context_.gpu_model_builder->GetGpuModel(
+      {map.at(x.GetRaw()).id, in_id}, {map.at(out.GetRaw()).id}, &model));
+  ASSERT_EQ(model.nodes.size(), 1u);
+  EXPECT_THAT(model.nodes[0].name, HasSubstr("add"));
+}
+
+TEST_F(MlDriftConversionTest,
+       CommutativeAddMixedDtypeCastsBeforeChoosingSwapOrder) {
+  TensorMLD x({.name = "x", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  TensorMLD w({.name = "w",
+               .type = Type::kFP32,
+               .shape = {4, 4},
+               .buffer = std::vector<float>(16, 0.25f)});
+  TensorMLD fc_f16 = FullyConnected(x, w);
+  TensorMLD residual_f32(
+      {.name = "residual_f32", .type = Type::kFP32, .shape = {1, 1, 2, 4}});
+  // `fc_f16` lowers to FP16 under `default_float_type = kFloat16` while
+  // `residual_f32` stays FP32 (pre-registered). The FP32 -> FP16 `Cast` is
+  // emitted after `fc_f16` and should be placed at input 0 of `Add`.
+  TensorMLD out = Add(fc_f16, residual_f32);
+
+  context_.default_float_type = ml_drift::DataType::kFloat16;
+  context_.graph_tensor_to_handle[residual_f32.GetRaw()] =
+      context_.gpu_model_builder->AddTensor(ml_drift::BHWC(1, 1, 2, 4),
+                                            ml_drift::DataType::kFloat32);
+  ASSERT_OK_AND_ASSIGN(auto map, AppendGpuModelBuilder(context_, {out}));
+  // `Add` swapped the newly-emitted `Cast` (higher `producer_order` than
+  // `fc_f16`) into input 0 so `LinkNodes` can fuse `Add` into `Cast` without an
+  // extra standalone dispatch.
+  ml_drift::GpuModel model;
+  ASSERT_OK(context_.gpu_model_builder->GetGpuModel(
+      {map.at(x.GetRaw()).id, map.at(residual_f32.GetRaw()).id},
+      {map.at(out.GetRaw()).id}, &model));
+  const ml_drift::ValueId fc_id = map.at(fc_f16.GetRaw()).id;
+  bool found_add = false;
+  for (const ml_drift::GpuNode& node : model.nodes) {
+    if (absl::StrContains(node.name, "add")) {
+      found_add = true;
+      EXPECT_THAT(node.name, HasSubstr("cast"));
+      EXPECT_THAT(node.inputs, Contains(fc_id));
+      ASSERT_GE(node.inputs.size(), 2u);
+      EXPECT_NE(node.inputs[0], fc_id);
+    }
+  }
+  EXPECT_TRUE(found_add);
+}
+
 }  // namespace litert::tensor

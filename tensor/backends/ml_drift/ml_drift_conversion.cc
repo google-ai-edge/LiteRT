@@ -15,6 +15,7 @@ limitations under the License.
 #include "tensor/backends/ml_drift/ml_drift_conversion.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <string>
 #include <utility>
@@ -22,10 +23,12 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
+#include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/log/absl_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/strings/string_view.h"  // from @com_google_absl
 #include "absl/time/clock.h"  // from @com_google_absl
 #include "absl/time/time.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
@@ -33,7 +36,6 @@ limitations under the License.
 #include "tensor/backends/ml_drift/arithmetic_ml_drift.h"
 #include "tensor/backends/ml_drift/ml_drift_helpers.h"
 #include "tensor/internal/graph.h"
-#include "tensor/internal/graph_traversal.h"
 #include "tensor/tensor.h"
 #include "tensor/utils/macros.h"
 
@@ -116,6 +118,84 @@ void MaybeLogDagAudit(absl::Span<const graph::Operation* const> plan) {
                  << " level_boundary_barriers=" << level_boundaries;
 }
 
+// Returns true when `op` is a 2-input commutative elementwise op (`Add`/`Mul`)
+// whose input 0 is broadcast to the output shape while input 1 already matches
+// the output shape. Visiting input 0 (broadcast) before input 1 (full-shape)
+// ensures the broadcast operand is already ready when lowering swaps the
+// full-shape operand into input 0 for `LinkNodes` epilogue fusion.
+bool ShouldVisitInput0FirstForFusion(const graph::Operation& op) {
+  if (op.inputs.size() != 2) return false;
+  const absl::string_view name = op.GetName();
+  if (name != "Add" && name != "Mul") return false;
+  auto info0 = graph::GetInfo(op.inputs[0]);
+  auto info1 = graph::GetInfo(op.inputs[1]);
+  auto outs = graph::GetOutputs(op);
+  if (!info0.ok() || !info1.ok() || !outs.ok() || outs->size() != 1) {
+    return false;
+  }
+  auto out_info = graph::GetInfo((*outs)[0]);
+  if (!out_info.ok()) return false;
+  auto bhwc0 = ShapeToBHWC(info0->shape);
+  auto bhwc1 = ShapeToBHWC(info1->shape);
+  auto bhwc_out = ShapeToBHWC(out_info->shape);
+  if (bhwc0.ok() && bhwc1.ok() && bhwc_out.ok()) {
+    return *bhwc0 != *bhwc_out && *bhwc1 == *bhwc_out;
+  }
+  return info0->shape != out_info->shape && info1->shape == out_info->shape;
+}
+
+// Post-order DFS helper for `BuildMlDriftExecutionPlan`. Visits `op`'s inputs
+// forward when `ShouldVisitInput0FirstForFusion` is true (and in reverse
+// otherwise) so the full-shape primary operand is emitted later for `LinkNodes`
+// fusion, appending `op` to `plan` once its producers are visited. Returns true
+// if a cycle is encountered via `recursion_stack`.
+bool VisitForMlDriftPlan(
+    const graph::Operation* op,
+    absl::flat_hash_set<const graph::Operation*>& visited,
+    absl::flat_hash_set<const graph::Operation*>& recursion_stack,
+    std::vector<const graph::Operation*>& plan) {
+  if (recursion_stack.contains(op)) return true;
+  if (!visited.insert(op).second) return false;
+  recursion_stack.insert(op);
+  const bool visit_forward = ShouldVisitInput0FirstForFusion(*op);
+  const size_t n = op->inputs.size();
+  for (size_t i = 0; i < n; ++i) {
+    const size_t idx = visit_forward ? i : (n - 1 - i);
+    auto producer = graph::GetProducer(op->inputs[idx]);
+    if (producer.ok() && *producer != nullptr &&
+        VisitForMlDriftPlan(producer->get(), visited, recursion_stack, plan)) {
+      return true;
+    }
+  }
+  plan.push_back(op);
+  recursion_stack.erase(op);
+  return false;
+}
+
+// Builds a topologically ordered execution plan covering the transitive
+// producers of `outputs`, ordered for ML Drift `LinkNodes` fusion (see
+// `VisitForMlDriftPlan`). Propagates any error status already attached to an
+// output handle and returns `InternalError` if the graph contains a cycle.
+absl::StatusOr<std::vector<const graph::Operation*>> BuildMlDriftExecutionPlan(
+    absl::Span<const TensorHandle> outputs) {
+  // Fail fast if any output handle already carries an error status.
+  for (const TensorHandle& out : outputs) {
+    LRT_TENSOR_RETURN_IF_ERROR(out.GetStatus());
+  }
+  absl::flat_hash_set<const graph::Operation*> visited;
+  absl::flat_hash_set<const graph::Operation*> recursion_stack;
+  std::vector<const graph::Operation*> plan;
+  for (const TensorHandle& out : outputs) {
+    auto producer = graph::GetProducer(out.GetRaw());
+    if (producer.ok() && *producer != nullptr &&
+        VisitForMlDriftPlan(producer->get(), visited, recursion_stack, plan)) {
+      return absl::InternalError(
+          "Cycle detected in Tensor API graph during ML Drift conversion.");
+    }
+  }
+  return plan;
+}
+
 }  // namespace
 
 absl::StatusOr<
@@ -125,10 +205,12 @@ AppendGpuModelBuilder(MlDriftBuildContext& ctx,
   // Visit secondary inputs (`inputs[1..]`) before `inputs[0]` so ML Drift's
   // `LinkNodes` sees secondary inputs ready when visiting `inputs[0]`'s
   // producer, enabling epilogue fusion on multi-input linkable ops (e.g.
-  // layer-0 `ple_gate_slice_mul(fc_gate, ple_all)` into `fc_gate`).
+  // layer-0 `ple_gate_slice_mul(fc_gate, ple_all)` into `fc_gate`). For
+  // commutative `Add`/`Mul` where input 0 is broadcast and input 1 is
+  // full-shape, visit input 0 first so the swapped full-shape operand can fuse.
   LRT_TENSOR_ASSIGN_OR_RETURN(
       std::vector<const graph::Operation*> execution_plan,
-      GetExecutionPlan(outputs, ExecutionPlanInputOrder::kReverse));
+      BuildMlDriftExecutionPlan(outputs));
   MaybeLogDagAudit(execution_plan);
 
   // `LRT_COMPILE_TIMING=1`: logs the conversion time per op type.
@@ -143,6 +225,30 @@ AppendGpuModelBuilder(MlDriftBuildContext& ctx,
     }
     const absl::Time start = timing ? absl::Now() : absl::InfinitePast();
     LRT_TENSOR_RETURN_IF_ERROR(mld_op->ToMlDrift(*op, ctx));
+    if (auto op_outputs = graph::GetOutputs(*op); op_outputs.ok()) {
+      // Skip no-op ops that alias an input handle so they neither mark an
+      // unproduced input as produced nor bump an earlier producer's order past
+      // a more recent sibling (which would break downstream `LinkNodes` fusion).
+      auto aliases_input = [&](GpuModelBuilder::ValueId out_id) {
+        for (const graph::Tensor& in_t : op->inputs) {
+          if (auto in_it = ctx.graph_tensor_to_handle.find(in_t);
+              in_it != ctx.graph_tensor_to_handle.end() &&
+              in_it->second.id == out_id) {
+            return true;
+          }
+        }
+        return false;
+      };
+      size_t order = 0;
+      for (const graph::Tensor& out_t : *op_outputs) {
+        if (auto it = ctx.graph_tensor_to_handle.find(out_t);
+            it != ctx.graph_tensor_to_handle.end() &&
+            !aliases_input(it->second.id)) {
+          if (order == 0) order = ctx.next_producer_order++;
+          ctx.producer_order[it->second.id] = order;
+        }
+      }
+    }
     if (timing) {
       auto& entry = op_times[op->GetName()];
       ++entry.first;

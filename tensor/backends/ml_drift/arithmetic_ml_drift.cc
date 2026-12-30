@@ -417,6 +417,29 @@ std::optional<float> TryReadConstantFloatScalar(const MlDriftBuildContext& ctx,
   return std::nullopt;
 }
 
+size_t ProducerOrderOf(const MlDriftBuildContext& ctx,
+                       ml_drift::GpuModelBuilder::ValueId id) {
+  auto it = ctx.producer_order.find(id);
+  return it != ctx.producer_order.end() ? it->second : 0;
+}
+
+// Returns true when swapping `lhs` and `rhs` of a commutative binary op
+// (`kAdd`/`kMul`) improves `LinkNodes` epilogue fusion in
+// `CreateElementwiseTwoInput`. Prefers a full-shape operand first; when both
+// match `out_shape`, prefers a produced operand over an unproduced
+// input/constant (order 0), or the later-emitted producer so the secondary
+// operand is already ready when linking.
+bool ShouldSwapCommutativeOperandsForFusion(
+    const MlDriftBuildContext& ctx, const ml_drift::BHWC& out_shape,
+    const ml_drift::GpuModelBuilder::TensorHandle& lhs,
+    const ml_drift::GpuModelBuilder::TensorHandle& rhs) {
+  const bool lhs_matches = lhs.tensor_desc.GetBHWCShape() == out_shape;
+  const bool rhs_matches = rhs.tensor_desc.GetBHWCShape() == out_shape;
+  if (!lhs_matches) return rhs_matches;
+  if (!rhs_matches) return false;
+  return ProducerOrderOf(ctx, rhs.id) > ProducerOrderOf(ctx, lhs.id);
+}
+
 absl::Status CreateBinaryElementwiseOp(MlDriftBuildContext& ctx,
                                        const graph::Operation& operation,
                                        ml_drift::OperationType op_type,
@@ -468,40 +491,30 @@ absl::Status CreateBinaryElementwiseOp(MlDriftBuildContext& ctx,
     }
   }
 
-  const bool lhs_existed =
-      ctx.graph_tensor_to_handle.contains(operation.inputs[0]);
-  const bool rhs_existed =
-      ctx.graph_tensor_to_handle.contains(operation.inputs[1]);
   LRT_TENSOR_ASSIGN_OR_RETURN(auto lhs,
                               GetTensorHandle(ctx, operation.inputs[0]));
   LRT_TENSOR_ASSIGN_OR_RETURN(auto rhs,
                               GetTensorHandle(ctx, operation.inputs[1]));
-  const ml_drift::BHWC out_shape = out.tensor_desc.GetBHWCShape();
-  if (op_type == ml_drift::OperationType::kMul ||
-      op_type == ml_drift::OperationType::kAdd) {
-    const bool lhs_matches = lhs.tensor_desc.GetBHWCShape() == out_shape;
-    const bool rhs_matches = rhs.tensor_desc.GetBHWCShape() == out_shape;
-    // Prefer putting the full-shape operand first, and when both match prefer
-    // the already-produced op output (or the later-produced one when both
-    // already exist) so `CreateElementwiseTwoInput` links into its producer via
-    // `LinkNodes` even when the other operand is a lazily-registered input.
-    const bool prefer_rhs_same_shape =
-        (!lhs_existed && rhs_existed) ||
-        (lhs_existed == rhs_existed && lhs.id < rhs.id);
-    if ((!lhs_matches && rhs_matches) ||
-        (lhs_matches && rhs_matches && prefer_rhs_same_shape)) {
-      std::swap(lhs, rhs);
-    }
+
+  // Emit mixed-dtype FP32 -> FP16 casts before choosing commutative operand
+  // order so `producer_order` reflects the newly emitted `Cast` node.
+  const ml_drift::DataType lhs_type = lhs.tensor_desc.GetDataType();
+  const ml_drift::DataType rhs_type = rhs.tensor_desc.GetDataType();
+  if (lhs_type == ml_drift::DataType::kFloat32 &&
+      rhs_type == ml_drift::DataType::kFloat16) {
+    lhs = ctx.gpu_model_builder->Cast(lhs, ml_drift::DataType::kFloat16);
+    ctx.producer_order[lhs.id] = ctx.next_producer_order++;
+  } else if (lhs_type == ml_drift::DataType::kFloat16 &&
+             rhs_type == ml_drift::DataType::kFloat32) {
+    rhs = ctx.gpu_model_builder->Cast(rhs, ml_drift::DataType::kFloat16);
+    ctx.producer_order[rhs.id] = ctx.next_producer_order++;
   }
 
-  if (lhs.tensor_desc.GetDataType() != rhs.tensor_desc.GetDataType()) {
-    if (lhs.tensor_desc.GetDataType() == ml_drift::DataType::kFloat32 &&
-        rhs.tensor_desc.GetDataType() == ml_drift::DataType::kFloat16) {
-      lhs = ctx.gpu_model_builder->Cast(lhs, ml_drift::DataType::kFloat16);
-    } else if (lhs.tensor_desc.GetDataType() == ml_drift::DataType::kFloat16 &&
-               rhs.tensor_desc.GetDataType() == ml_drift::DataType::kFloat32) {
-      rhs = ctx.gpu_model_builder->Cast(rhs, ml_drift::DataType::kFloat16);
-    }
+  const ml_drift::BHWC out_shape = out.tensor_desc.GetBHWCShape();
+  if ((op_type == ml_drift::OperationType::kMul ||
+       op_type == ml_drift::OperationType::kAdd) &&
+      ShouldSwapCommutativeOperandsForFusion(ctx, out_shape, lhs, rhs)) {
+    std::swap(lhs, rhs);
   }
 
   ml_drift::OperationDef op_def = {
