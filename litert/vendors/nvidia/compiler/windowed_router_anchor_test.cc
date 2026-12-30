@@ -235,13 +235,18 @@ struct NaiveSets {
   std::set<int32_t> router_descendant;
   std::set<int32_t> moe_ancestor;
   std::set<int32_t> router_only;
+  // With `lut_prefetch`: the ancestors of the live layers downstream of a live
+  // MoE layer, and the sites tiers 1 and 2 plan, before tier 3.
+  std::set<int32_t> join_ancestor;
+  std::vector<Site> lower_tier_sites;
 };
 
 RouterAnchorPlan NaivePlan(const RouterAnchorGraph& graph,
                            const std::vector<int32_t>& router_layers,
                            int32_t router, int32_t state_slot,
                            const std::vector<int32_t>& moe_layers,
-                           NaiveSets* sets = nullptr) {
+                           NaiveSets* sets = nullptr,
+                           bool lut_prefetch = false) {
   RouterAnchorPlan plan;
   const NaiveGraph naive(graph);
   const auto is_layer = [&](int32_t layer) {
@@ -277,6 +282,10 @@ RouterAnchorPlan NaivePlan(const RouterAnchorGraph& graph,
     return plan;
   }
   const std::set<int32_t> routers(router_layers.begin(), router_layers.end());
+  // With `lut_prefetch`, inputs 1 and 2 of an MoE layer are routing uses: they
+  // count as router-only consumers.
+  std::set<int32_t> streams;
+  if (lut_prefetch) streams.insert(moe_layers.begin(), moe_layers.end());
   s.router_only = routers;
   for (bool changed = true; changed;) {
     changed = false;
@@ -289,8 +298,10 @@ RouterAnchorPlan NaivePlan(const RouterAnchorGraph& graph,
         for (const Edge& edge : naive.consumers[output]) {
           if (!naive.live[edge.first]) continue;
           ++live_consumers;
+          const bool route = streams.count(edge.first) != 0 &&
+                             (edge.second == 1 || edge.second == 2);
           router_only_consumers +=
-              static_cast<int>(s.router_only.count(edge.first));
+              route ? 1 : static_cast<int>(s.router_only.count(edge.first));
         }
       }
       if (live_consumers > 0 && live_consumers == router_only_consumers) {
@@ -377,6 +388,72 @@ RouterAnchorPlan NaivePlan(const RouterAnchorGraph& graph,
       }
     }
     add_sites(fork_outputs);
+  }
+  if (lut_prefetch) {
+    for (const RouterAnchorSite& site : plan.sites) {
+      std::vector<Edge> edges;
+      for (const RouterAnchorEdge& edge : site.edges) {
+        edges.push_back({edge.layer, edge.input});
+      }
+      s.lower_tier_sites.push_back({site.tensor, std::move(edges)});
+    }
+    // Tier 3. The layers that join the live MoE layers, and their ancestors.
+    for (const int32_t moe : moe_layers) {
+      if (!naive.live[moe]) continue;
+      for (const int32_t join : naive.descendants[moe]) {
+        if (!naive.live[join]) continue;
+        s.join_ancestor.insert(naive.ancestors[join].begin(),
+                               naive.ancestors[join].end());
+      }
+    }
+    const auto bypass = [&](int32_t tensor) {
+      std::vector<Edge> edges;
+      for (const Edge& edge : naive.consumers[tensor]) {
+        if (naive.live[edge.first] &&
+            s.router_or_ancestor.count(edge.first) == 0 &&
+            s.router_descendant.count(edge.first) == 0 &&
+            s.router_only.count(edge.first) == 0 &&
+            (s.moe_ancestor.count(edge.first) != 0 ||
+             s.join_ancestor.count(edge.first) != 0)) {
+          edges.push_back(edge);
+        }
+      }
+      std::sort(edges.begin(), edges.end());
+      return edges;
+    };
+    // The sources with the stem: what the producers of the sources read,
+    // without the outputs of routers and of constants.
+    std::set<int32_t> candidates = sources;
+    for (const int32_t tensor : sources) {
+      if (naive.producer[tensor] < 0) continue;
+      for (const int32_t input : graph.layers[naive.producer[tensor]].inputs) {
+        if (input < 0) continue;
+        const int32_t producer = naive.producer[input];
+        if (producer >= 0 &&
+            (routers.count(producer) != 0 || naive.constant[producer])) {
+          continue;
+        }
+        candidates.insert(input);
+      }
+    }
+    // A candidate with bypass edges is a site with them, in place of the site
+    // a lower tier has on it.
+    std::map<int32_t, std::vector<Edge>> planned(s.lower_tier_sites.begin(),
+                                                 s.lower_tier_sites.end());
+    for (const int32_t tensor : candidates) {
+      if (!graph.anchorable[tensor]) continue;
+      std::vector<Edge> edges = bypass(tensor);
+      if (!edges.empty()) planned[tensor] = std::move(edges);
+    }
+    plan.sites.clear();
+    for (const auto& [tensor, edges] : planned) {
+      RouterAnchorSite site;
+      site.tensor = tensor;
+      for (const Edge& edge : edges) {
+        site.edges.push_back({edge.first, edge.second});
+      }
+      plan.sites.push_back(std::move(site));
+    }
   }
   if (!plan.sites.empty()) return plan;
   if (sources.empty()) {
@@ -1231,6 +1308,264 @@ TEST(WindowedRouterAnchorTest, PlanningAgainIsEmpty) {
 }
 
 // ---------------------------------------------------------------------------
+// The prefetch of a streamed LUT-MoE layer whose router and experts read the
+// state before the layer that mixes it.
+
+// One block on the state `s` and the cache token `token`:
+//   MR:s->m; MX:m->u; MW:(s,u)->s1: the mixer between its read and its write.
+//   RD:state->h: the read; K:h->(weights,ids): the top-k.
+//   P:h->x: the experts' input projection. With `separate_reads` it has a read
+//   of its own, RP:state->hp; P:hp->x.
+//   SR:s1->f; SH:f->sh: the shared expert.
+//   prefetch:(ids,token)->plan; stream:(x,ids,weights,plan)->(y,token_out).
+//   AD:(sh,y)->v; FW:(s1,v)->s2: the write of the feed-forward.
+// `state` is s, or with `behind_mixer` s1. The ids, the plan and the tokens
+// are not anchorable.
+struct ShortcutBlock {
+  int32_t s = -1, token = -1;
+  int32_t m = -1, u = -1, s1 = -1, h = -1, weights = -1, ids = -1, hp = -1;
+  int32_t x = -1, f = -1, sh = -1, plan = -1, y = -1, token_out = -1, v = -1;
+  int32_t s2 = -1;
+  int32_t MR = -1, MX = -1, MW = -1, RD = -1, K = -1, RP = -1, P = -1;
+  int32_t SR = -1, SH = -1, prefetch = -1, stream = -1, AD = -1, FW = -1;
+};
+
+ShortcutBlock AddShortcutBlock(TestGraph& g, int32_t s, int32_t token,
+                               bool separate_reads = false,
+                               bool behind_mixer = false) {
+  ShortcutBlock b;
+  b.s = s;
+  b.token = token;
+  b.m = g.Tensor();
+  b.MR = g.Layer({s}, {b.m});
+  b.u = g.Tensor();
+  b.MX = g.Layer({b.m}, {b.u});
+  b.s1 = g.Tensor();
+  b.MW = g.Layer({s, b.u}, {b.s1});
+  const int32_t state = behind_mixer ? b.s1 : s;
+  b.h = g.Tensor();
+  b.RD = g.Layer({state}, {b.h});
+  b.weights = g.Tensor();
+  b.ids = g.Tensor(/*is_output=*/false, /*anchorable=*/false);
+  b.K = g.Layer({b.h}, {b.weights, b.ids});
+  int32_t projected = b.h;
+  if (separate_reads) {
+    b.hp = g.Tensor();
+    b.RP = g.Layer({state}, {b.hp});
+    projected = b.hp;
+  }
+  b.x = g.Tensor();
+  b.P = g.Layer({projected}, {b.x});
+  b.f = g.Tensor();
+  b.SR = g.Layer({b.s1}, {b.f});
+  b.sh = g.Tensor();
+  b.SH = g.Layer({b.f}, {b.sh});
+  b.plan = g.Tensor(/*is_output=*/false, /*anchorable=*/false);
+  b.prefetch = g.Layer({b.ids, token}, {b.plan});
+  b.y = g.Tensor();
+  b.token_out = g.Tensor(/*is_output=*/false, /*anchorable=*/false);
+  b.stream = g.Layer({b.x, b.ids, b.weights, b.plan}, {b.y, b.token_out});
+  b.v = g.Tensor();
+  b.AD = g.Layer({b.sh, b.y}, {b.v});
+  b.s2 = g.Tensor();
+  b.FW = g.Layer({b.s1, b.v}, {b.s2});
+  return b;
+}
+
+// One block whose state and token are network inputs and whose result is a
+// network output.
+struct Shortcut {
+  TestGraph g;
+  int32_t s, token;
+  ShortcutBlock b;
+
+  explicit Shortcut(bool separate_reads = false, bool behind_mixer = false,
+                    bool state_anchorable = true) {
+    s = g.Tensor(/*is_output=*/false, state_anchorable);
+    token = g.Tensor(/*is_output=*/false, /*anchorable=*/false);
+    b = AddShortcutBlock(g, s, token, separate_reads, behind_mixer);
+    g.graph.is_network_output[b.s2] = 1;
+  }
+};
+
+// Plans the prefetch of `b` among `routers` with the planner, checks it
+// against the naive definitions, and returns the plan.
+RouterAnchorPlan PlanPrefetch(const RouterAnchorGraph& graph,
+                              const std::vector<int32_t>& routers,
+                              const ShortcutBlock& b,
+                              bool lut_prefetch = true) {
+  RouterAnchorPlan plan = PlanWindowedRouterAnchor(
+      graph, routers, b.prefetch, kStateSlot, {b.stream}, lut_prefetch);
+  EXPECT_EQ(Describe(plan),
+            Describe(NaivePlan(graph, routers, b.prefetch, kStateSlot,
+                               {b.stream}, nullptr, lut_prefetch)));
+  EXPECT_EQ(plan.sites.empty(), plan.skip_reason != nullptr);
+  return plan;
+}
+
+TEST(WindowedRouterAnchorTest, SharedReadAnchorsTheMixerOnTheState) {
+  Shortcut c;
+  const ShortcutBlock& b = c.b;
+  // A windowed router has no routing uses: the top-k is no part of its
+  // branch, and nothing is planned.
+  EXPECT_EQ(Describe(PlanPrefetch(c.g.graph, {b.prefetch}, b,
+                                  /*lut_prefetch=*/false)),
+            Skipped("no_trunk_consumer"));
+  // The projection reads the router's read, and the mixer reads the state
+  // that read reads: the mixer's read and write on the state, the projection
+  // on the read.
+  const RouterAnchorPlan plan = PlanPrefetch(c.g.graph, {b.prefetch}, b);
+  EXPECT_EQ(Describe(plan),
+            Sites({{b.s, {{b.MR, 0}, {b.MW, 0}}}, {b.h, {{b.P, 0}}}}));
+  for (const int32_t layer : {b.MR, b.MX, b.MW, b.SR, b.SH, b.P}) {
+    EXPECT_FALSE(IsAncestor(c.g.graph, b.prefetch, layer)) << layer;
+  }
+  ApplyWindowedRouterAnchor(&c.g.graph, plan, b.plan);
+  EXPECT_TRUE(IsAcyclic(c.g.graph));
+  // The mixer, the shared expert behind it and the projection now run after
+  // the prefetch; the router's own read and top-k do not.
+  for (const int32_t layer : {b.MR, b.MX, b.MW, b.SR, b.SH, b.P}) {
+    EXPECT_TRUE(IsAncestor(c.g.graph, b.prefetch, layer)) << layer;
+  }
+  EXPECT_FALSE(IsAncestor(c.g.graph, b.prefetch, b.RD));
+  EXPECT_FALSE(IsAncestor(c.g.graph, b.prefetch, b.K));
+  EXPECT_EQ(c.g.graph.layers[b.RD].inputs, (std::vector<int32_t>{b.s}));
+  EXPECT_EQ(c.g.graph.layers[b.K].inputs, (std::vector<int32_t>{b.h}));
+  EXPECT_EQ(Describe(PlanPrefetch(c.g.graph, {b.prefetch}, b)),
+            Skipped("no_trunk_consumer"));
+}
+
+TEST(WindowedRouterAnchorTest, SeparateReadsAnchorTheMixerOnTheSource) {
+  Shortcut c(/*separate_reads=*/true);
+  const ShortcutBlock& b = c.b;
+  // The router's read is its own, so the state is the source: the mixer's
+  // read and write and the projection's read all read it.
+  const RouterAnchorPlan plan = PlanPrefetch(c.g.graph, {b.prefetch}, b);
+  EXPECT_EQ(Describe(plan), Sites({{b.s, {{b.MR, 0}, {b.MW, 0}, {b.RP, 0}}}}));
+  ApplyWindowedRouterAnchor(&c.g.graph, plan, b.plan);
+  EXPECT_TRUE(IsAcyclic(c.g.graph));
+  for (const int32_t layer : {b.MR, b.MX, b.MW, b.RP, b.P}) {
+    EXPECT_TRUE(IsAncestor(c.g.graph, b.prefetch, layer)) << layer;
+  }
+  EXPECT_FALSE(IsAncestor(c.g.graph, b.prefetch, b.RD));
+  EXPECT_EQ(Describe(PlanPrefetch(c.g.graph, {b.prefetch}, b)),
+            Skipped("no_trunk_consumer"));
+}
+
+TEST(WindowedRouterAnchorTest, RouterBehindTheMixerLeavesTheMixerAlone) {
+  Shortcut c(/*separate_reads=*/false, /*behind_mixer=*/true);
+  const ShortcutBlock& b = c.b;
+  // The router reads the state the mixer wrote: the mixer is upstream of it.
+  // The shared expert reads that state too, beside the router.
+  const RouterAnchorPlan plan = PlanPrefetch(c.g.graph, {b.prefetch}, b);
+  EXPECT_EQ(Describe(plan), Sites({{b.s1, {{b.SR, 0}}}, {b.h, {{b.P, 0}}}}));
+  ApplyWindowedRouterAnchor(&c.g.graph, plan, b.plan);
+  EXPECT_TRUE(IsAcyclic(c.g.graph));
+  EXPECT_EQ(c.g.graph.layers[b.MR].inputs, (std::vector<int32_t>{b.s}));
+  EXPECT_EQ(c.g.graph.layers[b.MX].inputs, (std::vector<int32_t>{b.m}));
+  EXPECT_EQ(c.g.graph.layers[b.MW].inputs, (std::vector<int32_t>{b.s, b.u}));
+  for (const int32_t layer : {b.MR, b.MX, b.MW}) {
+    EXPECT_FALSE(IsAncestor(c.g.graph, b.prefetch, layer)) << layer;
+    EXPECT_TRUE(IsAncestor(c.g.graph, layer, b.prefetch)) << layer;
+  }
+  EXPECT_TRUE(IsAncestor(c.g.graph, b.prefetch, b.SR));
+  EXPECT_TRUE(IsAncestor(c.g.graph, b.prefetch, b.P));
+}
+
+TEST(WindowedRouterAnchorTest, SideConsumerOfTheStateIsNotRewired) {
+  Shortcut c;
+  const ShortcutBlock& b = c.b;
+  // SIDE:s->out, a network output: live, beside the router, and on no way to
+  // the MoE layer or to a layer behind it.
+  const int32_t out = c.g.Tensor(/*is_output=*/true);
+  const int32_t SIDE = c.g.Layer({b.s}, {out});
+  const RouterAnchorPlan plan = PlanPrefetch(c.g.graph, {b.prefetch}, b);
+  EXPECT_EQ(Describe(plan),
+            Sites({{b.s, {{b.MR, 0}, {b.MW, 0}}}, {b.h, {{b.P, 0}}}}));
+  ApplyWindowedRouterAnchor(&c.g.graph, plan, b.plan);
+  EXPECT_TRUE(IsAcyclic(c.g.graph));
+  EXPECT_EQ(c.g.graph.layers[SIDE].inputs, (std::vector<int32_t>{b.s}));
+  EXPECT_FALSE(IsAncestor(c.g.graph, b.prefetch, SIDE));
+}
+
+TEST(WindowedRouterAnchorTest, StateThatIsNotAnchorableKeepsThePlan) {
+  Shortcut c(/*separate_reads=*/false, /*behind_mixer=*/false,
+             /*state_anchorable=*/false);
+  const ShortcutBlock& b = c.b;
+  EXPECT_EQ(Describe(PlanPrefetch(c.g.graph, {b.prefetch}, b)),
+            Sites({{b.h, {{b.P, 0}}}}));
+}
+
+// Three blocks in a chain: each reads the state the block before it wrote, and
+// each prefetch the cache token of the stream before it.
+TEST(WindowedRouterAnchorTest, ChainedBlocksKeepTheCacheTokenOrder) {
+  // The lowering order, and another one: each router is planned once.
+  for (const std::vector<int>& order :
+       {std::vector<int>{0, 1, 2}, std::vector<int>{2, 0, 1}}) {
+    SCOPED_TRACE("first planned: block " + std::to_string(order[0]));
+    TestGraph g;
+    int32_t s = g.Tensor();
+    int32_t token = g.Tensor(/*is_output=*/false, /*anchorable=*/false);
+    std::vector<ShortcutBlock> blocks;
+    std::vector<int32_t> routers;
+    // The tensors of the cache token order and of the routes.
+    std::set<int32_t> routing = {token};
+    for (int i = 0; i < 3; ++i) {
+      blocks.push_back(AddShortcutBlock(g, s, token));
+      routers.push_back(blocks.back().prefetch);
+      s = blocks.back().s2;
+      token = blocks.back().token_out;
+      routing.insert({blocks.back().ids, blocks.back().plan, token});
+    }
+    g.graph.is_network_output[s] = 1;
+    std::vector<std::vector<int32_t>> prefetch_inputs, stream_inputs;
+    for (const ShortcutBlock& b : blocks) {
+      prefetch_inputs.push_back(g.graph.layers[b.prefetch].inputs);
+      stream_inputs.push_back(g.graph.layers[b.stream].inputs);
+    }
+
+    for (const int i : order) {
+      SCOPED_TRACE("block " + std::to_string(i));
+      const ShortcutBlock& b = blocks[i];
+      const std::set<int32_t> ancestors =
+          NaiveGraph(g.graph).ancestors[b.prefetch];
+      const RouterAnchorPlan plan = PlanPrefetch(g.graph, routers, b);
+      EXPECT_EQ(Describe(plan),
+                Sites({{b.s, {{b.MR, 0}, {b.MW, 0}}}, {b.h, {{b.P, 0}}}}));
+      for (const RouterAnchorSite& site : plan.sites) {
+        EXPECT_EQ(routing.count(site.tensor), 0u) << site.tensor;
+      }
+      ApplyWindowedRouterAnchor(&g.graph, plan, b.plan);
+      ASSERT_TRUE(IsAcyclic(g.graph));
+      EXPECT_EQ(NaiveGraph(g.graph).ancestors[b.prefetch], ancestors);
+      EXPECT_EQ(Describe(PlanPrefetch(g.graph, routers, b)),
+                Skipped("no_trunk_consumer"));
+    }
+
+    for (int i = 0; i < 3; ++i) {
+      SCOPED_TRACE("block " + std::to_string(i));
+      const ShortcutBlock& b = blocks[i];
+      // No prefetch and no stream reads anything else than before: the cache
+      // token still runs from each stream to the next prefetch.
+      EXPECT_EQ(g.graph.layers[b.prefetch].inputs, prefetch_inputs[i]);
+      EXPECT_EQ(g.graph.layers[b.stream].inputs, stream_inputs[i]);
+      EXPECT_TRUE(IsAncestor(g.graph, b.prefetch, b.MR));
+      EXPECT_TRUE(IsAncestor(g.graph, b.prefetch, b.MW));
+      if (i > 0) {
+        EXPECT_EQ(g.graph.layers[b.prefetch].inputs[kStateSlot],
+                  blocks[i - 1].token_out);
+        EXPECT_TRUE(IsAncestor(g.graph, blocks[i - 1].stream, b.prefetch));
+      }
+      if (i + 1 < 3) {
+        // The mixer of a block waits for its own prefetch, not for the next.
+        EXPECT_FALSE(IsAncestor(g.graph, blocks[i + 1].prefetch, b.MR));
+        EXPECT_FALSE(IsAncestor(g.graph, blocks[i + 1].prefetch, b.MW));
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Random graphs.
 
 // SplitMix64: the same graphs on every platform.
@@ -1315,8 +1650,8 @@ void ExpectSamePlanWhenRenumbered(const RouterAnchorGraph& graph,
                                   const std::vector<int32_t>& routers,
                                   int32_t router,
                                   const std::vector<int32_t>& moes,
-                                  const RouterAnchorPlan& plan,
-                                  Random& random) {
+                                  const RouterAnchorPlan& plan, Random& random,
+                                  bool lut_prefetch = false) {
   const int32_t num_layers = static_cast<int32_t>(graph.layers.size());
   const int32_t num_tensors =
       static_cast<int32_t>(graph.is_network_output.size());
@@ -1358,9 +1693,9 @@ void ExpectSamePlanWhenRenumbered(const RouterAnchorGraph& graph,
   std::vector<int32_t> renumbered_moes;
   for (const int32_t layer : moes) renumbered_moes.push_back(new_layer[layer]);
 
-  const RouterAnchorPlan renumbered_plan =
-      PlanWindowedRouterAnchor(renumbered, renumbered_routers,
-                               new_layer[router], kStateSlot, renumbered_moes);
+  const RouterAnchorPlan renumbered_plan = PlanWindowedRouterAnchor(
+      renumbered, renumbered_routers, new_layer[router], kStateSlot,
+      renumbered_moes, lut_prefetch);
   std::vector<Site> sites;
   for (const RouterAnchorSite& site : renumbered_plan.sites) {
     std::vector<Edge> edges;
@@ -1386,13 +1721,16 @@ struct FuzzCounts {
   int plans_with_sites = 0;
   int sites = 0;
   int edges = 0;
+  // The plans with an edge that tiers 1 and 2 do not plan.
+  int plans_with_bypass_edges = 0;
   std::map<std::string, int> reasons;
 };
 
 // Plans and applies the anchors of up to three routers of each of `count`
 // random graphs, checking after each what the proofs of the design claim.
-void FuzzPlans(uint64_t seed, int count, int32_t max_layers,
-               FuzzCounts* counts) {
+// With `lut_prefetch`, as the prefetches of streamed LUT-MoE layers.
+void FuzzPlans(uint64_t seed, int count, int32_t max_layers, FuzzCounts* counts,
+               bool lut_prefetch = false) {
   Random random(seed);
   for (int iteration = 0; iteration < count; ++iteration) {
     SCOPED_TRACE("seed " + std::to_string(seed) + " graph " +
@@ -1416,14 +1754,15 @@ void FuzzPlans(uint64_t seed, int count, int32_t max_layers,
                         random.Int(0, 2));
       if (random.Chance(10)) moes.push_back(random.Int(0, num_layers - 1));
 
-      const RouterAnchorPlan plan =
-          PlanWindowedRouterAnchor(g.graph, routers, router, kStateSlot, moes);
+      const RouterAnchorPlan plan = PlanWindowedRouterAnchor(
+          g.graph, routers, router, kStateSlot, moes, lut_prefetch);
       NaiveSets sets;
-      ASSERT_EQ(Describe(plan), Describe(NaivePlan(g.graph, routers, router,
-                                                   kStateSlot, moes, &sets)));
+      ASSERT_EQ(Describe(plan),
+                Describe(NaivePlan(g.graph, routers, router, kStateSlot, moes,
+                                   &sets, lut_prefetch)));
       ASSERT_EQ(plan.sites.empty(), plan.skip_reason != nullptr);
-      ExpectSamePlanWhenRenumbered(g.graph, routers, router, moes, plan,
-                                   random);
+      ExpectSamePlanWhenRenumbered(g.graph, routers, router, moes, plan, random,
+                                   lut_prefetch);
       ASSERT_FALSE(::testing::Test::HasFailure());
       ++counts->plans;
       if (plan.sites.empty()) {
@@ -1438,8 +1777,9 @@ void FuzzPlans(uint64_t seed, int count, int32_t max_layers,
       }
 
       // Sorted, and only edges that read the site's tensor from layers that
-      // are on the way to an MoE, are not router-only, and are neither
-      // upstream nor downstream of the router.
+      // are on the way to an MoE (for a prefetch, or to a layer downstream of
+      // one), are not router-only, and are neither upstream nor downstream of
+      // the router.
       std::vector<Edge> rewired;
       int32_t last_tensor = -1;
       for (const RouterAnchorSite& site : plan.sites) {
@@ -1458,9 +1798,29 @@ void FuzzPlans(uint64_t seed, int count, int32_t max_layers,
           ASSERT_EQ(sets.router_or_ancestor.count(edge.layer), 0u);
           ASSERT_EQ(sets.router_descendant.count(edge.layer), 0u);
           ASSERT_EQ(sets.router_only.count(edge.layer), 0u);
-          ASSERT_EQ(sets.moe_ancestor.count(edge.layer), 1u);
+          ASSERT_TRUE(sets.moe_ancestor.count(edge.layer) != 0 ||
+                      sets.join_ancestor.count(edge.layer) != 0);
           ASSERT_TRUE(before.live[edge.layer]);
           rewired.push_back(current);
+        }
+      }
+      if (lut_prefetch) {
+        // Tier 3 only adds: every site and edge of tiers 1 and 2 is planned.
+        std::set<std::pair<int32_t, Edge>> planned;
+        for (const RouterAnchorSite& site : plan.sites) {
+          for (const RouterAnchorEdge& edge : site.edges) {
+            planned.insert({site.tensor, {edge.layer, edge.input}});
+          }
+        }
+        size_t lower_tier_edges = 0;
+        for (const Site& site : sets.lower_tier_sites) {
+          for (const Edge& edge : site.second) {
+            ++lower_tier_edges;
+            ASSERT_EQ(planned.count({site.first, edge}), 1u);
+          }
+        }
+        if (planned.size() > lower_tier_edges) {
+          ++counts->plans_with_bypass_edges;
         }
       }
 
@@ -1475,11 +1835,12 @@ void FuzzPlans(uint64_t seed, int count, int32_t max_layers,
         ASSERT_EQ(after.ancestors[edge.first].count(router), 1u);
       }
       // Nothing left to anchor for this router, whatever the graph.
-      const RouterAnchorPlan again =
-          PlanWindowedRouterAnchor(g.graph, routers, router, kStateSlot, moes);
+      const RouterAnchorPlan again = PlanWindowedRouterAnchor(
+          g.graph, routers, router, kStateSlot, moes, lut_prefetch);
       ASSERT_TRUE(again.sites.empty()) << Describe(again);
-      ASSERT_EQ(Describe(again), Describe(NaivePlan(g.graph, routers, router,
-                                                    kStateSlot, moes)));
+      ASSERT_EQ(Describe(again),
+                Describe(NaivePlan(g.graph, routers, router, kStateSlot, moes,
+                                   nullptr, lut_prefetch)));
     }
   }
 }
@@ -1521,6 +1882,23 @@ TEST(WindowedRouterAnchorTest, LargerRandomGraphsKeepTheInvariants) {
   LogFuzzCounts("large", counts);
   EXPECT_GE(counts.graphs, 2000);
   EXPECT_GE(counts.plans_with_sites, 100);
+}
+
+// The same graphs, planned as for the prefetches of streamed LUT-MoE layers.
+TEST(WindowedRouterAnchorTest, RandomGraphsKeepTheInvariantsWithAPrefetch) {
+  FuzzCounts counts;
+  for (const uint64_t seed : {1, 2, 3, 4}) {
+    FuzzPlans(seed, /*count=*/3000, /*max_layers=*/40, &counts,
+              /*lut_prefetch=*/true);
+    if (::testing::Test::HasFailure()) return;
+  }
+  LogFuzzCounts("small, prefetch", counts);
+  std::printf("[ANCHOR_FUZZ] small, prefetch plans_with_bypass_edges=%d\n",
+              counts.plans_with_bypass_edges);
+  EXPECT_GE(counts.graphs, 2000);
+  EXPECT_GE(counts.plans_with_sites, 100);
+  // Tier 3 is met, not only tiers 1 and 2.
+  EXPECT_GE(counts.plans_with_bypass_edges, 100);
 }
 
 }  // namespace
