@@ -3654,7 +3654,8 @@ void SharedXnnpackState::RecordCachedWeightNameLocked(absl::string_view name,
   }
   if (absl::StrContains(name, '+')) {
     for (absl::string_view part : absl::StrSplit(name, '+')) {
-      if (!part.empty() && !absl::StartsWith(part, "zeros")) {
+      if (!part.empty() &&
+          !transformer_blocks_internal::IsZeroPaddingComponent(part)) {
         cached_fused_component_names_.emplace(part);
         if (is_preloaded) {
           preloaded_fused_component_names_.emplace(part);

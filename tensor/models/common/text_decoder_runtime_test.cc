@@ -716,6 +716,7 @@ struct FakeDeferredControl {
   // Time each `Compile` call takes.
   absl::Duration compile_delay;
   std::vector<std::pair<int, int>> compiled_passes;
+  std::vector<std::pair<int, int>> kv_only_compiled_passes;
   std::vector<std::vector<std::pair<int, int>>> compile_batches;
   // When set, `Run()` returns these as on-device top-k results for passes
   // with `sample_top_k > 0` instead of the full logits.
@@ -912,6 +913,15 @@ class FakeDeferredBackend : public RuntimeBackend<FakePipelinedConfig> {
     if (ctrl_->queued_steps > 0) ++ctrl_->compiles_with_queued_steps;
     absl::SleepFor(ctrl_->compile_delay);
     ctrl_->compiled_passes.emplace_back(seq_len, cache_len);
+    return std::make_unique<FakeDeferredForwardPass>(config.vocab_size, seq_len,
+                                                     ctrl_);
+  }
+  absl::StatusOr<std::unique_ptr<ForwardPass>> CompileKvOnlyPrefix(
+      const FakePipelinedConfig& config,
+      ::litert::tensor::examples::TensorMapping&, int seq_len,
+      int cache_len) override {
+    if (ctrl_->queued_steps > 0) ++ctrl_->compiles_with_queued_steps;
+    ctrl_->kv_only_compiled_passes.emplace_back(seq_len, cache_len);
     return std::make_unique<FakeDeferredForwardPass>(config.vocab_size, seq_len,
                                                      ctrl_);
   }
@@ -1561,6 +1571,62 @@ TEST(WeightHooksWarningTest, GgufPreflightChecksMetadataEligibility) {
                          WeightQuantization::kQ4_0));
   EXPECT_TRUE(check_gguf("warn_q4_0_qc4.gguf", kGgmlTypeQ4_0, 2 * 18,
                          WeightQuantization::kInt4Channel));
+}
+
+TEST(ChunkedPrefillTest, ReusesPreCompiledAppendPass) {
+  using Runtime = TextDecoderRuntime<FakePipelinedTraits>;
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      auto rt,
+      Runtime::CreateSynthetic(
+          {}, {.max_seq_len = 16, .prefill_chunk_size = 2},
+          std::make_unique<FakeDeferredBackend>(&ctrl)));
+  // Populate `append_passes_[2]` via a first-turn Append call, then verify
+  // chunked Prefill reuses it instead of compiling a second (2, 16) pass.
+  ASSERT_OK(rt->Append({1, 2, 3, 4}).status());
+  const size_t compiles_after_append = ctrl.compiled_passes.size();
+  ASSERT_OK(
+      rt->Prefill({1, 2, 3, 4}, /*last_token_logits_only=*/true).status());
+  EXPECT_EQ(ctrl.compiled_passes.size(), compiles_after_append);
+}
+
+TEST(ChunkedPrefillTest, EarlySlicesKvSharedLogitsCompilesNonKvOnlyChunk) {
+  struct EarlySliceTraits : FakePipelinedTraits {
+    static bool SupportsKvOnlyPrefix(const Config&) { return true; }
+    static bool EarlySlicesKvSharedLogits(const Config&) { return true; }
+  };
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      auto rt,
+      TextDecoderRuntime<EarlySliceTraits>::CreateSynthetic(
+          {}, {.max_seq_len = 16, .prefill_chunk_size = 2},
+          std::make_unique<FakeDeferredBackend>(&ctrl)));
+  ASSERT_OK(rt->Prefill({1, 2}, /*last_token_logits_only=*/true).status());
+  EXPECT_THAT(ctrl.kv_only_compiled_passes, IsEmpty());
+  EXPECT_THAT(ctrl.compiled_passes, ::testing::Contains(Pair(2, 16)));
+}
+
+TEST(ChunkedPrefillTest, SingleTokenPrefillDoesNotReuseKvOnlyAppendPass) {
+  struct KvOnlyTraits : FakePipelinedTraits {
+    static bool SupportsKvOnlyPrefix(const Config&) { return true; }
+  };
+  FakeDeferredControl ctrl;
+  ASSERT_OK_AND_ASSIGN(
+      auto rt,
+      TextDecoderRuntime<KvOnlyTraits>::CreateSynthetic(
+          {}, {.max_seq_len = 16, .prefill_chunk_size = 1},
+          std::make_unique<FakeDeferredBackend>(&ctrl)));
+  // Multi-token Append compiles a KV-only append pass for chunk size 1.
+  ASSERT_OK(rt->Append({1, 2}).status());
+  ASSERT_THAT(ctrl.kv_only_compiled_passes, ::testing::Contains(Pair(1, 16)));
+  const size_t kv_only_before = ctrl.kv_only_compiled_passes.size();
+  const size_t compiles_before = ctrl.compiled_passes.size();
+  // 1-token Prefill needs logits (`use_kv_only == false`) and must not reuse
+  // the KV-only append pass stored under `append_passes_[1]`.
+  ASSERT_OK(rt->Prefill({3}, /*last_token_logits_only=*/true).status());
+  EXPECT_EQ(ctrl.kv_only_compiled_passes.size(), kv_only_before);
+  EXPECT_EQ(ctrl.compiled_passes.size(), compiles_before + 1);
+  EXPECT_THAT(ctrl.compiled_passes.back(), Pair(1, 16));
 }
 
 TEST(ExtractTopKLogitsTest, OrdersByLogitThenTokenAndSkipsNaN) {

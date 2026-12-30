@@ -678,5 +678,33 @@ TEST(Gemma4MlDriftRuntimeTest,
         << " wave=" << (mode.wave ? mode.wave : "default");
   }
 }
+
+TEST(Gemma4MlDriftRuntimeTest, ChunkedPrefillMatchesCpu) {
+  if (absl::Status s = MlDriftBackend::CheckAvailable(); !s.ok()) {
+    GTEST_SKIP() << s.message();
+  }
+  const Config config = TinyE2bConfig();
+  const std::vector<int> prompt = {1, 2, 3, 4, 5, 6};
+  ASSERT_OK_AND_ASSIGN(
+      auto cpu_rt,
+      Gemma4Runtime::CreateSynthetic(config, {.max_seq_len = 16},
+                                     std::make_unique<XnnpackBackend>()));
+  ASSERT_OK_AND_ASSIGN(
+      const std::vector<float> cpu_last,
+      cpu_rt->Prefill(prompt, /*last_token_logits_only=*/true));
+  ASSERT_OK_AND_ASSIGN(const std::vector<float> cpu_dec, cpu_rt->Decode(7));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto gpu_rt,
+      Gemma4Runtime::CreateSynthetic(
+          config, {.max_seq_len = 16, .prefill_chunk_size = 2},
+          std::make_unique<MlDriftBackend>()));
+  ASSERT_OK_AND_ASSIGN(
+      const std::vector<float> gpu_last,
+      gpu_rt->Prefill(prompt, /*last_token_logits_only=*/true));
+  ASSERT_OK_AND_ASSIGN(const std::vector<float> gpu_dec, gpu_rt->Decode(7));
+  EXPECT_THAT(gpu_last, Pointwise(FloatNear(2e-3f), cpu_last));
+  EXPECT_THAT(gpu_dec, Pointwise(FloatNear(2e-3f), cpu_dec));
+}
 }  // namespace
 }  // namespace litert::tensor::models::gemma4

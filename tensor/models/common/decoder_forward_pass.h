@@ -840,8 +840,9 @@ struct ForwardGraphOptions {
   bool last_token_logits_only = false;
   // See `RuntimeBackend::CompileKvOnlyPrefix`.
   bool kv_only_prefix = false;
-  // Decode passes: declare `ForwardGraph::kv_write_pos` and write the new
-  // keys / values into the KV caches in the graph (models may ignore it).
+  // Cached passes (`seq_len >= 1`): declare `ForwardGraph::kv_write_pos` and
+  // write the new keys / values into the KV caches in the graph (models may
+  // ignore it or gate on `seq_len == 1`).
   bool kv_cache_writes = false;
 };
 

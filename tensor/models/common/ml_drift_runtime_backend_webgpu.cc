@@ -1519,7 +1519,8 @@ struct MlDriftWebGpuDeviceState {
         if (!is_quantized_weight && payload_bytes < 65536) continue;
         if (absl::StrContains(name, '+')) {
           for (absl::string_view part : absl::StrSplit(name, '+')) {
-            if (!part.empty() && !absl::StartsWith(part, "zeros")) {
+            if (!part.empty() &&
+                !transformer_blocks_internal::IsZeroPaddingComponent(part)) {
               preloaded_fused_component_names.emplace(part);
             }
           }
@@ -3424,7 +3425,8 @@ class MlDriftWebGpuCompileWeightSession::Impl
       }
       if (absl::StrContains(name, '+')) {
         for (absl::string_view part : absl::StrSplit(name, '+')) {
-          if (!part.empty() && !absl::StartsWith(part, "zeros")) {
+          if (!part.empty() &&
+              !transformer_blocks_internal::IsZeroPaddingComponent(part)) {
             fused_component_names.emplace(part);
           }
         }

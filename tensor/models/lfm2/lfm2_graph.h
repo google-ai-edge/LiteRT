@@ -316,12 +316,13 @@ absl::StatusOr<Tensor<Mixins...>> MoeMlp(const Tensor<Mixins...>& input,
       up_list.push_back(std::move(ue));
       down_list.push_back(std::move(de));
     }
-    auto gate_cat =
-        common::TryConcatConstantFcWeights(absl::MakeConstSpan(gate_list));
-    auto up_cat =
-        common::TryConcatConstantFcWeights(absl::MakeConstSpan(up_list));
-    auto down_cat =
-        common::TryConcatConstantFcWeights(absl::MakeConstSpan(down_list));
+    // Keep `out_dim_multiple = 1` so expert rows stay tightly packed.
+    auto gate_cat = common::TryConcatConstantFcWeights(
+        absl::MakeConstSpan(gate_list), /*out_dim_multiple=*/1);
+    auto up_cat = common::TryConcatConstantFcWeights(
+        absl::MakeConstSpan(up_list), /*out_dim_multiple=*/1);
+    auto down_cat = common::TryConcatConstantFcWeights(
+        absl::MakeConstSpan(down_list), /*out_dim_multiple=*/1);
     if (!gate_cat.has_value() || !up_cat.has_value() || !down_cat.has_value()) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Failed to concatenate per-expert MoE weights for layer ",

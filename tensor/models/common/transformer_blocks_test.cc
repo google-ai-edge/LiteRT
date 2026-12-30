@@ -4620,5 +4620,72 @@ TEST(TryConcatConstantFcWeightsTest, LazyConcatHashIncludesZeroPointTypeAndCount
             hash_bytes(*fused_flt->GetBufferPtr()));
 }
 
+TEST(TryConcatConstantFcWeightsTest,
+     IsZeroPaddingComponentRequiresDigitsAndScopedMultipleWorks) {
+  using transformer_blocks_internal::IsZeroPaddingComponent;
+  EXPECT_TRUE(IsZeroPaddingComponent("zeros4"));
+  EXPECT_TRUE(IsZeroPaddingComponent("zeros128"));
+  EXPECT_FALSE(IsZeroPaddingComponent("zeros"));
+  EXPECT_FALSE(IsZeroPaddingComponent("zeros_bias"));
+  EXPECT_FALSE(IsZeroPaddingComponent("zeros4x"));
+  EXPECT_FALSE(IsZeroPaddingComponent("zero4"));
+
+  const Tensor<> weights[] = {PerChannelInt8Weight("a", 1, 0.5f, 0),
+                              PerChannelInt8Weight("b", 2, 0.25f, 0)};
+  {
+    ScopedDefaultFcOutDimMultiple guard(12);
+    auto padded = TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+    ASSERT_TRUE(padded.has_value());
+    EXPECT_THAT(padded->GetShape(), ElementsAre(12, 4));
+    EXPECT_EQ(padded->GetName(), "a+b+zeros4");
+
+    // Explicit `out_dim_multiple = 1` overrides the scoped hint.
+    auto unpadded = TryConcatConstantFcWeights(absl::MakeConstSpan(weights), 1);
+    ASSERT_TRUE(unpadded.has_value());
+    EXPECT_THAT(unpadded->GetShape(), ElementsAre(8, 4));
+
+    // Invalid multiples normalize to 1 rather than disabling FC fusion, and
+    // exiting each inner scope restores the outer 12.
+    {
+      ScopedDefaultFcOutDimMultiple invalid_zero(0);
+      auto from_zero = TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+      ASSERT_TRUE(from_zero.has_value());
+      EXPECT_THAT(from_zero->GetShape(), ElementsAre(8, 4));
+    }
+    auto restored_after_zero =
+        TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+    ASSERT_TRUE(restored_after_zero.has_value());
+    EXPECT_THAT(restored_after_zero->GetShape(), ElementsAre(12, 4));
+
+    {
+      ScopedDefaultFcOutDimMultiple invalid_three(3);
+      auto from_three =
+          TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+      ASSERT_TRUE(from_three.has_value());
+      EXPECT_THAT(from_three->GetShape(), ElementsAre(8, 4));
+    }
+    auto restored_after_three =
+        TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+    ASSERT_TRUE(restored_after_three.has_value());
+    EXPECT_THAT(restored_after_three->GetShape(), ElementsAre(12, 4));
+
+    {
+      ScopedDefaultFcOutDimMultiple invalid_neg_four(-4);
+      auto from_neg_four =
+          TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+      ASSERT_TRUE(from_neg_four.has_value());
+      EXPECT_THAT(from_neg_four->GetShape(), ElementsAre(8, 4));
+    }
+    auto restored_after_neg_four =
+        TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+    ASSERT_TRUE(restored_after_neg_four.has_value());
+    EXPECT_THAT(restored_after_neg_four->GetShape(), ElementsAre(12, 4));
+  }
+  // Restored to 1 after guard exits.
+  auto after = TryConcatConstantFcWeights(absl::MakeConstSpan(weights));
+  ASSERT_TRUE(after.has_value());
+  EXPECT_THAT(after->GetShape(), ElementsAre(8, 4));
+}
+
 }  // namespace
 }  // namespace litert::tensor::models::common

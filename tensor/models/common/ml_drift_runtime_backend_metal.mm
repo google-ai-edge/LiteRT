@@ -2167,7 +2167,8 @@ struct MlDriftDeviceState {
           preloaded_exact_names.emplace(logical_name);
           if (absl::StrContains(logical_name, '+')) {
             for (absl::string_view part : absl::StrSplit(logical_name, '+')) {
-              if (!part.empty() && !absl::StartsWith(part, "zeros")) {
+              if (!part.empty() &&
+                  !transformer_blocks_internal::IsZeroPaddingComponent(part)) {
                 preloaded_fused_component_names.emplace(part);
               }
             }
@@ -4583,7 +4584,8 @@ class MlDriftCompileWeightSession::Impl : public ::litert::tensor::examples::Ten
     auto record_cached = [&](absl::string_view logical_name) {
       if (absl::StrContains(logical_name, '+')) {
         for (absl::string_view part : absl::StrSplit(logical_name, '+')) {
-          if (!part.empty() && !absl::StartsWith(part, "zeros")) {
+          if (!part.empty() &&
+              !transformer_blocks_internal::IsZeroPaddingComponent(part)) {
             fused_component_names.emplace(part);
           }
         }

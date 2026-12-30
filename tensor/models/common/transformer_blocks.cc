@@ -37,6 +37,7 @@ limitations under the License.
 #include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/strings/strip.h"  // from @com_google_absl
 #include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "tensor/buffer.h"
@@ -1013,6 +1014,14 @@ int DefaultCpuLmHeadShards() {
   return shards;
 }
 
+bool IsZeroPaddingComponent(absl::string_view part) {
+  if (!absl::ConsumePrefix(&part, "zeros") || part.empty()) return false;
+  for (char c : part) {
+    if (c < '0' || c > '9') return false;
+  }
+  return true;
+}
+
 std::optional<TensorInit> ConcatConstantFcWeights(
     absl::Span<const graph::Tensor> weights, int out_dim_multiple) {
   if (weights.size() < 2 || out_dim_multiple <= 0 ||
@@ -1496,6 +1505,10 @@ ABSL_CONST_INIT thread_local const BufferlessFcFusionFilter*
 // op emission on the calling thread.
 ABSL_CONST_INIT thread_local bool emit_fused_sparse_moe_op = false;
 
+// Thread-local default `out_dim_multiple` applied when
+// `TryConcatConstantFcWeights` omits an explicit multiple.
+ABSL_CONST_INIT thread_local int default_fc_out_dim_multiple = 1;
+
 }  // namespace
 
 BufferlessFcFusionFilter::BufferlessFcFusionFilter(
@@ -1525,6 +1538,20 @@ ScopedEmitFusedSparseMoeOp::~ScopedEmitFusedSparseMoeOp() {
 
 bool ScopedEmitFusedSparseMoeOp::IsEnabled() {
   return emit_fused_sparse_moe_op;
+}
+
+ScopedDefaultFcOutDimMultiple::ScopedDefaultFcOutDimMultiple(int multiple)
+    : prev_(default_fc_out_dim_multiple) {
+  default_fc_out_dim_multiple =
+      (multiple == 1 || (multiple > 0 && multiple % 4 == 0)) ? multiple : 1;
+}
+
+ScopedDefaultFcOutDimMultiple::~ScopedDefaultFcOutDimMultiple() {
+  default_fc_out_dim_multiple = prev_;
+}
+
+int ScopedDefaultFcOutDimMultiple::Current() {
+  return default_fc_out_dim_multiple;
 }
 
 }  // namespace litert::tensor::models::common

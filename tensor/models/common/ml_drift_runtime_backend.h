@@ -162,9 +162,9 @@ absl::Status PrepareMlDriftDeviceStateForCompile(const DecoderLayout& layout,
 
 // True when a pass of `seq_len` tokens over `cache_len` cached ones should
 // write its keys / values into the device KV caches in the graph
-// (`ForwardGraphOptions::kv_cache_writes`): decode passes that run on the
-// device state, unless `LRT_FUSED_KV_WRITE=0` (`=1` forces it where
-// supported).
+// (`ForwardGraphOptions::kv_cache_writes`): cached passes (`seq_len >= 1`) that
+// run on the device state, unless `LRT_FUSED_KV_WRITE=0` (`=1` forces it where
+// supported). Individual decode-only models may still gate on `seq_len == 1`.
 bool UseMlDriftKvCacheWrites(const DecoderLayout& layout, int seq_len,
                              int cache_len, const MlDriftDeviceState* state);
 
