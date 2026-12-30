@@ -174,9 +174,9 @@ LogicalResult LegalizeDynamicIotaOp::matchAndRewrite(
   auto delta_op = arith::ConstantOp::create(rewriter, op.getLoc(), delta);
 
   auto output_shape = op.getOperand();
-  if (mlir::isa<FloatType>(range_e_type)) {
-    auto cast_type =
-        mlir::cast<ShapedType>(output_shape.getType()).clone(range_e_type);
+  auto output_shape_type = mlir::cast<ShapedType>(output_shape.getType());
+  if (output_shape_type.getElementType() != range_e_type) {
+    auto cast_type = output_shape_type.clone(range_e_type);
     output_shape = litert_compiler::tfl::CastOp::create(
         rewriter, op.getLoc(), cast_type, output_shape);
   }
