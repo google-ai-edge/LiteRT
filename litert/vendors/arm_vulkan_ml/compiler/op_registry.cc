@@ -256,13 +256,21 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
           "Constant unique in-range indices and output shape; bounded "
           "materialization; no duplicate-index accumulation"}},
         1);
-    add({OP(ResizeBilinear), OP(ResizeNearestNeighbor)},
-        {{i8, i8, R::kExtended,
-          "Static NHWC sizes; preserved quantization; supported "
-          "coordinate/border limits; no aligned singleton dimensions"},
-         {f32, f32, R::kExtended,
-          "Static NHWC sizes; supported coordinate/border limits; no aligned "
-          "singleton dimensions"}});
+    const OperationVariant resize_i8{
+        i8, i8, R::kExtended,
+        "Static NHWC sizes; preserved quantization; supported "
+        "coordinate/border limits; no aligned singleton dimensions"};
+    const OperationVariant resize_f32{
+        f32, f32, R::kExtended,
+        "Static NHWC sizes; supported coordinate/border limits; no aligned "
+        "singleton dimensions"};
+    add({OP(ResizeNearestNeighbor)}, {resize_i8, resize_f32});
+    add({OP(ResizeBilinear)},
+        {resize_i8,
+         resize_f32,
+         {i16, i16, R::kExtended,
+          "Static NHWC sizes; preserved quantization; supported Q10 "
+          "coordinates or 1x1 source"}});
     add({OP(BatchMatmul)}, {{f32, f32, R::kPortable,
                              "Static batch broadcasting; transpose flags; "
                              "bounded batch materialization"}});

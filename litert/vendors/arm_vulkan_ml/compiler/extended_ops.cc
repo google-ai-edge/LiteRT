@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/extended_ops.h"
 
@@ -93,9 +98,8 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
   if (input.floating != output.floating || input.type != output.type)
     return reject("Extended op requires matching element types");
   if (!input.floating && p.code != kLiteRtOpCodeTflTransposeConv &&
-      p.output_type !=
-          DataType::int32_t&&(input.scale != output.scale ||
-                              input.zero_point != output.zero_point))
+      p.output_type != DataType::int32_t &&
+      (input.scale != output.scale || input.zero_point != output.zero_point))
     return reject("Extended op requires preserved quantization");
   if (p.code == kLiteRtOpCodeTflScatterNd) {
     std::vector<int32_t> indices, shape;
@@ -215,6 +219,11 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
     p.parameters.clear();
     p.padding.clear();
     p.kernel.clear();
+    if (!nearest && input.type == DataType::int16_t && input.shape[1] == 1 &&
+        input.shape[2] == 1) {
+      reason.clear();
+      return true;
+    }
     for (int axis : {1, 2}) {
       const int32_t source = static_cast<int32_t>(input.shape[axis]);
       const int32_t target = static_cast<int32_t>(output.shape[axis]);
@@ -223,16 +232,17 @@ bool AnalyzeExtendedOperation(const Op& op, OperationPlan& p,
       if (!nearest && !input.floating) {
         const int32_t divisor = align && target > 1 ? target - 1 : target;
         const int32_t numerator = align && target > 1 ? source - 1 : source;
-        const int32_t d = (1024 * numerator + divisor / 2) / divisor, n = 1024;
-        const int32_t offset = half ? d / 2 - 512 : 0;
+        const int32_t n = 1024;
+        const int64_t d = (int64_t{n} * numerator + divisor / 2) / divisor;
+        const int64_t offset = half ? d / 2 - 512 : 0;
         const int64_t border =
             int64_t{target - 1} * d - int64_t{source - 1} * n + offset;
         if (d <= 0 || n > 256 * d || d >= 16 * n || offset < -n ||
             offset >= 16 * n || border < -16 * n || border >= n)
           return reject("Integer RESIZE Q10 coordinates outside TOSA limits");
         p.parameters.push_back(n);
-        p.parameters.push_back(d);
-        p.padding.push_back(offset);
+        p.parameters.push_back(static_cast<int32_t>(d));
+        p.padding.push_back(static_cast<int32_t>(offset));
         p.kernel.push_back(static_cast<int32_t>(border));
         continue;
       }
@@ -562,27 +572,131 @@ ResId EmitExtendedOperation(tfsc::tosa::Graph& g, ResId input,
   if (p.code == kLiteRtOpCodeTflResizeNearestNeighbor ||
       p.code == kLiteRtOpCodeTflResizeBilinear) {
     if (p.code == kLiteRtOpCodeTflResizeBilinear && !p.inputs[0].floating) {
-      auto acc_type = TosaTensor(DataType::int32_t, p.output.shape);
-      auto value = g.AddResizeOperator(
-          input, g.AddTensorConstant(Attribute(p.parameters)),
-          g.AddTensorConstant(Attribute(p.padding)),
-          g.AddTensorConstant(Attribute(p.kernel)), Attribute(int32_t{2}),
-          acc_type);
+      const bool wide = type == DataType::int16_t;
+      if (wide && p.parameters.empty()) {
+        return g.AddTileOperator(
+            input,
+            g.AddTensorConstant(Attribute(std::vector<uint32_t>{
+                1, p.output.shape[1], p.output.shape[2], 1})),
+            output);
+      }
+      const TosaTensor acc_type(DataType::int32_t, p.output.shape);
+      if (wide && constants.rescale_multiplier_bits == 32) {
+        std::vector<int32_t> reduced_scale = p.parameters;
+        std::vector<int32_t> reduced_offset = p.padding;
+        std::vector<int32_t> reduced_border = p.kernel;
+        for (int axis = 0; axis < 2; ++axis) {
+          auto& n = reduced_scale[2 * axis];
+          auto& d = reduced_scale[2 * axis + 1];
+          auto& o = reduced_offset[axis];
+          auto& b = reduced_border[axis];
+          const int32_t divisor = std::gcd(std::gcd(n, d), std::gcd(o, b));
+          n /= divisor;
+          d /= divisor;
+          o /= divisor;
+          b /= divisor;
+        }
+        const int32_t denominator = reduced_scale[0] * reduced_scale[2];
+        // Leave headroom in INT32 for rounding the full signed INT16 range.
+        if (denominator <= (1 << 15)) {
+          // Double each axis so a unit-multiplier right shift can narrow the
+          // native accumulator exactly and fuse with RESIZE.
+          for (auto* coordinates :
+               {&reduced_scale, &reduced_offset, &reduced_border}) {
+            for (auto& coordinate : *coordinates) coordinate *= 2;
+          }
+          auto value = g.AddResizeOperator(
+              input, g.AddTensorConstant(Attribute(reduced_scale)),
+              g.AddTensorConstant(Attribute(reduced_offset)),
+              g.AddTensorConstant(Attribute(reduced_border)),
+              Attribute(int32_t{2}),
+              TosaTensor(DataType::int48_t, p.output.shape));
+          const auto zero = g.AddTensorConstant(Attribute(int32_t{0}));
+          value = g.AddRescaleOperator(
+              value, Constant(g, std::vector<int16_t>{1}, {1}, constants),
+              Constant(g, std::vector<int8_t>{2}, {1}, constants),
+              g.AddTensorConstant(Attribute(int64_t{0})), zero,
+              Attribute(false), Attribute(int32_t{1}), Attribute(false),
+              Attribute(false), Attribute(false), acc_type);
+          int8_t shift = 30;
+          for (int32_t n = denominator; n > 1; n >>= 1) ++shift;
+#if TFLITE_SINGLE_ROUNDING
+          constexpr int32_t multiplier = 1 << 30;
+#else
+          // The extra multiplier bit moves negative ties below the rounding
+          // threshold. It moves every nonintegral result by less than one
+          // accumulator unit, preserving all other rounding decisions.
+          constexpr int32_t multiplier = (1 << 30) + 1;
+#endif
+          return g.AddRescaleOperator(
+              value,
+              Constant(g, std::vector<int32_t>{multiplier}, {1}, constants),
+              Constant(g, std::vector<int8_t>{shift}, {1}, constants), zero,
+              g.AddTensorConstant(Attribute(int16_t{0})), Attribute(true),
+              Attribute(int32_t{1}), Attribute(false), Attribute(false),
+              Attribute(false), output);
+        }
+      }
+      const auto scale = g.AddTensorConstant(Attribute(p.parameters));
+      const auto offset = g.AddTensorConstant(Attribute(p.padding));
+      const auto border = g.AddTensorConstant(Attribute(p.kernel));
+      auto resize = [&](ResId source) {
+        return g.AddResizeOperator(source, scale, offset, border,
+                                   Attribute(int32_t{2}), acc_type);
+      };
       auto scalar = [&](int32_t x) {
         return Constant(g, std::vector<int32_t>{x},
                         std::vector<uint32_t>(p.output.shape.size(), 1),
                         constants);
       };
+      ResId whole = nullptr;
+      auto value = input;
+      if (wide) {
+        // Interpolate the two signed byte tensors independently. The Q20
+        // accumulators fit INT32; split the high accumulator before combining
+        // so the full INT16 interpolation never needs a 36-bit tensor.
+        const TosaTensor input_i32(DataType::int32_t, p.inputs[0].shape);
+        const TosaTensor input_i8(DataType::int8_t, p.inputs[0].shape);
+        const auto codes = g.AddCastOperator(input, input_i32);
+        const auto high = resize(g.AddCastOperator(
+            g.AddArithmeticRightShiftOperator(codes, scalar(8),
+                                              Attribute(false), input_i32),
+            input_i8));
+        const auto low = resize(g.AddCastOperator(
+            g.AddSubOperator(
+                g.AddBitwiseAndOperator(codes, scalar(255), input_i32),
+                scalar(128), input_i32),
+            input_i8));
+        whole = g.AddArithmeticRightShiftOperator(high, scalar(12),
+                                                  Attribute(false), acc_type);
+        const auto remainder = g.AddLogicalLeftShiftOperator(
+            g.AddBitwiseAndOperator(high, scalar(4095), acc_type), scalar(8),
+            acc_type);
+        value = g.AddAddOperator(
+            remainder, g.AddAddOperator(low, scalar(128 << 20), acc_type),
+            acc_type);
+      } else {
+        value = resize(input);
+      }
 #if !TFLITE_SINGLE_ROUNDING
       // LiteRT's default signed integer resize rounds halfway away from zero.
+      auto sign_value = value;
+      if (wide) {
+        sign_value =
+            g.AddAddOperator(whole,
+                             g.AddArithmeticRightShiftOperator(
+                                 value, scalar(20), Attribute(false), acc_type),
+                             acc_type);
+      }
       auto negative = g.AddGreaterOperator(
-          scalar(0), value, TosaTensor(DataType::bool_t, p.output.shape));
+          scalar(0), sign_value, TosaTensor(DataType::bool_t, p.output.shape));
       value = g.AddSelectOperator(negative,
                                   g.AddSubOperator(value, scalar(1), acc_type),
                                   value, acc_type);
 #endif
       value = g.AddArithmeticRightShiftOperator(value, scalar(20),
                                                 Attribute(true), acc_type);
+      if (wide) value = g.AddAddOperator(whole, value, acc_type);
       return g.AddCastOperator(value, output);
     }
     return g.AddResizeOperator(
