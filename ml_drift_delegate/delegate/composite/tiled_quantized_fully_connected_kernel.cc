@@ -89,6 +89,10 @@ class TiledQuantizedFullyConnected : public ::ml_drift::GPUOperation {
     const bool has_bias = bias != nullptr;
     const bool has_zero_point =
         weights.zero_point != nullptr || weights.scalar_zero_point.has_value();
+    const bool has_scalar_scale =
+        weights.scale == nullptr && weights.scalar_scale.has_value();
+    const bool has_scalar_zero_point =
+        weights.zero_point == nullptr && weights.scalar_zero_point.has_value();
 
     const int total_spatial = dst_shape.b * dst_shape.h * dst_shape.w;
     int tile_w = 8;
@@ -138,8 +142,9 @@ class TiledQuantizedFullyConnected : public ::ml_drift::GPUOperation {
 
     op->code_ = GenerateKernelCode(
         src, dst, dst_shape, precision, gpu_info, weights_desc, weights_type,
-        scale_zp_shape, has_bias, has_zero_point, tile_w, wg_reduction,
-        spatial_major, op->work_group_size_);
+        scale_zp_shape, has_bias, has_zero_point, has_scalar_scale,
+        has_scalar_zero_point, tile_w, wg_reduction, spatial_major,
+        op->work_group_size_);
 
     if (gpu_info.IsMali() || gpu_info.IsAdreno() || gpu_info.IsMaleoon() ||
         gpu_info.IsPowerVR() ||
@@ -252,7 +257,8 @@ class TiledQuantizedFullyConnected : public ::ml_drift::GPUOperation {
       const ::ml_drift::GpuInfo& gpu_info,
       const ::ml_drift::WeightsDescription& weights_desc,
       ::ml_drift::DataType weights_type, const ::ml_drift::OHWI& scale_zp_shape,
-      bool has_bias, bool has_zero_point, int tile_w, bool wg_reduction,
+      bool has_bias, bool has_zero_point, bool has_scalar_scale,
+      bool has_scalar_zero_point, int tile_w, bool wg_reduction,
       bool spatial_major, const ::ml_drift::int3& work_group_size) {
     const ::ml_drift::DataType acc_type =
         precision == ::ml_drift::CalculationsPrecision::kF16
@@ -313,8 +319,9 @@ class TiledQuantizedFullyConnected : public ::ml_drift::GPUOperation {
             "dst_s", scale_zp_shape, has_zero_point, weights_type);
       } else if (::ml_drift::fc::IsScalarQuantized(weights_type,
                                                    scale_zp_shape)) {
-        c += ::ml_drift::fc::ReadScaleZeroPointScalar(has_zero_point,
-                                                      weights_type);
+        c += ::ml_drift::fc::ReadScaleZeroPointScalar(
+            has_zero_point, weights_type, has_scalar_scale,
+            has_scalar_zero_point);
       }
     }
 
