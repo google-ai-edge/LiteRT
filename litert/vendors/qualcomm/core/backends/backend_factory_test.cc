@@ -3,6 +3,8 @@
 
 #include "litert/vendors/qualcomm/core/backends/backend_factory.h"
 
+#include <dlfcn.h>
+
 #include <optional>
 #include <string>
 
@@ -59,6 +61,9 @@ void TestCreateBackend(BackendType backend_type,
                        std::optional<SocInfo> soc_info = kDefaultSocInfo) {
   auto handle = CreateDLHandle(BackendT::GetLibraryName());
   if (!handle) GTEST_SKIP();
+  // An earlier case can leave a pending dlerror (libQnnGpu.so probes OpenCL
+  // paths), which ResolveQnnApi() would read as its own dlsym failure.
+  dlerror();
   const auto* real =
       ResolveQnnApi(handle.get(), BackendT::GetExpectedBackendVersion());
   ASSERT_TRUE(real);
@@ -140,6 +145,11 @@ TEST(CreateBackendTest, CreateReturnsNullForUnsupportedBackend) {
 }
 
 TEST(CreateBackendTest, DISABLED_CreateGpuBackend) {
+#if defined(__x86_64__) || defined(_M_X64)
+  // The x86 QNN GPU backend only runs in tuning mode, which forwards work to a
+  // qnn-gpu-target-server on a device, so it cannot be created on the host.
+  GTEST_SKIP() << "QNN GPU backend needs a device target server on x86.";
+#endif
   TestCreateBackend<GpuBackend>(BackendType::kGpuBackend);
 }
 
