@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_SHARED_MEMORY_MANAGER_GRAPH_ADAPTER_H_
 #define THIRD_PARTY_ODML_LITERT_ML_DRIFT_DELEGATE_SHARED_MEMORY_MANAGER_GRAPH_ADAPTER_H_
 
+#include <any>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -91,6 +92,12 @@ class GraphAdapter {
   // Precondition: OpHasInputs(op_id) is true.
   virtual DataType GetOpFirstInputType(uint32_t op_id) const = 0;
 
+  // Returns the number of input values of `op_id`.
+  virtual int GetOpInputCount(uint32_t op_id) const = 0;
+
+  // Returns the attributes of `op_id`.
+  virtual const std::any& GetOpAttributes(uint32_t op_id) const = 0;
+
   // ---- Graph mutation ----
 
   // Creates a new constant-input value carrying (`shape`, `type`), wires it as
@@ -101,6 +108,17 @@ class GraphAdapter {
   virtual uint32_t AddConstantInput(uint32_t global_tensor_id,
                                     const BHWC& shape, DataType type,
                                     uint32_t consumer_op_id) = 0;
+
+  // Multiplies channel `c` of the output of `op_id` by `multipliers[c]`. A MUL
+  // op is inserted right after `op_id`: it produces the value that `op_id`
+  // produced so far, whose consumers are unchanged, and consumes a new value
+  // that `op_id` produces instead.
+  //
+  // Returns false and leaves the graph unchanged if the underlying graph does
+  // not support it (ir::IrModel), or if `op_id` doesn't have a single output
+  // with `multipliers.size()` channels.
+  virtual bool MultiplyOpOutputChannels(
+      uint32_t op_id, const std::vector<float>& multipliers) = 0;
 };
 
 }  // namespace ml_drift

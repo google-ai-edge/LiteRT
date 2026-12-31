@@ -14,6 +14,7 @@
 
 #include "ml_drift_delegate/delegate/shared_memory_manager/ir_graph_adapter.h"
 
+#include <any>
 #include <cstdint>
 
 #include "testing/base/public/gmock.h"
@@ -68,6 +69,34 @@ TEST(IrModelAdapterTest, GetValueShape) {
   TestGraph g;
   IrModelAdapter adapter(g.model);
   EXPECT_EQ(adapter.GetValueShape(g.weights_id), BHWC(1, 1, 1, 10));
+}
+
+TEST(IrModelAdapterTest, GetOpInputCount) {
+  TestGraph g;
+  IrModelAdapter adapter(g.model);
+  EXPECT_EQ(adapter.GetOpInputCount(g.op_id), 1);
+}
+
+TEST(IrModelAdapterTest, GetOpAttributes) {
+  TestGraph g;
+  IrModelAdapter adapter(g.model);
+  EXPECT_FALSE(adapter.GetOpAttributes(g.op_id).has_value());
+
+  g.model.ops()[g.op_id]->attr = 7;
+  const int* attributes = std::any_cast<int>(&adapter.GetOpAttributes(g.op_id));
+  ASSERT_NE(attributes, nullptr);
+  EXPECT_EQ(*attributes, 7);
+}
+
+TEST(IrModelAdapterTest, MultiplyOpOutputChannelsLeavesGraphUnchanged) {
+  TestGraph g;
+  IrModelAdapter adapter(g.model);
+
+  // Not supported for ir::IrModel.
+  EXPECT_FALSE(adapter.MultiplyOpOutputChannels(g.op_id, {0.5f, 1.0f}));
+
+  EXPECT_EQ(g.model.ops().size(), 1);
+  EXPECT_THAT(g.model.op(g.op_id)->outputs, ElementsAre(g.output_id));
 }
 
 TEST(IrModelAdapterTest, SetValueTypeChangesTypeAndPreservesShape) {

@@ -14,14 +14,19 @@
 
 #include "ml_drift_delegate/delegate/shared_memory_manager/gf32_graph_adapter.h"
 
+#include <any>
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ml_drift/common/data_type.h"  // from @ml_drift
 #include "ml_drift/common/model.h"  // from @ml_drift
+#include "ml_drift/common/operations.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
+#include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
 #include "tflite/core/c/common.h"
 #include "tflite/kernels/kernel_util.h"
@@ -116,6 +121,14 @@ DataType GraphFloat32Adapter::GetOpFirstInputType(uint32_t op_id) const {
   return graph_.FindInputs(op_id)[0]->tensor.type;
 }
 
+int GraphFloat32Adapter::GetOpInputCount(uint32_t op_id) const {
+  return graph_.FindInputs(op_id).size();
+}
+
+const std::any& GraphFloat32Adapter::GetOpAttributes(uint32_t op_id) const {
+  return graph_.GetNode(op_id)->operation.attributes;
+}
+
 uint32_t GraphFloat32Adapter::AddConstantInput(uint32_t global_tensor_id,
                                                const BHWC& shape, DataType type,
                                                uint32_t consumer_op_id) {
@@ -126,6 +139,36 @@ uint32_t GraphFloat32Adapter::AddConstantInput(uint32_t global_tensor_id,
   value->tensor.is_variable_input = false;
   graph_.AddConsumer(consumer_op_id, value->id);
   return value->id;
+}
+
+bool GraphFloat32Adapter::MultiplyOpOutputChannels(
+    uint32_t op_id, const std::vector<float>& multipliers) {
+  const std::vector<Value*> outputs = graph_.FindOutputs(op_id);
+  if (outputs.size() != 1 ||
+      static_cast<size_t>(outputs[0]->tensor.shape.c) != multipliers.size()) {
+    return false;
+  }
+  Value* output = outputs[0];
+  Node* mul_node = nullptr;
+  if (!graph_.InsertNodeAfter(op_id, &mul_node).ok()) {
+    return false;
+  }
+  Tensor<Linear, DataType::kFloat32> multipliers_tensor;
+  multipliers_tensor.shape = Linear(multipliers.size());
+  multipliers_tensor.data = multipliers;
+  ElementwiseAttributes attributes;
+  attributes.param = std::move(multipliers_tensor);
+  mul_node->operation.type = ToString(OperationType::kMul);
+  mul_node->operation.attributes = std::move(attributes);
+
+  // `output` keeps its consumers and is produced by the MUL op from now on.
+  Value* op_output = graph_.NewValue();
+  op_output->tensor.type = output->tensor.type;
+  op_output->tensor.shape = output->tensor.shape;
+  graph_.SetProducer(mul_node->id, output->id);
+  graph_.SetProducer(op_id, op_output->id);
+  graph_.AddConsumer(mul_node->id, op_output->id);
+  return true;
 }
 
 }  // namespace ml_drift
