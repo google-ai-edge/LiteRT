@@ -14,6 +14,7 @@
 # ==============================================================================
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["@org_tensorflow//tensorflow:license"],
@@ -196,6 +197,23 @@ cc_library(
         "//tflite/delegates/gpu/common/task:weights_layout",
         "//tflite/delegates/gpu/common/task:work_group_picking",
         "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "conv_generic_test",
+    srcs = ["conv_generic_test.cc"],
+    deps = [
+        ":conv_generic",
+        "//tflite/delegates/gpu/common:data_type",
+        "//tflite/delegates/gpu/common:gpu_info",
+        "//tflite/delegates/gpu/common:operations",
+        "//tflite/delegates/gpu/common:precision",
+        "//tflite/delegates/gpu/common:shape",
+        "//tflite/delegates/gpu/common/task:gpu_operation",
+        "//tflite/delegates/gpu/common/task:tensor_desc",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
