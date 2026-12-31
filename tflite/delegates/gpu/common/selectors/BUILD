@@ -120,6 +120,7 @@ cc_library(
         "//tflite/delegates/gpu/common/task:tensor_desc",
         "//tflite/delegates/gpu/common/task:weights_conversion",
         "//tflite/delegates/gpu/common/task:weights_layout",
+        "//tflite/delegates/gpu/common/tasks:batched_matmul",
         "//tflite/delegates/gpu/common/tasks:elementwise",
         "//tflite/delegates/gpu/common/tasks:mean_stddev_normalization",
         "@com_google_absl//absl/container:flat_hash_map",

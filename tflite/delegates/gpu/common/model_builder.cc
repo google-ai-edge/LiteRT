@@ -322,6 +322,31 @@ class BatchedMatMulOperationParser : public TFLiteOperationParser {
   absl::Status IsSupported(const TfLiteContext* context,
                            const TfLiteNode* tflite_node,
                            const TfLiteRegistration* registration) final {
+    if (GetNumberOfRuntimeInputsForNode(context, tflite_node) == 2) {
+      // The dedicated batched-matmul kernel works on the two innermost
+      // dimensions of the operands; reject ranks it cannot express (the
+      // outer dimensions are packed into the batch/height coordinates).
+      const TfLiteTensor& first =
+          context->tensors[tflite_node->inputs->data[0]];
+      const TfLiteTensor& second =
+          context->tensors[tflite_node->inputs->data[1]];
+      if (first.dims->size != second.dims->size || first.dims->size < 3) {
+        return absl::UnimplementedError(
+            "Unsupported BATCH_MATMUL operand ranks.");
+      }
+      const auto* params = reinterpret_cast<const TfLiteBatchMatMulParams*>(
+          tflite_node->builtin_data);
+      const bool adj_x = params != nullptr && params->adj_x;
+      const bool adj_y = params != nullptr && params->adj_y;
+      BHWC first_shape;
+      BHWC second_shape;
+      RETURN_IF_ERROR(ExtractTensorShape(first, &first_shape));
+      RETURN_IF_ERROR(ExtractTensorShape(second, &second_shape));
+      if (!IsBatchedMatMulSupported(first_shape, second_shape, adj_x, adj_y)) {
+        return absl::UnimplementedError(
+            "Unsupported BATCH_MATMUL shapes or adj_x/adj_y flags.");
+      }
+    }
     return CheckGpuDelegateCompatibility(context, tflite_node, registration);
   }
 
@@ -331,6 +356,12 @@ class BatchedMatMulOperationParser : public TFLiteOperationParser {
     if (reader->GetNumberOfRuntimeInputs() == 2) {
       Node* node = graph->NewNode();
       node->operation.type = ToString(OperationType::BATCHED_MATMUL);
+      const auto* params = reinterpret_cast<const TfLiteBatchMatMulParams*>(
+          tflite_node->builtin_data);
+      BatchedMatMulAttributes attr;
+      attr.adj_x = params != nullptr && params->adj_x;
+      attr.adj_y = params != nullptr && params->adj_y;
+      node->operation.attributes = attr;
       RETURN_IF_ERROR(reader->AddInput(node, 0));
       RETURN_IF_ERROR(reader->AddInput(node, 1));
       RETURN_IF_ERROR(reader->AddOutputs(node));

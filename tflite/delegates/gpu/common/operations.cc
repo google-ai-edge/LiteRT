@@ -29,7 +29,6 @@ limitations under the License.
 namespace tflite {
 namespace gpu {
 
-
 bool Padding2D::operator==(const Padding2D& value) const {
   return this->prepended == value.prepended && this->appended == value.appended;
 }
@@ -856,6 +855,16 @@ BHWDC CalculateOutputShape(const BHWDC& input,
   return BHWDC(input.get(attr.perm.b), input.get(attr.perm.h),
                input.get(attr.perm.w), input.get(attr.perm.d),
                input.get(attr.perm.c));
+}
+
+bool IsBatchedMatMulSupported(const BHWC& first_shape, const BHWC& second_shape,
+                              bool adj_x, bool adj_y) {
+  if (first_shape.b != second_shape.b || first_shape.h != second_shape.h) {
+    return false;
+  }
+  const int reduction = adj_x ? first_shape.w : first_shape.c;
+  const int second_reduction = adj_y ? second_shape.c : second_shape.w;
+  return reduction == second_reduction && reduction % 4 == 0;
 }
 
 FullyConnectedAttributes DequatizeFullyConnectedAttr(
