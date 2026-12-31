@@ -463,6 +463,7 @@ cc_test(
         "//tflite/c:common",
         "//tflite/core/c:private_common",
         "//tflite/kernels/internal:tensor_utils_no_eigen",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status",

@@ -30,6 +30,7 @@
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
+#include "absl/algorithm/container.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
@@ -4253,6 +4254,45 @@ TEST(PadOperationParserTest, ParseWithFp16ConstInputAsFloat32) {
   const auto const_outputs = graph.FindOutputs(graph.nodes()[0]->id);
   ASSERT_EQ(const_outputs.size(), 1);
   EXPECT_EQ(const_outputs[0]->tensor.type, ::ml_drift::DataType::kFloat32);
+}
+
+TEST(PadOperationParserTest, ParseMapsRank3PaddingsToBatchWidthChannels) {
+  auto context = std::make_unique<StubTfLiteContext>(
+      kTfLiteBuiltinPad,
+      /*op_version=*/2,
+      /*num_inputs=*/2,
+      /*shape=*/std::vector<int>({2, 3, 4}));
+  context->ChangeTensorShape(2, {3, 2});
+  context->SetTensorType(2, kTfLiteInt32, kTfLiteMmapRo);
+  const std::vector<int32_t> paddings = {
+      1, 2,  // batch
+      3, 1,  // width
+      4, 5   // channels
+  };
+  absl::c_copy(paddings, context->tensor(2)->data.i32);
+  context->ChangeTensorShape(3, {5, 7, 13});
+
+  auto parser = NewOperationParser(context->node(), context->registration());
+  ASSERT_TRUE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  ::ml_drift::GraphFloat32 graph;
+  absl::flat_hash_map<int, ::ml_drift::Value*> tensor_to_value;
+  ObjectReader reader(&graph, context.get(), context->node(), &tensor_to_value,
+                      /*quant_conversion_map=*/nullptr,
+                      /*tensor_to_buffer_id_map=*/nullptr,
+                      /*shared_tensor_map=*/nullptr);
+  parser->Parse(context->node(), context->registration(), &graph, &reader);
+
+  ASSERT_EQ(graph.nodes().size(), 1);
+  const auto& attr = std::any_cast<const ::ml_drift::PadAttributes&>(
+      graph.nodes()[0]->operation.attributes);
+  // A rank-3 tensor is laid out as batch, width, channels, so the paddings of
+  // its leading dimension apply to the batch and its height is never padded.
+  EXPECT_EQ(attr.prepended, ::ml_drift::BHWC(1, 0, 3, 4));
+  EXPECT_EQ(attr.appended, ::ml_drift::BHWC(2, 0, 1, 5));
 }
 
 TEST(Padv2OperationParserTest, TestIsSupported) {

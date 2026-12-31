@@ -4972,10 +4972,12 @@ class PadOperationParser : public TFLiteOperationParser {
       attr.appended = ::ml_drift::BHWC(paddings.data[1], paddings.data[3],
                                        paddings.data[5], paddings.data[7]);
     } else if (paddings.shape.h == 3 && paddings.shape.w == 2) {
-      // 3x2 tensor with paddings.
-      attr.prepended = ::ml_drift::BHWC(1, paddings.data[0], paddings.data[2],
+      // 3x2 tensor with paddings. A rank-3 tensor is laid out as batch,
+      // width, channels (see `ExtractTensorShape`), so its leading dimension
+      // pads the batch and nothing pads the height.
+      attr.prepended = ::ml_drift::BHWC(paddings.data[0], 0, paddings.data[2],
                                         paddings.data[4]);
-      attr.appended = ::ml_drift::BHWC(1, paddings.data[1], paddings.data[3],
+      attr.appended = ::ml_drift::BHWC(paddings.data[1], 0, paddings.data[3],
                                        paddings.data[5]);
     }
     node->operation.attributes = attr;
