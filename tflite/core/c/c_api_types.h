@@ -54,7 +54,7 @@ extern "C" {
 // library.
 #ifdef SWIG
 #define TFL_CAPI_EXPORT
-#elif defined(TFL_STATIC_LIBRARY_BUILD)
+#elif defined(TFL_STATIC_LIBRARY_BUILD) && !defined(TFL_COMPILE_LIBRARY)
 #define TFL_CAPI_EXPORT
 #else  // not defined TFL_STATIC_LIBRARY_BUILD
 #if defined(_WIN32)
