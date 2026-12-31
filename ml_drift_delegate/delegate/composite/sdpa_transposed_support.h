@@ -104,6 +104,21 @@ FlashDecodeTuning GetFlashDecodeTuning(const ::ml_drift::GpuInfo& gpu_info);
 // groups across two 4-head work groups.
 inline constexpr uint64_t kSimdWorkGroupFullGqaKvBytes = 32ull << 20;
 
+// Combined F16 size in bytes of a layer's K and V caches (from their capacity,
+// not the active tokens) from which the wave-SIMD Flash-Decode kernel groups
+// GQA query heads and splits the keys even when the query heads alone fill the
+// GPU, so that the K/V shared by a GQA group is read from DRAM once per head
+// group instead of once per query head. Only applies to GQA groups of at least
+// `kWaveSimdGqaSplitMinGroupSize` query heads per K/V head.
+inline constexpr uint64_t kWaveSimdGqaSplitKvBytes = 16ull << 20;
+
+// Smallest GQA group size (query heads per K/V head) for which the wave-SIMD
+// Flash-Decode kernel groups heads and splits keys of long K/V caches when the
+// query heads alone fill the GPU. Smaller groups keep one query head per work
+// group: grouping regressed GQA group 2 and is unmeasured for long caches of
+// other group sizes below 16.
+inline constexpr int kWaveSimdGqaSplitMinGroupSize = 16;
+
 // Keys scored by each work item per chunk of the portable work-group
 // Flash-Decode kernel: at most as many as keep the probabilities of a chunk
 // within 8 KB of local memory, and at most `tuning.max_keys_per_thread`.

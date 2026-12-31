@@ -377,7 +377,9 @@ TEST(SdpaTransposedSupportTest,
 
   // Qwen3-0.6B / Qwen3-4B decode: 16 or 32 query heads (GQA group 2 or 4) at
   // head dim 128 already fill the 20 cores of M4 Pro with one query head per
-  // work group.
+  // work group. GQA groups below `kWaveSimdGqaSplitMinGroupSize` keep this
+  // config at any cache size (see
+  // MetalWave32KeepsSmallGqaGroupsAndMhaUngroupedForLongCaches).
   for (const auto& [q_heads, kv_heads] : {std::pair{16, 8}, std::pair{32, 8}}) {
     const FlashDecodeConfig qwen3 =
         GetFlashDecodeConfig(gpu_info, ::ml_drift::BHWC(1, q_heads, 1, 128),
@@ -396,6 +398,115 @@ TEST(SdpaTransposedSupportTest,
   EXPECT_EQ(qwen35_m4.heads, 1);
   EXPECT_EQ(qwen35_m4.splits, 1);
   EXPECT_EQ(qwen35_m4.tuning.num_simd_groups, 16);
+}
+
+::ml_drift::GpuInfo AppleMetalWave32GpuInfo(const std::string& gpu_name) {
+  ::ml_drift::GpuInfo gpu_info = AppleMetalGpuInfo();
+  gpu_info.apple_info = ::ml_drift::AppleInfo(gpu_name);
+  gpu_info.metal_info.language_version =
+      ::ml_drift::MetalLanguageVersion::kMetal3_0;
+  gpu_info.metal_info.max_work_group_size_x = 1024;
+  gpu_info.metal_info.max_work_group_size_y = 1024;
+  gpu_info.metal_info.max_work_group_size_z = 1024;
+  return gpu_info;
+}
+
+TEST(SdpaTransposedSupportTest,
+     MetalWave32GroupsGqa16HeadsAndSplitsLongCachesWhenQueryHeadsFillTheGpu) {
+  const ::ml_drift::GpuInfo gpu_info = AppleMetalWave32GpuInfo("apple m5 max");
+  ASSERT_EQ(gpu_info.GetComputeUnitsCount(), 40);
+
+  // 32 query heads sharing 2 K/V heads (GQA group 16) of head dim 128 fill the
+  // 40-core M5 Max with one query head per work group. From 16 MiB of K/V (a
+  // 16K cache), 4 GQA heads share a work group (8 head groups) and the keys
+  // are split into ceil(4 * 40 / 8) = 20 parts.
+  const ::ml_drift::BHWC q_shape(1, 32, 1, 128);
+  for (const int cache_size : {16384, 32768, 131072}) {
+    const FlashDecodeConfig config = GetFlashDecodeConfig(
+        gpu_info, q_shape, ::ml_drift::BHWC(1, 2, cache_size, 128));
+    EXPECT_TRUE(config.use_wave_simd) << "cache_size=" << cache_size;
+    EXPECT_EQ(config.heads, 4) << "cache_size=" << cache_size;
+    EXPECT_EQ(config.splits, 20) << "cache_size=" << cache_size;
+    EXPECT_EQ(config.tuning.num_simd_groups, 8) << "cache_size=" << cache_size;
+  }
+
+  // Below 16 MiB of K/V (4K and 8K caches, and one key below 16K) the query
+  // heads keep one work group each with a single split.
+  for (const int cache_size : {4096, 8192, 16383}) {
+    const FlashDecodeConfig config = GetFlashDecodeConfig(
+        gpu_info, q_shape, ::ml_drift::BHWC(1, 2, cache_size, 128));
+    EXPECT_TRUE(config.use_wave_simd) << "cache_size=" << cache_size;
+    EXPECT_EQ(config.heads, 1) << "cache_size=" << cache_size;
+    EXPECT_EQ(config.splits, 1) << "cache_size=" << cache_size;
+    EXPECT_EQ(config.tuning.num_simd_groups, 16) << "cache_size=" << cache_size;
+  }
+
+  // Splits keep at least 256 keys each: 8 batches of a 2K cache reach 16 MiB,
+  // but 2048 keys allow only 8 splits instead of 20.
+  const FlashDecodeConfig batched = GetFlashDecodeConfig(
+      gpu_info, ::ml_drift::BHWC(8, 32, 1, 128),
+      ::ml_drift::BHWC(8, 2, 2048, 128));
+  EXPECT_TRUE(batched.use_wave_simd);
+  EXPECT_EQ(batched.heads, 4);
+  EXPECT_EQ(batched.splits, 8);
+}
+
+TEST(SdpaTransposedSupportTest,
+     MetalWave32KeepsSmallGqaGroupsAndMhaUngroupedForLongCaches) {
+  const ::ml_drift::GpuInfo m4_pro = AppleMetalWave32GpuInfo("apple m4 pro");
+  const ::ml_drift::GpuInfo m5_max = AppleMetalWave32GpuInfo("apple m5 max");
+  ASSERT_EQ(m4_pro.GetComputeUnitsCount(), 20);
+  ASSERT_EQ(m5_max.GetComputeUnitsCount(), 40);
+
+  // Qwen3-0.6B (16 query heads sharing 8 K/V heads, GQA group 2, head dim 128)
+  // at a 4K cache has 16 MiB of K/V. Its query heads fill the 20-core M4 Pro,
+  // so it keeps one query head per work group and a single split.
+  const ::ml_drift::BHWC qwen3_q(1, 16, 1, 128);
+  const ::ml_drift::BHWC qwen3_k(1, 8, 4096, 128);
+  const FlashDecodeConfig qwen3_m4_pro =
+      GetFlashDecodeConfig(m4_pro, qwen3_q, qwen3_k);
+  EXPECT_TRUE(qwen3_m4_pro.use_wave_simd);
+  EXPECT_EQ(qwen3_m4_pro.heads, 1);
+  EXPECT_EQ(qwen3_m4_pro.splits, 1);
+  EXPECT_EQ(qwen3_m4_pro.tuning.num_simd_groups, 16);
+  // On the 40-core M5 Max its query heads do not fill the GPU, so it keeps
+  // grouping 2 heads (8 head groups) with ceil(40 / 8) = 5 splits.
+  const FlashDecodeConfig qwen3_m5_max =
+      GetFlashDecodeConfig(m5_max, qwen3_q, qwen3_k);
+  EXPECT_TRUE(qwen3_m5_max.use_wave_simd);
+  EXPECT_EQ(qwen3_m5_max.heads, 2);
+  EXPECT_EQ(qwen3_m5_max.splits, 5);
+  EXPECT_EQ(qwen3_m5_max.tuning.num_simd_groups, 8);
+
+  // Gemma 4 31B local attention (32 query heads sharing 16 K/V heads of head
+  // dim 256) at a 4K window has 64 MiB of K/V and keeps one query head per
+  // work group on M5 Max.
+  const FlashDecodeConfig gemma4_local =
+      GetFlashDecodeConfig(m5_max, ::ml_drift::BHWC(1, 32, 1, 256),
+                           ::ml_drift::BHWC(1, 16, 4096, 256));
+  EXPECT_TRUE(gemma4_local.use_wave_simd);
+  EXPECT_EQ(gemma4_local.heads, 1);
+  EXPECT_EQ(gemma4_local.splits, 1);
+  EXPECT_EQ(gemma4_local.tuning.num_simd_groups, 16);
+
+  // Multi-head attention (32 query and K/V heads of head dim 128) with an 8K
+  // cache (128 MiB of K/V) keeps one query head per work group on M5 Max.
+  const FlashDecodeConfig mha =
+      GetFlashDecodeConfig(m5_max, ::ml_drift::BHWC(1, 32, 1, 128),
+                           ::ml_drift::BHWC(1, 32, 8192, 128));
+  EXPECT_TRUE(mha.use_wave_simd);
+  EXPECT_EQ(mha.heads, 1);
+  EXPECT_EQ(mha.splits, 1);
+  EXPECT_EQ(mha.tuning.num_simd_groups, 16);
+
+  // GQA group 8 (32 query heads sharing 4 K/V heads) with a 32K cache keeps
+  // one query head per work group too.
+  const FlashDecodeConfig gqa8 =
+      GetFlashDecodeConfig(m5_max, ::ml_drift::BHWC(1, 32, 1, 128),
+                           ::ml_drift::BHWC(1, 4, 32768, 128));
+  EXPECT_TRUE(gqa8.use_wave_simd);
+  EXPECT_EQ(gqa8.heads, 1);
+  EXPECT_EQ(gqa8.splits, 1);
 }
 
 ::ml_drift::GpuInfo Apple10Metal4GpuInfo() {

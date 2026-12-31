@@ -158,11 +158,11 @@ FlashDecodeConfig GetFlashDecodeConfig(const ::ml_drift::GpuInfo& gpu_info,
   }
   const int group_size = q_shape.h / k_shape.h;
   const int slices = q_shape.c / 4;
+  constexpr uint64_t kHalfBytes = 2;
+  const uint64_t kv_cache_bytes = 2 * static_cast<uint64_t>(k_shape.b) *
+                                  k_shape.h * k_shape.w * q_shape.c *
+                                  kHalfBytes;
   if (config.tuning.simd_work_group) {
-    constexpr uint64_t kHalfBytes = 2;
-    const uint64_t kv_cache_bytes = 2 * static_cast<uint64_t>(k_shape.b) *
-                                    k_shape.h * k_shape.w * q_shape.c *
-                                    kHalfBytes;
     if (kv_cache_bytes >= kSimdWorkGroupFullGqaKvBytes) {
       // Once the layer's K/V caches outgrow the GPU cache, process the whole
       // 8-head GQA group in one work group (25,088 B <= 32 KB for head dim 512)
@@ -197,9 +197,19 @@ FlashDecodeConfig GetFlashDecodeConfig(const ::ml_drift::GpuInfo& gpu_info,
     // leave fewer, smaller work groups and add a combine dispatch per layer,
     // which costs more than the shared K/V reads save (Qwen3-0.6B decode: -2.4%
     // on M4 Pro). Keep one query head per work group, a single split and all
-    // `num_simd_groups` waves.
+    // `num_simd_groups` waves then, except for large GQA groups with long
+    // caches: with at least `kWaveSimdGqaSplitMinGroupSize` query heads per K/V
+    // head and `kWaveSimdGqaSplitKvBytes` of K/V, the per-head work groups
+    // re-read the K/V shared by their GQA group from DRAM that many times.
+    // Smaller GQA groups regressed (Qwen3-0.6B, GQA group 2) or are unmeasured
+    // with long caches, so they keep one query head per work group.
     const int compute_units = std::max(1, gpu_info.GetComputeUnitsCount());
-    if (q_shape.h * q_shape.w * 2 >= compute_units) {
+    const bool query_heads_fill_gpu =
+        q_shape.h * q_shape.w * 2 >= compute_units;
+    const bool split_long_gqa_cache =
+        group_size >= kWaveSimdGqaSplitMinGroupSize &&
+        kv_cache_bytes >= kWaveSimdGqaSplitKvBytes;
+    if (query_heads_fill_gpu && !split_long_gqa_cache) {
       return config;
     }
     // Share each K/V load across GQA sibling query heads while keeping per-lane
@@ -213,16 +223,35 @@ FlashDecodeConfig GetFlashDecodeConfig(const ::ml_drift::GpuInfo& gpu_info,
         break;
       }
     }
-    // Partition the K/V sequence across splits when the GQA head groups do not
-    // fill the device's GPU compute units (e.g. 4 head groups on a 20-core
-    // Apple GPU), keeping at least 256 keys per split to amortize the combine
-    // dispatch.
+    // Partition the K/V sequence of each head group across splits, keeping at
+    // least 256 keys per split to amortize the combine dispatch:
+    // - When the head groups do not fill the GPU (e.g. 4 head groups on a
+    //   20-core Apple GPU), use enough splits for about one work group per
+    //   compute unit (at most 16).
+    // - For large GQA groups with long caches, whose query heads fill the GPU,
+    //   use enough splits for about `kLongCacheWorkGroupsPerComputeUnit` work
+    //   groups per compute unit (at most 32), which keeps enough K/V loads in
+    //   flight to saturate DRAM bandwidth (Muse-Glimmer 1.5 30B, 32 query heads
+    //   per 2 K/V heads, on a 40-core M5 Max: 27.6 vs. 22.0 tok/s at 128K with
+    //   20 splits).
     const int work_groups = (q_shape.h / config.heads) * q_shape.w;
-    const int wanted_splits =
-        std::min(16, (compute_units + work_groups - 1) / work_groups);
     constexpr int kMinWaveSplitKeys = 256;
-    const int max_splits = std::max(1, k_shape.w / kMinWaveSplitKeys);
-    config.splits = std::clamp(wanted_splits, 1, max_splits);
+    if (query_heads_fill_gpu) {
+      constexpr int kLongCacheWorkGroupsPerComputeUnit = 4;
+      constexpr int kMaxLongCacheSplits = 32;
+      const int wanted_work_groups =
+          kLongCacheWorkGroupsPerComputeUnit * compute_units;
+      const int wanted_splits =
+          (wanted_work_groups + work_groups - 1) / work_groups;
+      const int max_splits =
+          std::clamp(k_shape.w / kMinWaveSplitKeys, 1, kMaxLongCacheSplits);
+      config.splits = std::clamp(wanted_splits, 1, max_splits);
+    } else {
+      const int wanted_splits =
+          std::min(16, (compute_units + work_groups - 1) / work_groups);
+      const int max_splits = std::max(1, k_shape.w / kMinWaveSplitKeys);
+      config.splits = std::clamp(wanted_splits, 1, max_splits);
+    }
     if (config.heads > 1 || config.splits > 1) {
       config.tuning.num_simd_groups =
           std::min(config.tuning.num_simd_groups, 8);
