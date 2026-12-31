@@ -42,6 +42,7 @@
 #include "ml_drift/common/precision.h"  // from @ml_drift
 #include "ml_drift/common/shape.h"  // from @ml_drift
 #include "ml_drift/common/task/gpu_operation.h"  // from @ml_drift
+#include "ml_drift/common/task/gpu_tensor.h"  // from @ml_drift
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/task/testing_util.h"  // from @ml_drift
 #include "ml_drift/common/task/tuning_type.h"  // from @ml_drift
@@ -57,6 +58,7 @@ namespace litert::ml_drift {
 namespace {
 
 using ::testing::Combine;
+using ::testing::HasSubstr;
 using ::testing::TestParamInfo;
 using ::testing::ValuesIn;
 
@@ -1301,6 +1303,225 @@ TEST(SdpaTransposedKernelTest,
     EXPECT_EQ(dispatches[0].work_group_size.y, work_group.y);
     EXPECT_EQ(dispatches[0].work_group_size.z, work_group.z);
   }
+}
+
+// Shape of a destination tensor, so that an operation computes its dispatch
+// grid without a GPU device.
+class ShapeOnlyTensor : public ::ml_drift::GpuSpatialTensor {
+ public:
+  explicit ShapeOnlyTensor(const ::ml_drift::BHWC& shape) : shape_(shape) {}
+  int Width() const override { return shape_.w; }
+  int Height() const override { return shape_.h; }
+  int Depth() const override { return 1; }
+  int Channels() const override { return shape_.c; }
+  int Slices() const override { return (shape_.c + 3) / 4; }
+  int Batch() const override { return shape_.b; }
+  ::ml_drift::TensorDescriptor GetDescriptor() const override { return {}; }
+
+ private:
+  ::ml_drift::BHWC shape_;
+};
+
+// An Apple Metal GPU with a 1024-thread work group limit.
+::ml_drift::GpuInfo AppleMetalGpuInfo(
+    const std::string& device, ::ml_drift::MetalLanguageVersion version) {
+  ::ml_drift::GpuInfo gpu_info;
+  gpu_info.vendor = ::ml_drift::GpuVendor::kApple;
+  gpu_info.gpu_api = ::ml_drift::GpuApi::kMetal;
+  gpu_info.supported_wave_sizes = {32};
+  gpu_info.apple_info = ::ml_drift::AppleInfo(device);
+  gpu_info.metal_info.language_version = version;
+  gpu_info.metal_info.supports_mpp_cooperative_tensor_inputs =
+      version == ::ml_drift::MetalLanguageVersion::kMetal4_0;
+  gpu_info.metal_info.max_work_group_size_x = 1024;
+  gpu_info.metal_info.max_work_group_size_y = 1024;
+  gpu_info.metal_info.max_work_group_size_z = 1024;
+  return gpu_info;
+}
+
+// Builds a BOOL-masked F16 prefill of `q_heads` query heads sharing `kv_heads`
+// K/V heads for `tokens` query tokens over a `tokens`-entry cache, and returns
+// the dispatches of its fused Flash-Attention prefill operation `node_name`
+// for a pipeline that allows `max_work_group_size` threads (0 for no limit).
+// If `code` is not null, it receives the generated kernel code.
+void GetFlashPrefillDispatches(
+    const ::ml_drift::GpuInfo& gpu_info, int q_heads, int kv_heads, int tokens,
+    int head_dim, const std::string& node_name, int max_work_group_size,
+    std::vector<::ml_drift::GPUOperation::DispatchInfo>* dispatches,
+    std::string* code = nullptr) {
+  const ::ml_drift::DataType dtype = ::ml_drift::DataType::kFloat16;
+  ::ml_drift::GpuModelBuilder builder(gpu_info, {},
+                                      ::ml_drift::CalculationsPrecision::kF16,
+                                      ::ml_drift::TensorStorageType::kBuffer);
+  const ::ml_drift::BHWC q_shape(1, q_heads, tokens, head_dim);
+  auto q = builder.AddTensor(q_shape, dtype);
+  auto k = builder.AddTensor(1, kv_heads, tokens, head_dim,
+                             ::ml_drift::TensorStorageType::kBuffer, dtype);
+  auto v = builder.AddTensor(1, kv_heads, head_dim, tokens,
+                             ::ml_drift::TensorStorageType::kBuffer, dtype);
+  auto mask_float =
+      builder.AddTensor(::ml_drift::BHWC(1, 1, tokens, tokens), dtype);
+  auto mask = builder.Cast(mask_float, ::ml_drift::DataType::kBool);
+  auto out = builder.AddTensor(q_shape, dtype);
+
+  SdpaTransposedAttributes attr;
+  attr.from_cache_update = true;
+  attr.is_prefill = true;
+  attr.is_causal = false;
+  attr.bmm1_weights.weights_shape =
+      ::ml_drift::OHWI(tokens, kv_heads, 1, head_dim);
+  attr.bmm1_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      ::ml_drift::DataType::kFloat32, attr.bmm1_weights.weights_shape);
+  attr.bmm1_weights.desc.layout =
+      ::ml_drift::WeightsLayout::kOSpatialIOGroupO4I4;
+  attr.bmm2_weights.weights_shape =
+      ::ml_drift::OHWI(head_dim, kv_heads, 1, tokens);
+  attr.bmm2_weights.desc = ::ml_drift::GetFullyConnectedWeightsDesc(
+      ::ml_drift::DataType::kFloat32, attr.bmm2_weights.weights_shape);
+  const absl::Status build_status = BuildSdpaTransposedGpuGraph(
+      {q.id, k.id, v.id, mask.id}, out.id, attr, &builder);
+  ASSERT_TRUE(build_status.ok()) << build_status.message();
+  ::ml_drift::GpuModel gpu_model;
+  const absl::Status model_status =
+      builder.GetGpuModel({{q.id, 0}, {k.id, 1}, {v.id, 2}, {mask_float.id, 3}},
+                          {{out.id, 0}}, &gpu_model);
+  ASSERT_TRUE(model_status.ok()) << model_status.message();
+
+  ::ml_drift::GPUOperation* prefill = nullptr;
+  for (auto& node : gpu_model.nodes) {
+    if (node.name == node_name) {
+      prefill = node.gpu_operation.get();
+    }
+  }
+  ASSERT_NE(prefill, nullptr) << node_name;
+  if (code != nullptr) {
+    *code = prefill->code_;
+  }
+  ShapeOnlyTensor dst(q_shape);
+  prefill->SetDst(&dst);
+  prefill->RecalculateGridSize();
+  prefill->GetPossibleDispatches(
+      ::ml_drift::TuningType::kFast, gpu_info,
+      ::ml_drift::KernelInfo{/*private_memory_size=*/0, max_work_group_size},
+      dispatches);
+  // The kernel is generated for one work group size, which is also the
+  // operation's default work group.
+  for (const auto& dispatch : *dispatches) {
+    EXPECT_EQ(dispatch.work_group_size, prefill->work_group_size_);
+  }
+}
+
+// Muse-Glimmer-1.5-30B attention (32 query heads share 2 K/V heads of head dim
+// 128) on an M5 Max: 1024 query rows leave enough work groups for 16 heads per
+// work group, each with one 16-row SIMD group, so 512-thread work groups cover
+// 64 query tiles of 2 head groups. The kernel is generated for exactly 512
+// threads, so a pipeline that allows fewer offers no dispatch.
+TEST(SdpaTransposedKernelTest, Metal4MppPrefillGroupsSixteenGqaHeads) {
+  const ::ml_drift::GpuInfo m5_max = AppleMetalGpuInfo(
+      "apple m5 max", ::ml_drift::MetalLanguageVersion::kMetal4_0);
+  ASSERT_TRUE(SupportsMetal4MppFlashPrefill(
+      m5_max, ::ml_drift::BHWC(1, 32, 1024, 128)));
+
+  for (const int max_work_group_size : {512, 0}) {
+    std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+    std::string code;
+    GetFlashPrefillDispatches(m5_max, /*q_heads=*/32, /*kv_heads=*/2,
+                              /*tokens=*/1024, /*head_dim=*/128,
+                              "flash_prefill_sdpa_mpp", max_work_group_size,
+                              &dispatches, &code);
+    ASSERT_EQ(dispatches.size(), 1u) << max_work_group_size;
+    EXPECT_EQ(dispatches[0].work_group_size, ::ml_drift::int3(1, 512, 1));
+    EXPECT_EQ(dispatches[0].work_groups_count, ::ml_drift::int3(64, 2, 1));
+    // 16 SIMD groups load the 32 K slices of a key in 2 passes, and 4 blocks
+    // of 128 threads load the 32 V keys in 2 passes of 4 keys each.
+    EXPECT_THAT(code, HasSubstr("for (int r = 0; r < 2; ++r) {\n"
+                                "      int c_sl = r * 16 + k_cg;\n"));
+    EXPECT_THAT(code, HasSubstr("for (int g0 = 0; g0 < 2; ++g0) {\n"
+                                "        int g = g0 * 4 + v_sub;\n"
+                                "        int lk = g * 4 + v_k_sub;\n"));
+  }
+
+  std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+  GetFlashPrefillDispatches(m5_max, /*q_heads=*/32, /*kv_heads=*/2,
+                            /*tokens=*/1024, /*head_dim=*/128,
+                            "flash_prefill_sdpa_mpp",
+                            /*max_work_group_size=*/480, &dispatches);
+  EXPECT_TRUE(dispatches.empty());
+}
+
+// A GQA ratio of 8 (32 query heads share 4 K/V heads of head dim 128) on an M5
+// Max groups 8 heads per work group: 256-thread work groups cover 64 query
+// tiles of 4 head groups, and a pipeline that allows fewer threads offers no
+// dispatch.
+TEST(SdpaTransposedKernelTest, Metal4MppPrefillGroupsEightGqaHeads) {
+  const ::ml_drift::GpuInfo m5_max = AppleMetalGpuInfo(
+      "apple m5 max", ::ml_drift::MetalLanguageVersion::kMetal4_0);
+  for (const int max_work_group_size : {256, 0}) {
+    std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+    std::string code;
+    GetFlashPrefillDispatches(m5_max, /*q_heads=*/32, /*kv_heads=*/4,
+                              /*tokens=*/1024, /*head_dim=*/128,
+                              "flash_prefill_sdpa_mpp", max_work_group_size,
+                              &dispatches, &code);
+    ASSERT_EQ(dispatches.size(), 1u) << max_work_group_size;
+    EXPECT_EQ(dispatches[0].work_group_size, ::ml_drift::int3(1, 256, 1));
+    EXPECT_EQ(dispatches[0].work_groups_count, ::ml_drift::int3(64, 4, 1));
+    // 8 SIMD groups load the 32 K slices of a key in 4 passes, and 2 blocks
+    // of 128 threads load the 32 V keys in 4 passes of 4 keys each.
+    EXPECT_THAT(code, HasSubstr("for (int r = 0; r < 4; ++r) {\n"
+                                "      int c_sl = r * 8 + k_cg;\n"));
+    EXPECT_THAT(code, HasSubstr("for (int g0 = 0; g0 < 4; ++g0) {\n"
+                                "        int g = g0 * 2 + v_sub;\n"
+                                "        int lk = g * 4 + v_k_sub;\n"));
+  }
+
+  std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+  GetFlashPrefillDispatches(m5_max, /*q_heads=*/32, /*kv_heads=*/4,
+                            /*tokens=*/1024, /*head_dim=*/128,
+                            "flash_prefill_sdpa_mpp",
+                            /*max_work_group_size=*/224, &dispatches);
+  EXPECT_TRUE(dispatches.empty());
+}
+
+// A GQA ratio of 2 at head dim 64 on an M5 Max keeps the 128-thread geometry
+// of 1 or 2 heads: 2 heads of 32 query rows each, so 64 query rows of 8 query
+// heads take 2 query tiles of 4 head groups. 4 SIMD groups load the 16 K
+// slices of a key in 4 passes, and the 128 threads load the 32 V keys in 4
+// passes of 8 keys each (2 blocks of 4 keys).
+TEST(SdpaTransposedKernelTest, Metal4MppPrefillHeadDim64GroupsTwoGqaHeads) {
+  const ::ml_drift::GpuInfo m5_max = AppleMetalGpuInfo(
+      "apple m5 max", ::ml_drift::MetalLanguageVersion::kMetal4_0);
+  std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+  std::string code;
+  GetFlashPrefillDispatches(m5_max, /*q_heads=*/8, /*kv_heads=*/4,
+                            /*tokens=*/64, /*head_dim=*/64,
+                            "flash_prefill_sdpa_mpp", /*max_work_group_size=*/0,
+                            &dispatches, &code);
+  ASSERT_EQ(dispatches.size(), 1u);
+  EXPECT_EQ(dispatches[0].work_group_size, ::ml_drift::int3(1, 128, 1));
+  EXPECT_EQ(dispatches[0].work_groups_count, ::ml_drift::int3(2, 4, 1));
+  EXPECT_THAT(code, HasSubstr("for (int r = 0; r < 4; ++r) {\n"
+                              "      int c_sl = r * 4 + k_cg;\n"));
+  EXPECT_THAT(code,
+              HasSubstr("for (int g0 = 0; g0 < 4; ++g0) {\n"
+                        "        int g = g0 * 1 + v_sub;\n"
+                        "        int lk = g * 8 + v_blk2 * 4 + v_k_sub;\n"));
+}
+
+// Without Metal 4 MPP (M4 Pro), the prefill kernel keeps 128-thread work
+// groups of 32 query rows: a GQA ratio of 2 gives 2 heads of 16 rows each, so
+// 64 query rows of 8 query heads take 4 query tiles of 4 head groups.
+TEST(SdpaTransposedKernelTest, WaveMatrixPrefillGroupsTwoGqaHeads) {
+  const ::ml_drift::GpuInfo m4_pro = AppleMetalGpuInfo(
+      "apple m4 pro", ::ml_drift::MetalLanguageVersion::kMetal3_0);
+  std::vector<::ml_drift::GPUOperation::DispatchInfo> dispatches;
+  GetFlashPrefillDispatches(m4_pro, /*q_heads=*/8, /*kv_heads=*/4,
+                            /*tokens=*/64, /*head_dim=*/128,
+                            "flash_prefill_sdpa", /*max_work_group_size=*/0,
+                            &dispatches);
+  ASSERT_EQ(dispatches.size(), 1u);
+  EXPECT_EQ(dispatches[0].work_group_size, ::ml_drift::int3(1, 128, 1));
+  EXPECT_EQ(dispatches[0].work_groups_count, ::ml_drift::int3(4, 4, 1));
 }
 
 // GQA head groups and key splits of the wave-SIMD flash decode. Kernel configs
