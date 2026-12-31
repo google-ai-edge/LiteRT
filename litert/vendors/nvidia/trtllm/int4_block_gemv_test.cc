@@ -8788,6 +8788,1339 @@ TEST(Int4BlockGemvTest, MoeLayerBlockDispatchSwitchesBitExact) {
   }
 }
 
+// --- The fused decode down projection (MoeDownFusedKernel) ------------------
+//
+// A decode launch with the decode optimizations on and at most 8 routed
+// experts a row adds a row's experts in one kernel, in FP32: for each routed
+// expert in the row's order, a chain of fused multiply-adds per block of 32
+// hidden dims (lane b % 32 of a warp continues its chain with block b), the
+// 32 lanes' sums added pairwise 16, 8, 4, 2 and 1 lanes apart, the result
+// times the pair's weight, and that added to the row's sum. The tests below
+// hold every launch that reaches the kernel to the bits of that order as the
+// host computes it. They state outputs alone, never a grid or a block size:
+// they hold as they are for any kernel that keeps the order.
+
+size_t RoundUpTo256(size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// Where the workspace of a decode launch (at most
+// kLiteRtNvidiaInt4BlockGemvMaxRows rows) holds the FP32 hidden rows
+// [rows * top_k, hidden_dim]: behind the routing's indices and weights and
+// the logits.
+size_t DecodeHiddenOffset(const LiteRtNvidiaMoeShape& shape) {
+  const size_t pairs = static_cast<size_t>(shape.rows) * shape.top_k;
+  return RoundUpTo256(pairs * sizeof(int32_t)) +
+         RoundUpTo256(pairs * sizeof(float)) +
+         RoundUpTo256(static_cast<size_t>(shape.rows) * shape.experts *
+                      sizeof(uint16_t));
+}
+
+// Where it holds the FP32 sums of the down projection, which a layer block's
+// epilogue reads [rows, model_dim]: behind the hidden rows.
+size_t DecodePartialOffset(const LiteRtNvidiaMoeShape& shape) {
+  const size_t pairs = static_cast<size_t>(shape.rows) * shape.top_k;
+  return DecodeHiddenOffset(shape) +
+         RoundUpTo256(pairs * shape.hidden_dim * sizeof(float));
+}
+
+template <typename T>
+std::vector<T> ReadDevice(const void* device, size_t count) {
+  std::vector<T> host(count);
+  if (count != 0) {
+    EXPECT_EQ(cudaMemcpy(host.data(), device, count * sizeof(T),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  }
+  return host;
+}
+
+// `count` values from byte `offset` of a workspace read back to the host.
+template <typename T>
+std::vector<T> ValuesAt(const std::vector<uint8_t>& bytes, size_t offset,
+                        size_t count) {
+  std::vector<T> values(count);
+  if (offset + count * sizeof(T) > bytes.size()) {
+    ADD_FAILURE() << count << " values at " << offset << " of " << bytes.size()
+                  << " bytes";
+    return values;
+  }
+  std::memcpy(values.data(), bytes.data() + offset, count * sizeof(T));
+  return values;
+}
+
+// The pieces of a down projection on the host, [model_dim * experts] rows of
+// hidden_dim columns in the order the arena then claims. A piece the arena
+// does not hold is empty.
+struct HostDownPieces {
+  std::vector<uint8_t> int4;       // [rows, hidden_dim / 2]
+  std::vector<uint8_t> int2;       // [rows, hidden_dim / 4]
+  std::vector<uint8_t> fractions;  // [rows, hidden_dim / 32]
+  std::vector<uint16_t> maxima;    // FP16 [rows]
+  std::vector<uint16_t> halves;    // FP16 [rows, hidden_dim / 32]
+};
+
+HostDownPieces ReadDownPieces(const void* int4, const void* int2,
+                              const void* fractions, const void* maxima,
+                              const void* halves, size_t rows,
+                              size_t hidden_dim) {
+  HostDownPieces pieces;
+  const size_t blocks = hidden_dim / 32;
+  if (int4 != nullptr) {
+    pieces.int4 = ReadDevice<uint8_t>(int4, rows * hidden_dim / 2);
+  }
+  if (int2 != nullptr) {
+    pieces.int2 = ReadDevice<uint8_t>(int2, rows * hidden_dim / 4);
+  }
+  if (fractions != nullptr) {
+    pieces.fractions = ReadDevice<uint8_t>(fractions, rows * blocks);
+  }
+  if (maxima != nullptr) pieces.maxima = ReadDevice<uint16_t>(maxima, rows);
+  if (halves != nullptr) {
+    pieces.halves = ReadDevice<uint16_t>(halves, rows * blocks);
+  }
+  return pieces;
+}
+
+// How an arena reads the pieces (LiteRtNvidiaMoeArena's fields).
+struct HostDownCodes {
+  int weight_bits;  // 4 or 2
+  int centered;
+  int compact_scales;
+  int expert_major;
+};
+
+// The sums [rows, model_dim] of the fused down projection over the hidden
+// rows the device computed, in the kernel's FP32 order. Every operand is a
+// float and every product that an addition follows is a fused multiply-add
+// of the kernel's or is rounded on its own (the kernel's crosses shared
+// memory; the host's a volatile), so the host's bits are the device's.
+std::vector<float> HostFusedDown(const LiteRtNvidiaMoeShape& shape,
+                                 const HostDownPieces& down,
+                                 const HostDownCodes& codes,
+                                 const std::vector<float>& hidden,
+                                 const std::vector<int32_t>& indices,
+                                 const std::vector<float>& weights,
+                                 const std::vector<float>& expert_scale) {
+  const size_t hidden_dim = static_cast<size_t>(shape.hidden_dim);
+  const size_t model_dim = static_cast<size_t>(shape.model_dim);
+  const size_t blocks = hidden_dim / 32;
+  const bool int2 = codes.weight_bits == 2;
+  const std::vector<uint8_t>& packed = int2 ? down.int2 : down.int4;
+  const size_t row_bytes = hidden_dim / (int2 ? 4 : 2);
+  std::vector<float> sums(static_cast<size_t>(shape.rows) * model_dim, 0.0f);
+  for (int r = 0; r < shape.rows; ++r) {
+    for (size_t o = 0; o < model_dim; ++o) {
+      float m = 0.0f;
+      for (int j = 0; j < shape.top_k; ++j) {
+        const size_t pair = static_cast<size_t>(r) * shape.top_k + j;
+        const int32_t expert = indices[pair];
+        if (expert < 0 || expert >= shape.experts) {
+          m = m + 0.0f;
+          continue;
+        }
+        const size_t row = codes.expert_major != 0
+                               ? static_cast<size_t>(expert) * model_dim + o
+                               : o * shape.experts + expert;
+        const uint8_t* row_codes = packed.data() + row * row_bytes;
+        float lanes[32];
+        for (float& lane : lanes) lane = 0.0f;
+        for (size_t b = 0; b < blocks; ++b) {
+          float scale = 0.0f;
+          if (codes.compact_scales != 0) {
+            volatile float unit =
+                HalfBitsToFloat(down.maxima[row]) * (1.0f / 255.0f);
+            scale = unit * static_cast<float>(down.fractions[row * blocks + b]);
+          } else {
+            scale = HalfBitsToFloat(down.halves[row * blocks + b]);
+          }
+          // INT2: a weight is fmaf(q, mul, add) (CrumbMul, CrumbAdd).
+          const float mul = codes.centered != 0 ? scale + scale : scale;
+          const float add =
+              codes.centered != 0 && scale != 0.0f ? scale : -0.0f;
+          float acc = lanes[b % 32];
+          for (size_t c = b * 32; c < (b + 1) * 32; ++c) {
+            const float x = hidden[pair * hidden_dim + c];
+            float weight = 0.0f;
+            if (int2) {
+              const int crumb = (row_codes[c / 4] >> (2 * (c % 4))) & 0x3;
+              weight = std::fma(static_cast<float>((crumb ^ 2) - 2), mul, add);
+            } else {
+              const int nibble = (row_codes[c / 2] >> (4 * (c % 2))) & 0xf;
+              weight = static_cast<float>((nibble ^ 8) - 8) * scale;
+            }
+            acc = std::fma(x, weight, acc);
+          }
+          lanes[b % 32] = acc;
+        }
+        for (int offset = 16; offset > 0; offset /= 2) {
+          for (int lane = 0; lane < offset; ++lane) {
+            lanes[lane] = lanes[lane] + lanes[lane + offset];
+          }
+        }
+        const float pair_weight = weights[pair] * expert_scale[expert];
+        volatile float product = pair_weight * lanes[0];
+        m = m + product;
+      }
+      sums[static_cast<size_t>(r) * model_dim + o] = m;
+    }
+  }
+  return sums;
+}
+
+// A launch's BF16 words are the host's sums rounded to BF16, every one of
+// them written.
+void ExpectOutputIsHostSums(const std::vector<uint16_t>& got,
+                            const std::vector<float>& want) {
+  ASSERT_FALSE(got.empty());
+  ASSERT_EQ(got.size(), want.size());
+  size_t unwritten = 0;
+  size_t nonzero = 0;
+  size_t mismatches = 0;
+  size_t first = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    unwritten += std::isfinite(Bf16BitsToFloat(got[i])) ? 0 : 1;
+    nonzero += (got[i] & 0x7fffu) != 0 ? 1 : 0;
+    if (got[i] != FloatToBf16Bits(want[i]) && mismatches++ == 0) first = i;
+  }
+  EXPECT_EQ(unwritten, 0u) << "of " << got.size();
+  EXPECT_GT(nonzero, 0u);
+  EXPECT_EQ(mismatches, 0u)
+      << "output words of " << got.size() << ", first at " << first << ": "
+      << got[first] << " for the host's " << FloatToBf16Bits(want[first]);
+}
+
+// The FP32 sums a launch left are the host's, bit for bit.
+void ExpectSumsAreHostSums(const std::vector<float>& got,
+                           const std::vector<float>& want) {
+  ASSERT_FALSE(got.empty());
+  ASSERT_EQ(got.size(), want.size());
+  size_t nonzero = 0;
+  size_t mismatches = 0;
+  size_t first = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    uint32_t got_bits = 0;
+    uint32_t want_bits = 0;
+    std::memcpy(&got_bits, &got[i], sizeof(got_bits));
+    std::memcpy(&want_bits, &want[i], sizeof(want_bits));
+    nonzero += (got_bits & 0x7fffffffu) != 0 ? 1 : 0;
+    if (got_bits != want_bits && mismatches++ == 0) first = i;
+  }
+  EXPECT_GT(nonzero, 0u);
+  EXPECT_EQ(mismatches, 0u)
+      << "sums of " << got.size() << ", first at " << first << ": "
+      << got[first] << " for the host's " << want[first];
+}
+
+// A decode launch whose down projection is the fused kernel's.
+struct MoeDownCase {
+  int rows;
+  int top_k;
+  int experts;
+  int model_dim;
+  int hidden_dim;
+  int kind;          // DualExperts::Arena's
+  int expert_major;  // LiteRtNvidiaMoeArena's
+  int routing;       // DualInputs::Launch's (the captured launches)
+};
+
+// Hidden dims of 8, 16, 22, 32 and 64 blocks (half a warp's lanes and fewer,
+// more, a block a lane, and two blocks a lane), every top_k from 1 to 8, the
+// four kinds of experts, one row and three, both row orders, with pairs of no
+// expert; then the two widths the kernel decodes at.
+std::vector<MoeDownCase> MoeDownFusedCases() {
+  std::vector<MoeDownCase> cases;
+  const int hidden_dims[] = {256, 512, 704, 1024, 2048};
+  const int top_ks[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  for (int h = 0; h < 5; ++h) {
+    for (int t = 0; t < 8; ++t) {
+      for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+        cases.push_back({(t + kind) % 2 == 0 ? 1 : 3, top_ks[t],
+                         /*experts=*/12, /*model_dim=*/256, hidden_dims[h],
+                         kind, (h + t + kind / 2) % 2 == 0 ? 1 : 0,
+                         (h + t + kind) % 3});
+      }
+    }
+  }
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    cases.push_back({1, 8, 16, 2048, 512, kind, 1, kind % 3});
+  }
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    cases.push_back({1, 8, 16, 2816, 704, kind, 1, (kind + 1) % 3});
+  }
+  return cases;
+}
+
+// The experts of the cases' dims, built anew where the dims change, and the
+// host's copy of their down projection.
+struct MoeDownExperts {
+  std::unique_ptr<DualExperts> experts;
+  HostDownPieces down;
+  int count = 0;
+  int model_dim = 0;
+  int hidden_dim = 0;
+
+  void Take(const MoeDownCase& c, uint64_t seed) {
+    if (experts != nullptr && count == c.experts && model_dim == c.model_dim &&
+        hidden_dim == c.hidden_dim) {
+      return;
+    }
+    count = c.experts;
+    model_dim = c.model_dim;
+    hidden_dim = c.hidden_dim;
+    experts = std::make_unique<DualExperts>(count, model_dim, hidden_dim, seed);
+    const DualExperts::Projection& p = experts->down;
+    down = ReadDownPieces(p.int4.get(), p.int2.get(), p.fractions.get(),
+                          p.maxima.get(), p.halves.get(),
+                          static_cast<size_t>(model_dim) * count, hidden_dim);
+  }
+};
+
+// The fused launch's output is the host's FP32 order rounded to BF16, and the
+// launch without the decode optimizations (a kernel per pair and a combine)
+// gives the same words.
+void ExpectMoeDownFusedMatchesHostFp32(const std::vector<MoeDownCase>& cases) {
+  const RestoreMoeHiddenKernels restore;
+  MoeDownExperts experts;
+  uint64_t seed = 41000;
+  for (const MoeDownCase& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k
+                 << " experts=" << c.experts << " model_dim=" << c.model_dim
+                 << " hidden_dim=" << c.hidden_dim << " kind=" << c.kind
+                 << " expert_major=" << c.expert_major);
+    experts.Take(c, ++seed);
+    const LiteRtNvidiaMoeShape shape = {c.rows,           c.top_k,
+                                        c.experts,        c.model_dim,
+                                        c.hidden_dim,     /*gate=*/1,
+                                        /*unique_rows=*/0};
+    const DualInputs inputs(shape, /*rot_d=*/16, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        experts.experts->Arena(c.kind, c.expert_major);
+    LiteRtNvidiaSetMoeDecodeOptOverrideForTest(1);
+    const DualResult on = inputs.Run(shape, arena, /*routing=*/0,
+                                     /*renormalize=*/1, /*select_bf16_prob=*/0);
+    const size_t pairs = static_cast<size_t>(c.rows) * c.top_k;
+    const HostDownCodes codes = {arena.weight_bits, arena.centered,
+                                 arena.compact_scales, arena.expert_major};
+    const std::vector<float> want = HostFusedDown(
+        shape, experts.down, codes,
+        ValuesAt<float>(on.workspace, DecodeHiddenOffset(shape),
+                        pairs * c.hidden_dim),
+        inputs.indices, inputs.weights,
+        ReadDevice<float>(inputs.d_expert_scale.get(), c.experts));
+    ExpectOutputIsHostSums(on.output, want);
+    LiteRtNvidiaSetMoeDecodeOptOverrideForTest(0);
+    const DualResult off =
+        inputs.Run(shape, arena, /*routing=*/0,
+                   /*renormalize=*/1, /*select_bf16_prob=*/0);
+    ExpectSameOutputBits(off.output, on.output);
+  }
+}
+
+// A captured fused launch, replayed over inputs rewritten in place (the
+// routing, by indices or by logits, and the activations), gives the bits of an
+// eager launch over the same inputs: the outputs and every byte of the
+// workspace.
+void ExpectMoeDownFusedCapturedReplayBitExact(
+    const std::vector<MoeDownCase>& cases) {
+  const RestoreMoeHiddenKernels restore;
+  LiteRtNvidiaSetMoeDecodeOptOverrideForTest(1);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  MoeDownExperts experts;
+  uint64_t seed = 43000;
+  int index = 0;
+  for (const MoeDownCase& c : cases) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k
+                 << " experts=" << c.experts << " model_dim=" << c.model_dim
+                 << " hidden_dim=" << c.hidden_dim << " kind=" << c.kind
+                 << " expert_major=" << c.expert_major
+                 << " routing=" << c.routing);
+    experts.Take(c, ++seed);
+    const int renormalize = index % 2;
+    const int select_bf16_prob = (index / 2) % 2;
+    ++index;
+    const LiteRtNvidiaMoeShape shape = {c.rows,           c.top_k,
+                                        c.experts,        c.model_dim,
+                                        c.hidden_dim,     /*gate=*/1,
+                                        /*unique_rows=*/0};
+    DualInputs inputs(shape, /*rot_d=*/16, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        experts.experts->Arena(c.kind, c.expert_major);
+    // The graph's own workspace and output; the eager launches take the
+    // inputs'.
+    auto graph_workspace =
+        AllocateCuda(inputs.workspace_bytes + DualInputs::kGuard);
+    auto graph_output = AllocateCuda(inputs.OutputBytes());
+    ASSERT_TRUE(graph_workspace && graph_output);
+    // A launch before the capture: the captured one finds what a first launch
+    // asks the device for.
+    inputs.Run(shape, arena, c.routing, renormalize, select_bf16_prob);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t launched =
+        inputs.Launch(shape, arena, c.routing, renormalize, select_bf16_prob,
+                      graph_workspace.get(), graph_output.get(), stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(launched, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    cudaGraphExec_t exec = nullptr;
+    ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+    std::vector<uint16_t> previous;
+    for (int replay = 0; replay < 3; ++replay) {
+      SCOPED_TRACE(::testing::Message() << "replay=" << replay);
+      // The second replay of a routing by indices changes the routing alone
+      // (new experts and weights); logits may choose the experts they chose
+      // before, so their replays change the activations too.
+      inputs.Rewrite(++seed, /*activations=*/replay != 1 || c.routing != 0,
+                     /*routing=*/true);
+      const DualResult eager =
+          inputs.Run(shape, arena, c.routing, renormalize, select_bf16_prob);
+      DualResult replayed;
+      inputs.Prepare(graph_workspace.get(), graph_output.get());
+      ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      inputs.Read(graph_workspace.get(), graph_output.get(), &replayed);
+      ExpectSameDualResult(replayed, eager);
+      // The graph read what was rewritten.
+      EXPECT_TRUE(replayed.output != previous);
+      previous = replayed.output;
+    }
+    EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(Int4BlockGemvTest, MoeDownFusedMatchesHostFp32BitForBit) {
+  const std::vector<MoeDownCase> cases = MoeDownFusedCases();
+  // What the cases cover.
+  int covered_top_k[9] = {};
+  int covered_blocks[65] = {};
+  int covered_kind_rows[DualExperts::kKinds][2] = {};
+  int covered_kind_order[DualExperts::kKinds][2] = {};
+  for (const MoeDownCase& c : cases) {
+    ASSERT_GE(c.top_k, 1);
+    ASSERT_LE(c.top_k, 8);
+    ASSERT_LE(c.hidden_dim, 2048);
+    ++covered_top_k[c.top_k];
+    ++covered_blocks[c.hidden_dim / 32];
+    ++covered_kind_rows[c.kind][c.rows > 1 ? 1 : 0];
+    ++covered_kind_order[c.kind][c.expert_major != 0 ? 1 : 0];
+  }
+  for (const int top_k : {1, 2, 3, 4, 5, 6, 7, 8}) {
+    EXPECT_GT(covered_top_k[top_k], 0) << "top_k=" << top_k;
+  }
+  for (const int blocks : {8, 16, 22, 32, 64}) {
+    EXPECT_GT(covered_blocks[blocks], 0) << "blocks=" << blocks;
+  }
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_GT(covered_kind_rows[kind][i], 0) << "kind=" << kind;
+      EXPECT_GT(covered_kind_order[kind][i], 0) << "kind=" << kind;
+    }
+  }
+  ExpectMoeDownFusedMatchesHostFp32(cases);
+}
+
+TEST(Int4BlockGemvTest, MoeDownFusedCapturedReplayBitExact) {
+  const std::vector<MoeDownCase> cases = MoeDownFusedCases();
+  int covered_kind_routing[DualExperts::kKinds][3] = {};
+  for (const MoeDownCase& c : cases) {
+    ASSERT_GE(c.routing, 0);
+    ASSERT_LT(c.routing, 3);
+    ++covered_kind_routing[c.kind][c.routing];
+  }
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    for (int routing = 0; routing < 3; ++routing) {
+      EXPECT_GT(covered_kind_routing[kind][routing], 0)
+          << "kind=" << kind << " routing=" << routing;
+    }
+  }
+  ExpectMoeDownFusedCapturedReplayBitExact(cases);
+}
+
+// A layer block's launch leaves the fused down projection's sums in FP32 for
+// its epilogue: they are the host's, bit for bit, over the routing and the
+// hidden rows the launch left in its workspace. One row, and a verify step's
+// rows as slot rows (which no launch groups by expert), hidden dims of 8, 16
+// and 22 blocks, odd and even top_k, compact and FP16 scales, both row
+// orders.
+void ExpectMoeDownFusedBlockPartialMatchesHostFp32() {
+  constexpr int kExperts = 16;
+  constexpr int kModelDim = 256;
+  constexpr int kDenseHidden = 64;
+  constexpr float kRouterMul = 0.7f;
+  constexpr float kEps = 1e-6f;
+  const ScopedMoeDecodeOptOverride opt_guard(1);
+  const ScopedBlockStreams streams;
+  uint64_t seed = 45000;
+  for (const int hidden_dim : {256, 512, 704}) {
+    const BlockTestArena fixture(kExperts, kModelDim, hidden_dim, kDenseHidden,
+                                 ++seed, /*with_halves=*/true);
+    const LiteRtNvidiaMoeBlockParams params = fixture.Params(streams);
+    const BlockTestArena::Projection& p = fixture.down;
+    const HostDownPieces down = ReadDownPieces(
+        p.int4.get(), /*int2=*/nullptr, p.fractions.get(), p.maxima.get(),
+        p.halves.get(), static_cast<size_t>(kModelDim) * kExperts, hidden_dim);
+    const std::vector<float> expert_scale =
+        ReadDevice<float>(fixture.per_expert_scale.get(), kExperts);
+    for (const int top_k : {1, 3, 4, 5, 8}) {
+      for (const int compact_scales : {1, 0}) {
+        for (const int expert_major : {1, 0}) {
+          for (const int rows : {1, 3}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "hidden_dim=" << hidden_dim << " top_k=" << top_k
+                         << " compact=" << compact_scales << " expert_major="
+                         << expert_major << " rows=" << rows);
+            const LiteRtNvidiaMoeShape shape = {
+                rows,       top_k,      kExperts,         kModelDim,
+                hidden_dim, /*gate=*/1, /*unique_rows=*/0};
+            const LiteRtNvidiaMoeArena arena = fixture.DeviceArena(
+                expert_major, /*group_rows=*/0, compact_scales);
+            const size_t ws_bytes =
+                LiteRtNvidiaMoeBlockWorkspaceBytes(&shape, kDenseHidden, 1);
+            ASSERT_GT(ws_bytes, 0u);
+            auto d_ws = AllocateCuda(ws_bytes);
+            auto d_out =
+                AllocateCuda(static_cast<size_t>(rows) * kModelDim * 2);
+            auto d_act =
+                UploadVector(MakeBlockActivation(rows, kModelDim, ++seed));
+            ASSERT_TRUE(d_ws && d_out && d_act);
+            // No launch's bytes: what a launch did not write shows. The
+            // launch's streams do not wait for the default stream, which the
+            // uploads took.
+            ASSERT_EQ(cudaMemsetAsync(d_ws.get(), 0xff, ws_bytes,
+                                      streams.main_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto* scale =
+                static_cast<const float*>(fixture.per_expert_scale.get());
+            const auto* router_norm =
+                static_cast<const float*>(fixture.router_norm.get());
+            const auto* expert_norm =
+                static_cast<const float*>(fixture.expert_norm.get());
+            ASSERT_EQ(rows > 1 ? LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
+                                     &shape, &arena, d_act.get(), scale,
+                                     router_norm, kRouterMul, expert_norm, kEps,
+                                     /*renormalize=*/1, &params, d_ws.get(),
+                                     d_out.get(), streams.main_stream)
+                               : LiteRtNvidiaLaunchMoeLayerBlock(
+                                     &shape, &arena, d_act.get(), scale,
+                                     router_norm, kRouterMul, expert_norm, kEps,
+                                     /*renormalize=*/1, &params, d_ws.get(),
+                                     d_out.get(), streams.main_stream),
+                      cudaSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(streams.main_stream), cudaSuccess);
+            const std::vector<uint8_t> workspace =
+                ReadDevice<uint8_t>(d_ws.get(), ws_bytes);
+            // The routing the launch chose sits at the front of its
+            // workspace.
+            const size_t pairs = static_cast<size_t>(rows) * top_k;
+            const std::vector<int32_t> indices =
+                ValuesAt<int32_t>(workspace, 0, pairs);
+            const std::vector<float> weights = ValuesAt<float>(
+                workspace, RoundUpTo256(pairs * sizeof(int32_t)), pairs);
+            for (const int32_t expert : indices) {
+              ASSERT_GE(expert, 0);
+              ASSERT_LT(expert, kExperts);
+            }
+            const HostDownCodes codes = {/*weight_bits=*/4, /*centered=*/0,
+                                         compact_scales, expert_major};
+            const std::vector<float> want = HostFusedDown(
+                shape, down, codes,
+                ValuesAt<float>(workspace, DecodeHiddenOffset(shape),
+                                pairs * hidden_dim),
+                indices, weights, expert_scale);
+            ExpectSumsAreHostSums(
+                ValuesAt<float>(workspace, DecodePartialOffset(shape),
+                                static_cast<size_t>(rows) * kModelDim),
+                want);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(Int4BlockGemvTest, MoeDownFusedBlockPartialMatchesHostFp32BitForBit) {
+  ExpectMoeDownFusedBlockPartialMatchesHostFp32();
+}
+
+// A layer block over a stage of 16 hidden blocks, top_k 3 and 8, gives the
+// device launch's bits (MoeBlockStagedSmallShapeWaves' launches at this
+// shape): one row and three, a stage of the row's experts and one of every
+// expert, the decode optimizations on (the fused down projection, a wave of
+// rows at a time) and off.
+void ExpectMoeDownFusedBlockStagedMatchesDevice() {
+  constexpr int kExperts = 16;
+  constexpr int kModelDim = 256;
+  constexpr int kHiddenDim = 512;
+  constexpr int kDenseHidden = 64;
+  constexpr int kMaxRows = 3;
+  constexpr float kRouterMul = 0.7f;
+  constexpr float kEps = 1e-6f;
+
+  const BlockTestArena fixture(kExperts, kModelDim, kHiddenDim, kDenseHidden,
+                               9301, /*with_halves=*/true);
+  const ScopedBlockStreams streams;
+  const LiteRtNvidiaMoeBlockParams params = fixture.Params(streams);
+  const auto* scale = static_cast<const float*>(fixture.per_expert_scale.get());
+  const auto* router_norm =
+      static_cast<const float*>(fixture.router_norm.get());
+  const auto* expert_norm =
+      static_cast<const float*>(fixture.expert_norm.get());
+
+  const LiteRtNvidiaMoeShape max_shape = {
+      kMaxRows, /*top_k=*/8, kExperts, kModelDim, kHiddenDim, 1, 0};
+  const LiteRtNvidiaMoeArena sample_halves =
+      fixture.DeviceArena(1, 0, /*compact_scales=*/0);
+  const LiteRtNvidiaMoeArena sample_compact =
+      fixture.DeviceArena(1, 1, /*compact_scales=*/1);
+  const size_t max_stage_bytes = std::max(
+      LiteRtNvidiaMoeStageBytes(&max_shape, &sample_halves, kExperts),
+      LiteRtNvidiaMoeStageBytes(&max_shape, &sample_compact, kExperts));
+  ASSERT_GT(max_stage_bytes, 0u);
+  ReusableStage stage(max_stage_bytes);
+  ASSERT_TRUE(stage.buffer);
+
+  auto d_ws = AllocateCuda(
+      LiteRtNvidiaMoeBlockWorkspaceBytes(&max_shape, kDenseHidden, 1));
+  auto d_out = AllocateCuda(static_cast<size_t>(kMaxRows) * kModelDim * 2);
+  ASSERT_TRUE(d_ws && d_out);
+
+  CudaAllocation d_acts[3];
+  for (int a = 0; a < 3; ++a) {
+    d_acts[a] =
+        UploadVector(MakeBlockActivation(kMaxRows, kModelDim, 9400 + a));
+    ASSERT_TRUE(d_acts[a]);
+  }
+  // The launches' streams do not wait for the default stream, which the
+  // uploads took.
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  int covered_waves = 0;
+  int covered_one_wave = 0;
+  for (const int rows : {1, 3}) {
+    for (const int top_k : {3, 8}) {
+      const LiteRtNvidiaMoeShape shape = {
+          rows, top_k, kExperts, kModelDim, kHiddenDim, 1, 0};
+      const size_t out_bytes =
+          static_cast<size_t>(rows) * kModelDim * sizeof(uint16_t);
+      for (const int decode_opt : {0, 1}) {
+        const ScopedMoeDecodeOptOverride opt_guard(decode_opt);
+        for (const int compact_scales : {1, 0}) {
+          for (const int expert_major : {1, 0}) {
+            for (const int group_rows : {1, 0}) {
+              if (compact_scales == 0 && group_rows == 1) continue;
+              for (const int slot_rows : {0, 1}) {
+                if (slot_rows == 1 && group_rows == 0) continue;
+                const LiteRtNvidiaMoeArena device_arena = fixture.DeviceArena(
+                    expert_major, group_rows, compact_scales);
+                const LiteRtNvidiaMoeArena host_arena =
+                    fixture.Remap(device_arena);
+                std::vector<uint16_t> want[3];
+                for (int a = 0; a < 3; ++a) {
+                  ASSERT_EQ(cudaMemsetAsync(d_out.get(), 0, out_bytes,
+                                            streams.main_stream),
+                            cudaSuccess);
+                  ASSERT_EQ(
+                      slot_rows != 0
+                          ? LiteRtNvidiaLaunchMoeLayerBlockSlotRows(
+                                &shape, &device_arena, d_acts[a].get(), scale,
+                                router_norm, kRouterMul, expert_norm, kEps,
+                                /*renormalize=*/1, &params, d_ws.get(),
+                                d_out.get(), streams.main_stream)
+                          : LiteRtNvidiaLaunchMoeLayerBlock(
+                                &shape, &device_arena, d_acts[a].get(), scale,
+                                router_norm, kRouterMul, expert_norm, kEps,
+                                /*renormalize=*/1, &params, d_ws.get(),
+                                d_out.get(), streams.main_stream),
+                      cudaSuccess);
+                  ASSERT_EQ(cudaStreamSynchronize(streams.main_stream),
+                            cudaSuccess);
+                  want[a] = ReadDevice<uint16_t>(
+                      d_out.get(), static_cast<size_t>(rows) * kModelDim);
+                }
+                ASSERT_NE(want[0], want[1]);
+                ASSERT_NE(want[1], want[2]);
+                for (const int32_t slots : {top_k, kExperts}) {
+                  const int32_t waves = LiteRtNvidiaMoeBlockStageWaves(
+                      &shape, &host_arena, slots, slot_rows);
+                  ASSERT_GT(waves, 0);
+                  if (waves > 1) {
+                    ++covered_waves;
+                  } else {
+                    ++covered_one_wave;
+                  }
+                  const size_t stage_bytes =
+                      LiteRtNvidiaMoeStageBytes(&shape, &host_arena, slots);
+                  for (const int32_t sticky : {1, 0}) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << "rows=" << rows << " top_k=" << top_k
+                                 << " decode_opt=" << decode_opt
+                                 << " compact=" << compact_scales
+                                 << " expert_major=" << expert_major
+                                 << " group_rows=" << group_rows
+                                 << " slot_rows=" << slot_rows
+                                 << " slots=" << slots << " sticky=" << sticky);
+                    stage.Reset(stage_bytes, slots, sticky);
+                    // The stage is clear before a launch's stream reads it.
+                    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                    ASSERT_TRUE(LiteRtNvidiaMoeBlockStagedSupports(
+                        &shape, &host_arena, &stage.stage));
+                    for (int a = 0; a < 3; ++a) {
+                      ASSERT_EQ(cudaMemsetAsync(d_out.get(), 0, out_bytes,
+                                                streams.main_stream),
+                                cudaSuccess);
+                      ASSERT_EQ(
+                          LiteRtNvidiaLaunchMoeLayerBlockStaged(
+                              &shape, &host_arena, &stage.stage,
+                              d_acts[a].get(), scale, router_norm, kRouterMul,
+                              expert_norm, kEps,
+                              /*renormalize=*/1, &params, slot_rows, d_ws.get(),
+                              d_out.get(), streams.main_stream),
+                          cudaSuccess);
+                      ASSERT_EQ(cudaStreamSynchronize(streams.main_stream),
+                                cudaSuccess);
+                      const std::vector<uint16_t> got = ReadDevice<uint16_t>(
+                          d_out.get(), static_cast<size_t>(rows) * kModelDim);
+                      ASSERT_EQ(
+                          std::memcmp(got.data(), want[a].data(), out_bytes), 0)
+                          << "launch=" << a;
+                      stage.ExpectGuard();
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(covered_waves, 0);
+  EXPECT_GT(covered_one_wave, 0);
+}
+
+TEST(Int4BlockGemvTest, MoeDownFusedBlockStagedMatchesDevice) {
+  ExpectMoeDownFusedBlockStagedMatchesDevice();
+}
+
+// --- The kernel a shape's fused down projection takes -----------------------
+
+// The launch of the fused down projection of a decode row: a block of
+// `threads` per `tile_rows` output channels.
+struct MoeDownLaunch {
+  int tile_rows;
+  int threads;
+};
+
+// The launch of a shape, as the launches decide it: up to 16 input blocks,
+// two slots a warp and 4 output channels a block (MoeDownFusedSlotsKernel);
+// above, a slot a warp and 8 output channels a block (MoeDownFusedKernel).
+MoeDownLaunch MoeDownLaunchOf(int top_k, int hidden_dim) {
+  if (hidden_dim / 32 <= 16) return {4, (top_k + 1) / 2 * 32};
+  return {8, top_k * 32};
+}
+
+// --- What the fused decode down projection costs -----------------------------
+
+// The value at fraction `q` of the sorted values (linear between two).
+double Quantile(std::vector<double> values, double q) {
+  if (values.empty()) return 0.0;
+  std::sort(values.begin(), values.end());
+  const double at = q * static_cast<double>(values.size() - 1);
+  const size_t low = static_cast<size_t>(at);
+  const size_t high = std::min(low + 1, values.size() - 1);
+  return values[low] +
+         (values[high] - values[low]) * (at - static_cast<double>(low));
+}
+
+// The interquartile range of the values as a percentage of their median.
+double IqrPercent(const std::vector<double>& values) {
+  const double median = Quantile(values, 0.5);
+  if (median <= 0.0) return 0.0;
+  return 100.0 * (Quantile(values, 0.75) - Quantile(values, 0.25)) / median;
+}
+
+// The kernel node of a captured launch that no node waits for (the launch's
+// last kernel), or null unless there is exactly one.
+cudaGraphNode_t CapturedSinkKernel(cudaGraph_t graph) {
+  size_t count = 0;
+  if (cudaGraphGetNodes(graph, nullptr, &count) != cudaSuccess || count == 0) {
+    return nullptr;
+  }
+  std::vector<cudaGraphNode_t> nodes(count);
+  if (cudaGraphGetNodes(graph, nodes.data(), &count) != cudaSuccess) {
+    return nullptr;
+  }
+  cudaGraphNode_t sink = nullptr;
+  for (size_t i = 0; i < count; ++i) {
+    cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+    if (cudaGraphNodeGetType(nodes[i], &type) != cudaSuccess) return nullptr;
+    if (type != cudaGraphNodeTypeKernel) continue;
+    size_t dependents = 0;
+#if CUDART_VERSION >= 13000
+    const cudaError_t status =
+        cudaGraphNodeGetDependentNodes(nodes[i], nullptr, nullptr, &dependents);
+#else
+    const cudaError_t status =
+        cudaGraphNodeGetDependentNodes(nodes[i], nullptr, &dependents);
+#endif
+    if (status != cudaSuccess) return nullptr;
+    if (dependents != 0) continue;
+    if (sink != nullptr) return nullptr;
+    sink = nodes[i];
+  }
+  return sink;
+}
+
+// A decode step's shape of experts whose down projection is far larger than
+// the L2, so that launches over routes that share no expert read it cold.
+struct MoeDownBenchCase {
+  const char* name;
+  int hidden_dim;
+  int model_dim;
+  int experts;
+  int weight_bits;  // 4, or 2 (compact scales)
+  int compact_scales;
+};
+
+// What the timed launches share: their stream, the events around them and a
+// buffer larger than the L2 to flush it with.
+struct MoeDownBenchClock {
+  static constexpr int kColdLaunches = 128;
+  static constexpr size_t kFlushBytes = size_t{256} * 1024 * 1024;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t start = nullptr;
+  cudaEvent_t stop = nullptr;
+  cudaEvent_t cold_starts[kColdLaunches] = {};
+  cudaEvent_t cold_stops[kColdLaunches] = {};
+  CudaAllocation flush;
+
+  MoeDownBenchClock() {
+    EXPECT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+              cudaSuccess);
+    EXPECT_EQ(cudaEventCreate(&start), cudaSuccess);
+    EXPECT_EQ(cudaEventCreate(&stop), cudaSuccess);
+    for (int i = 0; i < kColdLaunches; ++i) {
+      EXPECT_EQ(cudaEventCreate(&cold_starts[i]), cudaSuccess);
+      EXPECT_EQ(cudaEventCreate(&cold_stops[i]), cudaSuccess);
+    }
+    flush = AllocateCuda(kFlushBytes);
+    if (flush) {
+      EXPECT_EQ(cudaMemsetAsync(flush.get(), 0, kFlushBytes, stream),
+                cudaSuccess);
+      EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    }
+  }
+  ~MoeDownBenchClock() {
+    for (int i = 0; i < kColdLaunches; ++i) {
+      if (cold_stops[i] != nullptr) cudaEventDestroy(cold_stops[i]);
+      if (cold_starts[i] != nullptr) cudaEventDestroy(cold_starts[i]);
+    }
+    if (stop != nullptr) cudaEventDestroy(stop);
+    if (start != nullptr) cudaEventDestroy(start);
+    if (stream != nullptr) cudaStreamDestroy(stream);
+  }
+  MoeDownBenchClock(const MoeDownBenchClock&) = delete;
+  MoeDownBenchClock& operator=(const MoeDownBenchClock&) = delete;
+
+  // The microseconds between two events of the stream that have both run.
+  double Microseconds(cudaEvent_t from, cudaEvent_t to) const {
+    float ms = 0.0f;
+    EXPECT_EQ(cudaEventElapsedTime(&ms, from, to), cudaSuccess);
+    return static_cast<double>(ms) * 1000.0;
+  }
+};
+
+// The down projection's kernel alone, taken out of captured decode launches:
+// graphs of one node over routes 0, 2, ..., 14 (the cold launches take them
+// in turn, so that no one graph's own state decides an entry's time), and a
+// chain of nodes over every route, each after the one before it.
+struct MoeDownBenchGraphs {
+  static constexpr int kSingles = 8;
+  cudaGraph_t single[kSingles] = {};
+  cudaGraph_t chain = nullptr;
+  cudaGraphExec_t exec_single[kSingles] = {};
+  cudaGraphExec_t exec_chain = nullptr;
+  cudaKernelNodeParams node = {};  // the first route's grid and block
+  // The node alone gives the launch's output: otherwise whole launches are
+  // timed in its place.
+  bool standalone = false;
+  // The blocks of the node a multiprocessor holds at once.
+  int occupancy = 0;
+
+  MoeDownBenchGraphs() = default;
+  ~MoeDownBenchGraphs() {
+    if (exec_chain != nullptr) cudaGraphExecDestroy(exec_chain);
+    if (chain != nullptr) cudaGraphDestroy(chain);
+    for (int i = 0; i < kSingles; ++i) {
+      if (exec_single[i] != nullptr) cudaGraphExecDestroy(exec_single[i]);
+      if (single[i] != nullptr) cudaGraphDestroy(single[i]);
+    }
+  }
+  MoeDownBenchGraphs(const MoeDownBenchGraphs&) = delete;
+  MoeDownBenchGraphs& operator=(const MoeDownBenchGraphs&) = delete;
+};
+
+// The timings of an entry over the rounds, in microseconds a launch.
+struct MoeDownBenchSamples {
+  std::vector<double> cold;      // one down launch, its experts out of the L2
+  std::vector<double> graph;     // a replayed chain of down launches
+  std::vector<double> hot;       // one down launch again and again
+  std::vector<double> full_hot;  // the whole decode launch again and again
+};
+
+// Times the down projection of one decode row of 8 experts once per entry of
+// `names`, each entry with graphs of its own, the entries in alternating
+// order round by round, and prints a line per entry and one per entry against
+// the first: the entries are the same kernel, so those ratios are what the
+// timing cannot tell apart.
+void TimeMoeDownFusedCase(const MoeDownBenchCase& c,
+                          const std::vector<const char*>& names,
+                          const MoeDownBenchClock& clock) {
+  constexpr int kTopK = 8;
+  constexpr int kRounds = 9;
+  constexpr int kHotLaunches = 2048;
+  constexpr int kFullLaunches = 512;
+  const int routes = c.experts / kTopK;
+  const int chain_replays = std::max(4, kHotLaunches / routes);
+  const LiteRtNvidiaMoeShape shape = {/*rows=*/1,   kTopK,
+                                      c.experts,    c.model_dim,
+                                      c.hidden_dim, /*gate=*/1};
+  ASSERT_TRUE(LiteRtNvidiaMoeSupports(&shape));
+  ASSERT_GE(routes, 2 * MoeDownBenchGraphs::kSingles);
+  ASSERT_TRUE(clock.flush);
+  ASSERT_FALSE(names.empty());
+  const bool int2 = c.weight_bits == 2;
+  const size_t code_bytes = int2 ? 4 : 2;  // columns a byte
+  const size_t gate_rows = static_cast<size_t>(c.hidden_dim) * c.experts;
+  const size_t down_rows = static_cast<size_t>(c.model_dim) * c.experts;
+  const size_t gate_blocks = static_cast<size_t>(c.model_dim) / 32;
+  const size_t down_blocks = static_cast<size_t>(c.hidden_dim) / 32;
+  // What a launch reads of the down projection: 8 experts' codes and scales.
+  const size_t launch_bytes =
+      static_cast<size_t>(kTopK) * c.model_dim *
+      (c.hidden_dim / code_bytes +
+       (c.compact_scales != 0 ? down_blocks + 2 : down_blocks * 2));
+
+  const auto filled = [](size_t bytes, int value) {
+    auto device = AllocateCuda(bytes);
+    if (device) {
+      EXPECT_EQ(cudaMemset(device.get(), value, bytes), cudaSuccess);
+    }
+    return device;
+  };
+  const auto halves = [](size_t count, float value) {
+    return UploadVector(std::vector<uint16_t>(count, FloatToHalfBits(value)));
+  };
+  // The gate and up projections share their bytes; INT2 crumbs of every
+  // value.
+  const int code = int2 ? 0x1b : 0x5a;
+  const CudaAllocation d_gate =
+      filled(gate_rows * c.model_dim / code_bytes, code);
+  const CudaAllocation d_down =
+      filled(down_rows * c.hidden_dim / code_bytes, code);
+  const CudaAllocation d_gate_scales =
+      c.compact_scales != 0 ? filled(gate_rows * gate_blocks, 200)
+                            : halves(gate_rows * gate_blocks, 0.01f);
+  const CudaAllocation d_down_scales =
+      c.compact_scales != 0 ? filled(down_rows * down_blocks, 200)
+                            : halves(down_rows * down_blocks, 0.01f);
+  CudaAllocation d_gate_max;
+  CudaAllocation d_down_max;
+  if (c.compact_scales != 0) {
+    d_gate_max = halves(gate_rows, 0.01f);
+    d_down_max = halves(down_rows, 0.01f);
+  }
+  // Route r takes experts r, r + routes, ...: the routes share no expert and
+  // between them take every one.
+  std::vector<int32_t> indices(static_cast<size_t>(routes) * kTopK);
+  for (int r = 0; r < routes; ++r) {
+    for (int j = 0; j < kTopK; ++j) {
+      indices[static_cast<size_t>(r) * kTopK + j] = r + j * routes;
+    }
+  }
+  const CudaAllocation d_indices = UploadVector(indices);
+  const CudaAllocation d_weights =
+      UploadVector(std::vector<float>(kTopK, 0.125f));
+  const CudaAllocation d_expert_scale =
+      UploadVector(std::vector<float>(c.experts, 1.0f));
+  const CudaAllocation d_activation =
+      UploadVector(std::vector<uint16_t>(c.model_dim, FloatToBf16Bits(0.25f)));
+  const size_t workspace_bytes = LiteRtNvidiaMoeWorkspaceBytes(&shape);
+  ASSERT_GT(workspace_bytes, 0u);
+  const CudaAllocation d_workspace = AllocateCuda(workspace_bytes);
+  const size_t output_bytes =
+      static_cast<size_t>(c.model_dim) * sizeof(uint16_t);
+  const CudaAllocation d_output = AllocateCuda(output_bytes);
+  ASSERT_TRUE(d_gate && d_down && d_gate_scales && d_down_scales && d_indices &&
+              d_weights && d_expert_scale && d_activation && d_workspace &&
+              d_output);
+  if (c.compact_scales != 0) {
+    ASSERT_TRUE(d_gate_max && d_down_max);
+  }
+  // The fills and uploads took the default stream, which the launches' stream
+  // does not wait for.
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  LiteRtNvidiaMoeArena arena = {};
+  arena.gate = static_cast<const uint8_t*>(d_gate.get());
+  arena.up = static_cast<const uint8_t*>(d_gate.get());
+  arena.down = static_cast<const uint8_t*>(d_down.get());
+  arena.gate_scales = d_gate_scales.get();
+  arena.up_scales = d_gate_scales.get();
+  arena.down_scales = d_down_scales.get();
+  arena.gate_scale_max = d_gate_max.get();
+  arena.up_scale_max = d_gate_max.get();
+  arena.down_scale_max = d_down_max.get();
+  arena.compact_scales = c.compact_scales;
+  arena.expert_major = 1;
+  arena.weight_bits = c.weight_bits;
+
+  const cudaStream_t stream = clock.stream;
+  // The whole decode launch of a route: the hidden rows, then the down
+  // projection into the output.
+  const auto launch_full = [&](int route) {
+    return LiteRtNvidiaLaunchMoeInt4Block(
+        &shape, &arena, d_activation.get(),
+        static_cast<const int32_t*>(d_indices.get()) +
+            static_cast<size_t>(route) * kTopK,
+        static_cast<const float*>(d_weights.get()),
+        static_cast<const float*>(d_expert_scale.get()), d_workspace.get(),
+        d_output.get(), stream);
+  };
+
+  // The entries' graphs: the down kernel's node of every route's launch.
+  const MoeDownLaunch said = MoeDownLaunchOf(kTopK, c.hidden_dim);
+  std::vector<std::unique_ptr<MoeDownBenchGraphs>> graphs;
+  for (const char* name : names) {
+    graphs.push_back(std::make_unique<MoeDownBenchGraphs>());
+    MoeDownBenchGraphs& g = *graphs.back();
+    bool built = cudaGraphCreate(&g.chain, 0) == cudaSuccess;
+    for (int i = 0; i < MoeDownBenchGraphs::kSingles; ++i) {
+      built = built && cudaGraphCreate(&g.single[i], 0) == cudaSuccess;
+    }
+    cudaGraphNode_t previous = nullptr;
+    for (int r = 0; built && r < routes; ++r) {
+      cudaGraph_t captured = nullptr;
+      ASSERT_EQ(
+          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+          cudaSuccess);
+      const cudaError_t launched = launch_full(r);
+      ASSERT_EQ(cudaStreamEndCapture(stream, &captured), cudaSuccess);
+      ASSERT_EQ(launched, cudaSuccess);
+      ASSERT_NE(captured, nullptr);
+      // The nodes copy the kernel's arguments, which the captured graph
+      // holds until then.
+      const cudaGraphNode_t sink = CapturedSinkKernel(captured);
+      cudaKernelNodeParams node = {};
+      cudaGraphNode_t added = nullptr;
+      built = sink != nullptr &&
+              cudaGraphKernelNodeGetParams(sink, &node) == cudaSuccess &&
+              cudaGraphAddKernelNode(
+                  &added, g.chain, previous == nullptr ? nullptr : &previous,
+                  previous == nullptr ? 0 : 1, &node) == cudaSuccess;
+      previous = added;
+      if (built && r == 0) {
+        // The first route's launch, without its arguments.
+        g.node = node;
+        g.node.kernelParams = nullptr;
+        g.node.extra = nullptr;
+      }
+      if (built && r % 2 == 0 && r < 2 * MoeDownBenchGraphs::kSingles) {
+        built = cudaGraphAddKernelNode(&added, g.single[r / 2], nullptr, 0,
+                                       &node) == cudaSuccess;
+      }
+      EXPECT_EQ(cudaGraphDestroy(captured), cudaSuccess);
+    }
+    built =
+        built && cudaGraphInstantiate(&g.exec_chain, g.chain, 0) == cudaSuccess;
+    for (int i = 0; i < MoeDownBenchGraphs::kSingles; ++i) {
+      built = built && cudaGraphInstantiate(&g.exec_single[i], g.single[i],
+                                            0) == cudaSuccess;
+    }
+    if (built) {
+      EXPECT_EQ(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &g.occupancy, g.node.func,
+                    static_cast<int>(g.node.blockDim.x), g.node.sharedMemBytes),
+                cudaSuccess);
+    }
+    // The node alone, over the hidden rows a launch left, gives the launch's
+    // output, and is the launch of the shape.
+    ASSERT_EQ(launch_full(0), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    const std::vector<uint16_t> want =
+        ReadDevice<uint16_t>(d_output.get(), c.model_dim);
+    if (built) {
+      ASSERT_EQ(cudaMemsetAsync(d_output.get(), 0xff, output_bytes, stream),
+                cudaSuccess);
+      ASSERT_EQ(cudaGraphLaunch(g.exec_single[0], stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+      const std::vector<uint16_t> got =
+          ReadDevice<uint16_t>(d_output.get(), c.model_dim);
+      size_t unwritten = 0;
+      size_t nonzero = 0;
+      for (const uint16_t word : got) {
+        unwritten += std::isfinite(Bf16BitsToFloat(word)) ? 0 : 1;
+        nonzero += (word & 0x7fffu) != 0 ? 1 : 0;
+      }
+      const bool as_said =
+          g.node.gridDim.x ==
+              static_cast<unsigned int>((c.model_dim + said.tile_rows - 1) /
+                                        said.tile_rows) &&
+          g.node.gridDim.y == 1 && g.node.gridDim.z == 1 &&
+          g.node.blockDim.x == static_cast<unsigned int>(said.threads) &&
+          g.node.blockDim.y == 1 && g.node.blockDim.z == 1;
+      g.standalone = unwritten == 0 && nonzero > 0 && got == want && as_said;
+    }
+    if (!g.standalone) {
+      ADD_FAILURE() << c.name << " " << name
+                    << ": the down kernel's node alone is not the launch's "
+                       "down projection; whole launches are timed instead";
+    }
+  }
+
+  // One down launch of route 2 * single, and one of every route in turn.
+  const auto launch_down = [&](const MoeDownBenchGraphs& g, int single) {
+    return g.standalone ? cudaGraphLaunch(g.exec_single[single], stream)
+                        : launch_full(2 * single);
+  };
+  const auto launch_chain = [&](const MoeDownBenchGraphs& g) {
+    if (g.standalone) return cudaGraphLaunch(g.exec_chain, stream);
+    for (int r = 0; r < routes; ++r) {
+      const cudaError_t status = launch_full(r);
+      if (status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+  };
+
+  // Half a second of launches so the clocks are up.
+  {
+    const auto begin = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - begin <
+           std::chrono::milliseconds(500)) {
+      for (int i = 0; i < 4; ++i) {
+        ASSERT_EQ(launch_chain(*graphs[0]), cudaSuccess);
+      }
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    }
+  }
+
+  std::vector<MoeDownBenchSamples> samples(names.size());
+  const auto measure = [&](const MoeDownBenchGraphs& g,
+                           MoeDownBenchSamples* s) {
+    // Cold: the L2 flushed, then a decode launch of the route after the timed
+    // one, which brings back what a decode step has in the L2 (the hidden
+    // rows, the routing) and none of the timed route's experts.
+    for (int i = 0; i < MoeDownBenchClock::kColdLaunches; ++i) {
+      const int single = i % MoeDownBenchGraphs::kSingles;
+      ASSERT_EQ(LiteRtNvidiaLaunchL2Flush(
+                    clock.flush.get(), MoeDownBenchClock::kFlushBytes, stream),
+                cudaSuccess);
+      ASSERT_EQ(launch_full(2 * single + 1), cudaSuccess);
+      ASSERT_EQ(cudaEventRecord(clock.cold_starts[i], stream), cudaSuccess);
+      ASSERT_EQ(launch_down(g, single), cudaSuccess);
+      ASSERT_EQ(cudaEventRecord(clock.cold_stops[i], stream), cudaSuccess);
+      ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    }
+    double cold = 0.0;
+    for (int i = 0; i < MoeDownBenchClock::kColdLaunches; ++i) {
+      cold += clock.Microseconds(clock.cold_starts[i], clock.cold_stops[i]);
+    }
+    s->cold.push_back(cold / MoeDownBenchClock::kColdLaunches);
+    // A graph's replays: the routes in turn, back to back, each reading
+    // experts that the launches since its last turn pushed out of the L2.
+    ASSERT_EQ(launch_chain(g), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(clock.start, stream), cudaSuccess);
+    for (int i = 0; i < chain_replays; ++i) {
+      ASSERT_EQ(launch_chain(g), cudaSuccess);
+    }
+    ASSERT_EQ(cudaEventRecord(clock.stop, stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(clock.stop), cudaSuccess);
+    s->graph.push_back(clock.Microseconds(clock.start, clock.stop) /
+                       (static_cast<double>(chain_replays) * routes));
+    // Hot: the first route's experts stay in the L2.
+    for (int i = 0; i < 16; ++i) ASSERT_EQ(launch_down(g, 0), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(clock.start, stream), cudaSuccess);
+    for (int i = 0; i < kHotLaunches; ++i) {
+      ASSERT_EQ(launch_down(g, 0), cudaSuccess);
+    }
+    ASSERT_EQ(cudaEventRecord(clock.stop, stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(clock.stop), cudaSuccess);
+    s->hot.push_back(clock.Microseconds(clock.start, clock.stop) /
+                     kHotLaunches);
+    // The whole decode launch, hot.
+    for (int i = 0; i < 16; ++i) ASSERT_EQ(launch_full(0), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(clock.start, stream), cudaSuccess);
+    for (int i = 0; i < kFullLaunches; ++i) {
+      ASSERT_EQ(launch_full(0), cudaSuccess);
+    }
+    ASSERT_EQ(cudaEventRecord(clock.stop, stream), cudaSuccess);
+    ASSERT_EQ(cudaEventSynchronize(clock.stop), cudaSuccess);
+    s->full_hot.push_back(clock.Microseconds(clock.start, clock.stop) /
+                          kFullLaunches);
+  };
+  for (int round = 0; round < kRounds; ++round) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      const size_t v = round % 2 == 0 ? i : names.size() - 1 - i;
+      measure(*graphs[v], &samples[v]);
+      if (::testing::Test::HasFatalFailure()) return;
+    }
+  }
+
+  const auto gbps = [launch_bytes](double us) {
+    return us > 0.0 ? static_cast<double>(launch_bytes) / (us * 1e-6) / 1e9
+                    : 0.0;
+  };
+  for (size_t v = 0; v < names.size(); ++v) {
+    const MoeDownBenchGraphs& g = *graphs[v];
+    const MoeDownBenchSamples& s = samples[v];
+    const double cold = Quantile(s.cold, 0.5);
+    const double graph = Quantile(s.graph, 0.5);
+    const double hot = Quantile(s.hot, 0.5);
+    std::printf(
+        "MOE_DOWN_BENCH case=%s variant=%s grid=%ux%u block=%u smem=%u occ=%d "
+        "bytes=%zu selfcheck=%s cold_us=%.2f cold_gbps=%.1f cold_iqr=%.1f%% "
+        "graph_us=%.2f graph_gbps=%.1f graph_iqr=%.1f%% hot_us=%.2f "
+        "hot_gbps=%.1f hot_iqr=%.1f%% full_hot_us=%.2f\n",
+        c.name, names[v], g.node.gridDim.x, g.node.gridDim.y, g.node.blockDim.x,
+        g.node.sharedMemBytes, g.occupancy, launch_bytes,
+        g.standalone ? "OK" : "FAILED", cold, gbps(cold), IqrPercent(s.cold),
+        graph, gbps(graph), IqrPercent(s.graph), hot, gbps(hot),
+        IqrPercent(s.hot), Quantile(s.full_hot, 0.5));
+  }
+  // An entry against the first, round by round: above 1, the entry is the
+  // faster.
+  const auto ratio = [](const std::vector<double>& first,
+                        const std::vector<double>& entry) {
+    std::vector<double> ratios;
+    for (size_t i = 0; i < first.size() && i < entry.size(); ++i) {
+      ratios.push_back(entry[i] > 0.0 ? first[i] / entry[i] : 0.0);
+    }
+    return Quantile(ratios, 0.5);
+  };
+  for (size_t v = 1; v < names.size(); ++v) {
+    std::printf(
+        "MOE_DOWN_PAIR  case=%s variant=%s vs=%s cold_x=%.4f graph_x=%.4f "
+        "hot_x=%.4f\n",
+        c.name, names[v], names[0], ratio(samples[0].cold, samples[v].cold),
+        ratio(samples[0].graph, samples[v].graph),
+        ratio(samples[0].hot, samples[v].hot));
+  }
+  std::fflush(stdout);
+}
+
+// Times the fused down projection alone (not a correctness test):
+// INT4_BLOCK_GEMV_TIMING=1 prints, per shape, the microseconds and GB/s of a
+// launch whose experts are out of the L2, of the launches of a replayed graph
+// and of a launch whose experts stay in the L2, as medians over the rounds
+// with their spread, and the blocks of the kernel a multiprocessor holds.
+// Every shape is timed twice over: the two entries' ratio is what the timing
+// cannot tell apart.
+TEST(Int4BlockGemvTest, TimesMoeDownFused) {
+  if (std::getenv("INT4_BLOCK_GEMV_TIMING") == nullptr) {
+    GTEST_SKIP() << "Set INT4_BLOCK_GEMV_TIMING=1.";
+  }
+  const RestoreMoeHiddenKernels restore;
+  LiteRtNvidiaSetMoeDecodeOptOverrideForTest(1);
+  int device = 0;
+  ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+  cudaDeviceProp properties = {};
+  ASSERT_EQ(cudaGetDeviceProperties(&properties, device), cudaSuccess);
+  std::printf("MOE_DOWN_DEVICE name=\"%s\" multiprocessors=%d l2_bytes=%d\n",
+              properties.name, properties.multiProcessorCount,
+              properties.l2CacheSize);
+  // Down projections of 254 to 268 MB.
+  const MoeDownBenchCase cases[] = {
+      {"K512_N2048_int4_cs0", 512, 2048, 512, 4, 0},
+      {"K512_N2048_int4_cs1", 512, 2048, 512, 4, 1},
+      {"K512_N2048_int2", 512, 2048, 1024, 2, 1},
+      {"K704_N2816_int4_cs0", 704, 2816, 256, 4, 0},
+      {"K704_N2816_int4_cs1", 704, 2816, 256, 4, 1},
+  };
+  const std::vector<const char*> names = {"fused", "fused_ctl"};
+  const MoeDownBenchClock clock;
+  for (const MoeDownBenchCase& c : cases) {
+    TimeMoeDownFusedCase(c, names, clock);
+    if (HasFatalFailure()) break;
+  }
+}
+
+// --- The kernels the fused down projection launches --------------------------
+
+// A decode launch of every case ends in the launch of its shape, by the last
+// kernel's grid (one layer) and block, and the cases take the kernels the
+// launches hold for them, by the kernels' functions: for every kind of
+// experts one kernel up to 16 input blocks and another above. Bits cannot
+// tell these apart: both give the host's sums.
+TEST(Int4BlockGemvTest, MoeDownFusedLaunchesTheKernelOfItsShape) {
+  const RestoreMoeHiddenKernels restore;
+  LiteRtNvidiaSetMoeDecodeOptOverrideForTest(1);
+  cudaStream_t stream = nullptr;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  // The function of the last kernel per kind of experts and input blocks.
+  const void* kernels[DualExperts::kKinds][65] = {};
+  MoeDownExperts experts;
+  uint64_t seed = 46000;
+  for (const MoeDownCase& c : MoeDownFusedCases()) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << c.rows << " top_k=" << c.top_k
+                 << " model_dim=" << c.model_dim
+                 << " hidden_dim=" << c.hidden_dim << " kind=" << c.kind);
+    ASSERT_LE(c.hidden_dim, 2048);
+    experts.Take(c, ++seed);
+    const LiteRtNvidiaMoeShape shape = {c.rows,           c.top_k,
+                                        c.experts,        c.model_dim,
+                                        c.hidden_dim,     /*gate=*/1,
+                                        /*unique_rows=*/0};
+    const DualInputs inputs(shape, /*rot_d=*/16, ++seed);
+    const LiteRtNvidiaMoeArena arena =
+        experts.experts->Arena(c.kind, c.expert_major);
+    cudaGraph_t graph = nullptr;
+    ASSERT_EQ(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+              cudaSuccess);
+    const cudaError_t launched = inputs.Launch(
+        shape, arena, /*routing=*/0, /*renormalize=*/1, /*select_bf16_prob=*/0,
+        inputs.d_workspace.get(), inputs.d_output.get(), stream);
+    ASSERT_EQ(cudaStreamEndCapture(stream, &graph), cudaSuccess);
+    ASSERT_EQ(launched, cudaSuccess);
+    ASSERT_NE(graph, nullptr);
+    // The down projection is the launch's last kernel.
+    const cudaGraphNode_t sink = CapturedSinkKernel(graph);
+    ASSERT_NE(sink, nullptr);
+    cudaKernelNodeParams node = {};
+    ASSERT_EQ(cudaGraphKernelNodeGetParams(sink, &node), cudaSuccess);
+    const MoeDownLaunch said = MoeDownLaunchOf(c.top_k, c.hidden_dim);
+    EXPECT_EQ(node.blockDim.x, static_cast<unsigned int>(said.threads));
+    EXPECT_EQ(node.gridDim.x,
+              static_cast<unsigned int>((c.model_dim + said.tile_rows - 1) /
+                                        said.tile_rows));
+    EXPECT_EQ(node.gridDim.y, static_cast<unsigned int>(c.rows));
+    EXPECT_EQ(node.gridDim.z, 1u);
+    // One kernel per kind and hidden dim, whatever the rows and top_k.
+    const void*& kernel = kernels[c.kind][c.hidden_dim / 32];
+    if (kernel == nullptr) kernel = node.func;
+    EXPECT_EQ(node.func, kernel);
+    EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  }
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+  for (int kind = 0; kind < DualExperts::kKinds; ++kind) {
+    SCOPED_TRACE(::testing::Message() << "kind=" << kind);
+    const void* const* of_blocks = kernels[kind];
+    for (const int blocks : {8, 16, 22, 32, 64}) {
+      ASSERT_NE(of_blocks[blocks], nullptr) << "blocks=" << blocks;
+    }
+    EXPECT_EQ(of_blocks[8], of_blocks[16]);
+    EXPECT_NE(of_blocks[16], of_blocks[22]);
+    EXPECT_EQ(of_blocks[22], of_blocks[32]);
+    EXPECT_EQ(of_blocks[32], of_blocks[64]);
+  }
+}
+
 // --- Scale blocks of a multiple of 32 input dims and FP32 zero points --------
 //
 // LiteRtNvidiaLaunchBf16Int4WideBlockGemvRowsNormed against the host's

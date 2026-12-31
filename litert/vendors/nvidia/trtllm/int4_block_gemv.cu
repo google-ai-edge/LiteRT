@@ -2363,6 +2363,141 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// The routed slots a warp of MoeDownFusedSlotsKernel takes, and the output
+// channels a block of it.
+constexpr int kDownSlotsPerWarp = 2;
+constexpr int kDownSlotRows = 4;
+
+// The fused decode down projection of hidden dims of up to 16 input blocks,
+// with two routed slots a warp: a slot takes half a warp's lanes, a lane one
+// input block of the slot's expert, a CTA kDownSlotRows output channels. A
+// slot's sums are the lanes' added pairwise, the lanes of the upper half
+// first, as MoeDownFusedKernel's warp adds them: the first of that kernel's
+// five additions is missing, which there adds lanes without a block (+0.0f),
+// so only the sign of a zero sum can differ, and the row's sum, which starts
+// at +0.0f, takes either zero the same. The slots' sums are then added in
+// ascending order, as that kernel adds them. With an odd top_k the last
+// warp's upper half has no slot and reads no routing.
+//
+// The launches' grids have one layer, so blockIdx.z is 0: it is the mask of
+// no bits that ties the rows of a block's walk to each other
+// (AccumulateDownBlock). The kernel must not test it: a compiler that knows
+// it to be zero folds the tie away.
+template <bool kCompact, int kBits>
+__global__ void __launch_bounds__(4 * kWarpSize, 4)
+    MoeDownFusedSlotsKernel(const float* __restrict__ hidden,
+                            const int32_t* __restrict__ top_indices,
+                            const float* __restrict__ top_weights,
+                            const float* __restrict__ per_expert_scale,
+                            LiteRtNvidiaMoeArena arena,
+                            LiteRtNvidiaMoeShape shape,
+                            float* __restrict__ partial,
+                            __nv_bfloat16* __restrict__ output) {
+  constexpr int kRows = kDownSlotRows;
+  constexpr int kSlots = kDownSlotsPerWarp;
+  constexpr int kLanes = kWarpSize / kSlots;
+  __shared__ float slot_partial[8][kRows];
+  const int warp = threadIdx.x / kWarpSize;
+  const int lane = threadIdx.x % kWarpSize;
+  const int sub = lane % kLanes;
+  const int slot = warp * kSlots + lane / kLanes;
+  const int row = blockIdx.y;
+  const int o0 = blockIdx.x * kRows;
+  const int valid = min(kRows, shape.model_dim - o0);
+  const int blocks = shape.hidden_dim / kBlock;
+  const bool has_slot = slot < shape.top_k;
+  const int pair = row * shape.top_k + slot;
+  const int expert = has_slot ? top_indices[pair] : -1;
+  const bool routed = expert >= 0 && expert < shape.experts;
+  float acc[kRows];
+#pragma unroll
+  for (int i = 0; i < kRows; ++i) acc[i] = 0.0f;
+  if (routed && sub < blocks) {
+    AccumulateDownBlock<kRows, kCompact, kBits>(
+        ExpertTile(arena.down, arena.down_scales, arena.down_scale_max,
+                   arena.compact_scales, arena.expert_major, shape.experts,
+                   expert, o0, shape.model_dim, shape.hidden_dim, kRows, kBits),
+        hidden + static_cast<size_t>(pair) * shape.hidden_dim + sub * kBlock,
+        sub, arena.centered, /*no_bits=*/blockIdx.z, acc);
+  }
+#pragma unroll
+  for (int offset = kLanes / 2; offset > 0; offset /= 2) {
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      acc[i] += __shfl_down_sync(kFullWarpMask, acc[i], offset);
+    }
+  }
+  if (sub == 0 && has_slot) {
+    const float weight =
+        routed ? top_weights[pair] * per_expert_scale[expert] : 0.0f;
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      slot_partial[slot][i] = routed && i < valid ? weight * acc[i] : 0.0f;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < valid) {
+    const int i = threadIdx.x;
+    float m = 0.0f;
+    for (int j = 0; j < shape.top_k; ++j) {
+      m += slot_partial[j][i];
+    }
+    const size_t at = static_cast<size_t>(row) * shape.model_dim + o0 + i;
+    if (output != nullptr) {
+      output[at] = __float2bfloat16_rn(m);
+    } else {
+      partial[at] = m;
+    }
+  }
+}
+
+// The arguments of the fused down projection's kernels.
+struct MoeDownArguments {
+  const float* hidden;
+  const int32_t* top_indices;
+  const float* top_weights;
+  const float* per_expert_scale;
+  LiteRtNvidiaMoeArena arena;
+  LiteRtNvidiaMoeShape shape;
+  float* partial;
+  __nv_bfloat16* output;
+};
+
+// A launch of MoeDownFusedSlotsKernel over the rows of `a.shape`: a block per
+// kDownSlotRows output channels and row, a warp per two slots. These are the
+// only grids the kernel runs on, and they have one layer: the kernel takes
+// blockIdx.z for a zero that the compiler cannot fold.
+template <bool kCompact, int kBits>
+void LaunchMoeDownSlots(const MoeDownArguments& a, cudaStream_t stream) {
+  const dim3 grid((a.shape.model_dim + kDownSlotRows - 1) / kDownSlotRows,
+                  a.shape.rows);
+  const int warps = (a.shape.top_k >> 1) + (a.shape.top_k & 1);
+  MoeDownFusedSlotsKernel<kCompact, kBits>
+      <<<grid, warps * kWarpSize, 0, stream>>>(
+          a.hidden, a.top_indices, a.top_weights, a.per_expert_scale, a.arena,
+          a.shape, a.partial, a.output);
+}
+
+// The fused decode down projection of rows of at most 8 slots, on
+// MoeDownFusedSlotsKernel where a slot's input blocks fit half a warp's lanes
+// (hidden dims of up to 16 blocks). There the kernel was measured ahead of
+// MoeDownFusedKernel (RTX 4090, the launches of a replayed graph over experts
+// out of the L2: 1.27x to 1.38x). False, with nothing launched, for the
+// hidden dims of more input blocks, which MoeDownFusedKernel keeps: a kernel
+// of this walk with a slot a warp was ahead of it at 22 input blocks on an
+// RTX 4090 and behind it on an RTX 5090.
+bool TryLaunchMoeDownSlots(const MoeDownArguments& a, cudaStream_t stream) {
+  if (a.shape.hidden_dim / kBlock > kWarpSize / kDownSlotsPerWarp) return false;
+  if (a.arena.weight_bits == 2) {
+    LaunchMoeDownSlots<true, 2>(a, stream);
+  } else if (a.arena.compact_scales != 0) {
+    LaunchMoeDownSlots<true, 4>(a, stream);
+  } else {
+    LaunchMoeDownSlots<false, 4>(a, stream);
+  }
+  return true;
+}
+
 // Decode: grid (model_dim / kTileRows, rows * top_k). partial[pair][o] =
 // w_pair * (hidden[pair] . down_e[o]) for the pair's expert e, so every
 // routed expert's tiles run in parallel; MoeCombineKernel sums the pairs.
@@ -3359,21 +3494,26 @@ cudaError_t LaunchMoe(const LiteRtNvidiaMoeShape& shape,
         const int fused_threads = shape.top_k * kWarpSize;
         float* down_partial = block != nullptr ? partial : nullptr;
         __nv_bfloat16* down_output = block == nullptr ? output : nullptr;
-        if (arena.weight_bits == 2) {
-          MoeDownFusedKernel<true, 2>
-              <<<fused_down_grid, fused_threads, 0, stream>>>(
-                  hidden, top_indices, top_weights, per_expert_scale, arena,
-                  shape, down_partial, down_output);
-        } else if (arena.compact_scales != 0) {
-          MoeDownFusedKernel<true>
-              <<<fused_down_grid, fused_threads, 0, stream>>>(
-                  hidden, top_indices, top_weights, per_expert_scale, arena,
-                  shape, down_partial, down_output);
-        } else {
-          MoeDownFusedKernel<false>
-              <<<fused_down_grid, fused_threads, 0, stream>>>(
-                  hidden, top_indices, top_weights, per_expert_scale, arena,
-                  shape, down_partial, down_output);
+        if (!TryLaunchMoeDownSlots(
+                {hidden, top_indices, top_weights, per_expert_scale, arena,
+                 shape, down_partial, down_output},
+                stream)) {
+          if (arena.weight_bits == 2) {
+            MoeDownFusedKernel<true, 2>
+                <<<fused_down_grid, fused_threads, 0, stream>>>(
+                    hidden, top_indices, top_weights, per_expert_scale, arena,
+                    shape, down_partial, down_output);
+          } else if (arena.compact_scales != 0) {
+            MoeDownFusedKernel<true>
+                <<<fused_down_grid, fused_threads, 0, stream>>>(
+                    hidden, top_indices, top_weights, per_expert_scale, arena,
+                    shape, down_partial, down_output);
+          } else {
+            MoeDownFusedKernel<false>
+                <<<fused_down_grid, fused_threads, 0, stream>>>(
+                    hidden, top_indices, top_weights, per_expert_scale, arena,
+                    shape, down_partial, down_output);
+          }
         }
         down_fused_wrote_output = block == nullptr;
         block_pre_summed = block != nullptr;
@@ -5927,16 +6067,22 @@ cudaError_t LaunchMoeBlockStaged(
         const int fused_threads = shape.top_k * kWarpSize;
         float* wave_partial =
             partial + static_cast<size_t>(r0) * shape.model_dim;
-        if (arena.compact_scales != 0) {
-          MoeDownFusedKernel<true>
-              <<<fused_down_grid, fused_threads, 0, stream>>>(
-                  wave_hidden, wave_indices, wave_weights, slot_scale, view,
-                  wave_shape, wave_partial, /*output=*/nullptr);
-        } else {
-          MoeDownFusedKernel<false>
-              <<<fused_down_grid, fused_threads, 0, stream>>>(
-                  wave_hidden, wave_indices, wave_weights, slot_scale, view,
-                  wave_shape, wave_partial, /*output=*/nullptr);
+        // The stage's view: its codes and scales are the arena's.
+        if (!TryLaunchMoeDownSlots({wave_hidden, wave_indices, wave_weights,
+                                    slot_scale, view, wave_shape, wave_partial,
+                                    /*output=*/nullptr},
+                                   stream)) {
+          if (arena.compact_scales != 0) {
+            MoeDownFusedKernel<true>
+                <<<fused_down_grid, fused_threads, 0, stream>>>(
+                    wave_hidden, wave_indices, wave_weights, slot_scale, view,
+                    wave_shape, wave_partial, /*output=*/nullptr);
+          } else {
+            MoeDownFusedKernel<false>
+                <<<fused_down_grid, fused_threads, 0, stream>>>(
+                    wave_hidden, wave_indices, wave_weights, slot_scale, view,
+                    wave_shape, wave_partial, /*output=*/nullptr);
+          }
         }
         block_pre_summed = true;
       } else {
