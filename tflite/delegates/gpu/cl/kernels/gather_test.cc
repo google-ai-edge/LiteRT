@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+
 #include "tflite/delegates/gpu/cl/kernels/cl_test.h"
 #include "tflite/delegates/gpu/common/operations.h"
 #include "tflite/delegates/gpu/common/status.h"
@@ -61,6 +62,11 @@ TEST_F(OpenCLOperationTest, GatherChannels) {
 
 TEST_F(OpenCLOperationTest, GatherChannelsConst) {
   auto status = GatherChannelsTest(&exec_env_, true);
+  ASSERT_TRUE(status.ok()) << status.message();
+}
+
+TEST_F(OpenCLOperationTest, GatherEmbeddingLookup) {
+  auto status = GatherEmbeddingLookupTest(&exec_env_);
   ASSERT_TRUE(status.ok()) << status.message();
 }
 

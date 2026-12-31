@@ -237,5 +237,55 @@ absl::Status GatherChannelsTest(TestExecutionEnvironment* env,
   return absl::OkStatus();
 }
 
+absl::Status GatherEmbeddingLookupTest(TestExecutionEnvironment* env) {
+  // Constant parameters: embedding table of shape [v=5, c=3].
+  GatherAttributes attr;
+  attr.axis = Axis::BATCH;
+  attr.weights_as_attribute = true;
+  attr.weights.shape = HW(5, 3);
+  attr.weights.data = {
+      half(1.5f),  half(2.4f),  half(3.3f),   // v=0
+      half(4.2f),  half(5.1f),  half(6.0f),   // v=1
+      half(6.9f),  half(7.8f),  half(8.7f),   // v=2
+      half(9.6f),  half(10.5f), half(11.4f),  // v=3
+      half(12.3f), half(13.2f), half(14.1f),  // v=4
+  };
+  attr.indices_width = 3;
+  // Runtime rank-2 indices [batch=2, width=3].
+  const std::vector<int> src_indices_data{1, 4, 2, 3, 0, 1};
+  for (auto precision : env->GetSupportedPrecisions()) {
+    auto data_type = DeduceDataTypeFromPrecision(precision);
+    for (auto storage : env->GetSupportedStorages(data_type)) {
+      OperationDef op_def;
+      op_def.precision = precision;
+      op_def.src_tensors.push_back({DataType::INT32, storage, Layout::BHWC});
+      op_def.dst_tensors.push_back({data_type, storage, Layout::BHWC});
+      TensorDescriptor src_0, dst;
+      src_0 = op_def.src_tensors[0];
+      tflite::gpu::Tensor<BHWC, DataType::INT32> src_indices;
+      src_indices.shape = BHWC(2, 1, 1, 3);
+      src_indices.data = src_indices_data;
+      src_0.UploadData(src_indices);
+      dst.SetBHWDCShape(BHWDC(2, 1, 3, 1, 3));
+      GPUOperation operation = CreateGather(env->GetGpuInfo(), op_def, attr);
+      RETURN_IF_ERROR(env->ExecuteGPUOperation(
+          {&src_0}, {&dst},
+          std::make_unique<GPUOperation>(std::move(operation))));
+      TensorFloat32 dst_tensor;
+      dst.DownloadData(&dst_tensor);
+      // output[b][x] = params[indices[b][x]]
+      RETURN_IF_ERROR(PointWiseNear(
+          {half(4.2f), half(5.1f), half(6.0f),     // b=0, x=0 -> params[1]
+           half(12.3f), half(13.2f), half(14.1f),  // b=0, x=1 -> params[4]
+           half(6.9f), half(7.8f), half(8.7f),     // b=0, x=2 -> params[2]
+           half(9.6f), half(10.5f), half(11.4f),   // b=1, x=0 -> params[3]
+           half(1.5f), half(2.4f), half(3.3f),     // b=1, x=1 -> params[0]
+           half(4.2f), half(5.1f), half(6.0f)},    // b=1, x=2 -> params[1]
+          dst_tensor.data, 0.0f));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace gpu
 }  // namespace tflite

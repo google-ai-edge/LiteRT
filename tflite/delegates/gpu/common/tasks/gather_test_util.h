@@ -27,6 +27,7 @@ absl::Status GatherHeightTest(TestExecutionEnvironment* env, bool constant_idx);
 absl::Status GatherWidthTest(TestExecutionEnvironment* env, bool constant_idx);
 absl::Status GatherChannelsTest(TestExecutionEnvironment* env,
                                 bool constant_idx);
+absl::Status GatherEmbeddingLookupTest(TestExecutionEnvironment* env);
 
 }  // namespace gpu
 }  // namespace tflite

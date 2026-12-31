@@ -843,7 +843,24 @@ absl::Status CheckGpuDelegateCompatibility(const OpSignature& op_sig,
             "Op can only handle 1 or 2 operand(s).");
       }
       if (op_sig.inputs[1].dims.size() != 1) {
-        return absl::UnimplementedError("Only support 1D indices");
+        // Multi-dim indices are supported for the embedding-lookup pattern
+        // only: constant rank-2 indices [b, s], rank-2 params, axis 0,
+        // batch_dims 0. The GPU kernel reads the index for output element
+        // (b, s) at linear position b * s_max + s.
+        const TfLiteGatherParams* gather_params = nullptr;
+        int axis = 0;
+        if (RetrieveBuiltinData(op_sig, &gather_params).ok()) {
+          axis = gather_params->axis;
+          if (axis < 0) axis += op_sig.inputs[0].dims.size();
+        }
+        const bool embedding_pattern =
+            op_sig.inputs[1].dims.size() == 2 && !op_sig.inputs[1].is_const &&
+            op_sig.inputs[0].dims.size() == 2 && axis == 0 &&
+            op_sig.inputs[0].is_const &&
+            (gather_params == nullptr || gather_params->batch_dims == 0);
+        if (!embedding_pattern) {
+          return absl::UnimplementedError("Only support 1D indices");
+        }
       }
       return op_sig.inputs.at(1).type == kTfLiteInt32
                  ? absl::OkStatus()

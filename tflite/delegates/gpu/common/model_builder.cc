@@ -1399,7 +1399,15 @@ class GatherOperationParser : public TFLiteOperationParser {
   absl::Status IsSupported(const TfLiteContext* context,
                            const TfLiteNode* tflite_node,
                            const TfLiteRegistration* registration) final {
-    RETURN_IF_ERROR(CheckMaxSupportedOpVersion(registration, 1));
+    // GATHER v2 only adds batch_dims; v2 with batch_dims == 0 is equivalent
+    // to v1, so accept it.
+    const TfLiteGatherParams* gather_params;
+    RETURN_IF_ERROR(RetrieveBuiltinData(tflite_node, &gather_params));
+    if (gather_params->batch_dims != 0) {
+      return absl::UnimplementedError(
+          "GATHER with batch_dims != 0 is not supported.");
+    }
+    RETURN_IF_ERROR(CheckMaxSupportedOpVersion(registration, 2));
     return CheckGpuDelegateCompatibility(context, tflite_node, registration);
   }
 
@@ -1414,12 +1422,25 @@ class GatherOperationParser : public TFLiteOperationParser {
     RETURN_IF_ERROR(RetrieveBuiltinData(tflite_node, &tf_options));
     RETURN_IF_ERROR(
         ExtractAxisFromIndex(*input_tensor, tf_options->axis, &attr.axis));
-    RETURN_IF_ERROR(reader->AddInput(node, 0));
+    if (!IsConstantTensor(input_tensor)) {
+      RETURN_IF_ERROR(reader->AddInput(node, 0));
+    } else {
+      // Constant parameters (embedding table): baked into the operation
+      // attributes; the kernel uploads them as a constant tensor.
+      RETURN_IF_ERROR(reader->ReadTensor(0, &attr.weights));
+      attr.weights_as_attribute = true;
+    }
     const TfLiteTensor* idx_tensor = reader->GetInputTensor(1);
     if (!IsConstantTensor(idx_tensor)) {
       RETURN_IF_ERROR(reader->AddInput(node, 1));
     } else {
       RETURN_IF_ERROR(reader->ReadTensor(1, &attr.indices));
+    }
+    if (idx_tensor->dims->size == 2) {
+      // Embedding lookup: rank-2 indices [batch, width]; the kernel reads
+      // the index for (b, x) at (channel = x, batch = b) of the indices
+      // tensor.
+      attr.indices_width = idx_tensor->dims->data[1];
     }
     node->operation.attributes = std::move(attr);
     return reader->AddOutputs(node);
