@@ -23,6 +23,7 @@ limitations under the License.
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Quant/IR/QuantTypes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -371,6 +372,10 @@ LogicalResult LiftDotConcatLHSAndRHS(stablehlo::ConcatenateOp concat,
         first_dot, "All dot_general operands must be statically shaped");
   if (!first_dot->hasOneUse())
     return rewriter.notifyMatchFailure(first_dot, "Op has multiple uses");
+  if (mlir::isa<quant::UniformQuantizedPerAxisType>(
+          first_dot.getRhs().getType().getElementType()))
+    return rewriter.notifyMatchFailure(
+        first_dot, "per-axis quantized RHS cannot be concatenated");
 
   SmallVector<Value> all_dot_lhs;
   all_dot_lhs.reserve(concat.getInputs().size());
