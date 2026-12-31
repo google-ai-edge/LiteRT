@@ -15,6 +15,8 @@ cc_library(
     srcs = [
         "attention.cc",
         "attention.h",
+        "cache_update.cc",
+        "cache_update.h",
         "copy.cc",
         "copy.h",
         "dot.cc",
@@ -144,6 +146,22 @@ cc_test(
         "//tflite/c:c_api_types",
         "//tflite/c:common",
         "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@flatbuffers//:runtime_cc",
+    ],
+)
+
+cc_test(
+    name = "cache_update_test",
+    srcs = ["cache_update_test.cc"],
+    copts = tflite_copts(),
+    deps = [
+        ":ynnpack_delegate",
+        "//tflite:framework",
+        "//tflite/core/c:common",
+        "//tflite/kernels:builtin_ops",
+        "//tflite/schema:schema_fbs",
+        "@com_google_absl//absl/log:absl_check",
         "@com_google_googletest//:gtest_main",
         "@flatbuffers//:runtime_cc",
     ],
