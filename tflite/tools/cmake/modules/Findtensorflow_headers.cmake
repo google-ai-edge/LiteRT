@@ -36,6 +36,8 @@ set(_tensorflow_headers_files
   "third_party/xla/xla/tsl/framework/convolution/eigen_spatial_convolutions-inl.h|xla/tsl/framework/convolution/eigen_spatial_convolutions-inl.h|c0bec189723d52b4495dec62e197e2a4ffe7725bc313676984384e8b8fbb7a13"
   "third_party/xla/xla/tsl/lib/random/philox_random.h|xla/tsl/lib/random/philox_random.h|7a7659f95c59419373261af305736311bfd839b281259703b23f4df9b391a43e"
   "third_party/xla/xla/tsl/lib/random/random_distributions_utils.h|xla/tsl/lib/random/random_distributions_utils.h|1d65158a878510a1ec5835c5f26962b0ebe45bd56ecaec7e38314a8ac5e7a517"
+  # Used by the Python interpreter wrapper.
+  "tensorflow/python/lib/core/pybind11_lib.h|tensorflow/python/lib/core/pybind11_lib.h|94762f9cbddd0ee5d2e4a985c0759d1d5db5cae5f03f054cf89fc3084022b433"
   # Used by the benchmark_model tool.
   "tensorflow/core/util/stat_summarizer_options.h|tensorflow/core/util/stat_summarizer_options.h|e91f94b2fbb7e3a8d8b99664a1ff2443088ca1433b4372b1fcd2477b78492b3b"
   "tensorflow/core/util/stats_calculator.h|tensorflow/core/util/stats_calculator.h|8d80ca00444162a55a288b3b7369f314e5cf65a3258387aef4af1df39db08e0a"
