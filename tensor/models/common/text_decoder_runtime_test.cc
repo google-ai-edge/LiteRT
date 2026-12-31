@@ -3347,5 +3347,47 @@ TEST(PrepareEmbeddingTableTest, HonorsHeadWeightQuantizationOnTiedHead) {
   }
 }
 
+TEST(FinalizeBenchmarkMetricsTest, PeaksStayAtLeastRecordedStageSnapshots) {
+  constexpr int64_t kBase = int64_t{1} << 40;
+  std::vector<MemorySnapshot> stages = {
+      {.stage = "warmup",
+       .rss_bytes = kBase + 100,
+       .phys_footprint_bytes = kBase + 50,
+       .peak_rss_bytes = kBase + 250},
+      {.stage = "benchmark_end",
+       .rss_bytes = kBase + 400,
+       .phys_footprint_bytes = kBase + 500,
+       .peak_rss_bytes = kBase + 150},
+  };
+  BenchmarkOptions opts;
+  opts.prefill_tokens = 4;
+  opts.decode_steps = 2;
+  const std::vector<double> prefill_ms = {1.0};
+  const std::vector<double> decode_ms = {0.5, 0.5};
+  const BenchmarkMetrics metrics = FinalizeBenchmarkMetrics(
+      opts, DecoderLayout{}, "xnnpack", /*is_gguf=*/false,
+      WeightQuantization::kNone, /*quantize_tied_head=*/false,
+      /*low_memory=*/false, /*max_seq_len=*/16, /*prefill_compile_ms=*/0.0,
+      /*decode_compile_ms=*/0.0, prefill_ms, decode_ms, /*generated_tokens=*/{},
+      /*is_tflite=*/false, stages);
+  EXPECT_EQ(metrics.steady_rss_bytes, kBase + 100);
+  EXPECT_GE(metrics.peak_rss_bytes, kBase + 400);
+  EXPECT_LE(metrics.steady_rss_bytes, metrics.peak_rss_bytes);
+  EXPECT_GE(metrics.peak_phys_footprint_bytes, kBase + 500);
+  EXPECT_LE(metrics.phys_footprint_bytes, metrics.peak_phys_footprint_bytes);
+
+  // Also ensure `peak_rss_bytes` preserves a higher stage `peak_rss_bytes`
+  // when `benchmark_end` `rss_bytes` is smaller.
+  stages[1].rss_bytes = kBase + 50;
+  stages[1].peak_rss_bytes = kBase + 600;
+  const BenchmarkMetrics peak_metrics = FinalizeBenchmarkMetrics(
+      opts, DecoderLayout{}, "xnnpack", /*is_gguf=*/false,
+      WeightQuantization::kNone, /*quantize_tied_head=*/false,
+      /*low_memory=*/false, /*max_seq_len=*/16, /*prefill_compile_ms=*/0.0,
+      /*decode_compile_ms=*/0.0, prefill_ms, decode_ms, /*generated_tokens=*/{},
+      /*is_tflite=*/false, stages);
+  EXPECT_GE(peak_metrics.peak_rss_bytes, kBase + 600);
+}
+
 }  // namespace
 }  // namespace litert::tensor::models::common::runtime_internal

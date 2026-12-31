@@ -1912,8 +1912,14 @@ BenchmarkMetrics FinalizeBenchmarkMetrics(
   }
   metrics.peak_rss_bytes = GetPeakRssBytes();
   metrics.phys_footprint_bytes = GetPhysFootprintBytes();
-  metrics.peak_phys_footprint_bytes = GetPeakPhysFootprintBytes();
+  metrics.peak_phys_footprint_bytes =
+      std::max(GetPeakPhysFootprintBytes(), metrics.phys_footprint_bytes);
   for (const MemorySnapshot& snapshot : memory_stages) {
+    metrics.peak_rss_bytes = std::max(
+        metrics.peak_rss_bytes,
+        std::max(snapshot.peak_rss_bytes, snapshot.rss_bytes));
+    metrics.peak_phys_footprint_bytes = std::max(
+        metrics.peak_phys_footprint_bytes, snapshot.phys_footprint_bytes);
     // The `warmup` stage wins; `benchmark_end` is the fallback without warmup.
     if (snapshot.stage == "warmup" ||
         (metrics.steady_rss_bytes == 0 && snapshot.stage == "benchmark_end")) {
