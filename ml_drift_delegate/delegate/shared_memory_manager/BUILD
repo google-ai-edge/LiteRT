@@ -376,6 +376,31 @@ cc_test(
 )
 
 cc_test(
+    name = "shared_memory_manager_webgpu_litert_test",
+    srcs = ["shared_memory_manager_webgpu_litert_test.cc"],
+    deps = [
+        ":gf32_graph_adapter",
+        ":shared_memory_manager",
+        ":shared_memory_manager_webgpu_litert",
+        "//ml_drift_delegate/tflite:shared_const_tensor_map",
+        "//tflite/c:common",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:operations",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/webgpu:execution_environment",
+        "@ml_drift//ml_drift/webgpu:webgpu_headers",
+    ],
+)
+
+cc_test(
     name = "shared_memory_manager_webgpu_test",
     srcs = ["shared_memory_manager_webgpu_test.cc"],
     tags = [

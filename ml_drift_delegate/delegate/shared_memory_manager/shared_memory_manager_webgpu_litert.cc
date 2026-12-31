@@ -82,12 +82,6 @@ MakeSharedMemoryManagerWebgpuLitert(
                shared_tflite_tensor.tflite_tensor_id,
                shared_tflite_tensor.global_id);
 
-    if (!weight_loader) {
-      LITERT_LOG(LITERT_DEBUG,
-                 "maybe_bind_data: weight_loader is null, skipping");
-      return absl::OkStatus();
-    }
-
     // Look up the external_buffer_id using the tflite_tensor_id.
     // The external_buffer_id_map maps tensor indices to external buffer IDs.
     // If the tensor is not in the map, it's not an external weight tensor,
@@ -121,6 +115,20 @@ MakeSharedMemoryManagerWebgpuLitert(
       // handle it.
       LITERT_LOG(LITERT_DEBUG,
                  "maybe_bind_data: external_buffer_id is 0, skipping");
+      return absl::OkStatus();
+    }
+
+    if (!weight_loader) {
+      if (tensor.data.raw_const == nullptr) {
+        LITERT_LOG(LITERT_ERROR,
+                   "maybe_bind_data: weight_loader is null for external weight "
+                   "tensor %d (external_buffer_id=%u)",
+                   shared_tflite_tensor.tflite_tensor_id, external_buffer_id);
+        return absl::FailedPreconditionError(
+            "Cannot bind external weight without a weight loader.");
+      }
+      LITERT_LOG(LITERT_DEBUG,
+                 "maybe_bind_data: weight_loader is null, skipping");
       return absl::OkStatus();
     }
 
@@ -215,9 +223,14 @@ MakeSharedMemoryManagerWebgpuLitert(
   };
 
   ::ml_drift::SharedMemoryManager::MaybeGetExternalBufferIdFunc
-      maybe_get_external_buffer_id =
-          [external_buffer_id_map](
-              int shared_tflite_tensor_id) -> absl::StatusOr<uint32_t> {
+      maybe_get_external_buffer_id;
+#ifdef __EMSCRIPTEN__
+  // Only needed on Emscripten, where UploadWeightsOnWeb streams external
+  // weights directly into WebGPU buffers by external buffer ID. On native
+  // platforms, maybe_bind_data binds real host memory from the weight loader.
+  maybe_get_external_buffer_id =
+      [external_buffer_id_map](
+          int shared_tflite_tensor_id) -> absl::StatusOr<uint32_t> {
     if (external_buffer_id_map == nullptr) {
       return absl::NotFoundError("External buffer ID map is null.");
     }
@@ -228,6 +241,7 @@ MakeSharedMemoryManagerWebgpuLitert(
     }
     return static_cast<uint32_t>(it->second);
   };
+#endif  // __EMSCRIPTEN__
 
   ::ml_drift::SharedMemoryManager::DiscardTensorDataFunc discard_tensor_data =
       [weight_loader, external_buffer_id_map](

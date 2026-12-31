@@ -205,6 +205,29 @@ bool IsBlockwiseV2BatchedWeights(const TfLiteTensor& tensor,
           consumer_op_type == ToString(OperationType::kFullyConnectedInt2));
 }
 
+// Returns true if `tflite_tensor` is a streamed external weight.
+//
+// Weight streaming is only used on Emscripten (Web), where external weights are
+// not mapped into host memory during initialization and are instead streamed
+// directly into WebGPU buffers later via `UploadWeightsOnWeb`. In that case,
+// `tflite_tensor.data.raw_const` is either null or a dummy sentinel pointer
+// equal to `external_buffer_id`, so CPU code must not dereference it.
+//
+// On non-Emscripten platforms (Android, iOS/macOS, Windows/Linux desktop),
+// external weights are still supported, but they are not streamed: their host
+// memory is bound by `MaybeBindTensorData` before these paths run, so CPU
+// packing and fallback paths can read them like regular constant tensors.
+bool IsStreamedExternalWeight(uint32_t external_buffer_id,
+                              const TfLiteTensor& tflite_tensor) {
+  if (!SharedMemoryManager::IsValidExternalBufferId(external_buffer_id)) {
+    return false;
+  }
+  const uintptr_t data_addr =
+      reinterpret_cast<uintptr_t>(tflite_tensor.data.raw_const);
+  return data_addr == 0 ||
+         data_addr == static_cast<uintptr_t>(external_buffer_id);
+}
+
 }  // namespace
 
 void MadviseData(void* ptr, size_t space) {
@@ -487,6 +510,10 @@ absl::Status CalculateWeightsSumI(
   Tensor<OHWI, DataType::kInt8> weights_i8;
   weights_i8.shape = shape;
   const int64_t num_elements = weights_i8.shape.DimensionsProduct();
+  if (num_elements > 0 && data == nullptr) {
+    return absl::FailedPreconditionError(
+        "Quantized weights tensor has no data for weights_sum_i.");
+  }
 
   if (tflite_tensor.type == TfLiteType::kTfLiteInt8) {
     weights_i8.data.assign(data, data + num_elements);
@@ -665,9 +692,15 @@ absl::Status SharedMemoryManager::CreateQuantizedInt8WeightsTensor(
     } else {
       // If weights manager is set, we will utilize Gpu to pack (rearrange) the
       // weights; otherwise, we will pack the weights on CPU.
+      const uint32_t external_buffer_id =
+          MaybeGetExternalBufferId(shared_tensor_id);
+      const bool is_streamed =
+          IsStreamedExternalWeight(external_buffer_id, tflite_tensor);
+      if (!is_streamed && tflite_tensor.data.raw_const == nullptr) {
+        return absl::FailedPreconditionError(
+            "Quantized INT8 weights tensor has no data.");
+      }
       if (weights_manager_) {
-        uint32_t external_buffer_id =
-            MaybeGetExternalBufferId(shared_tensor_id);
         weight_id_to_external_buffer_id_[shared_tensor_id] = external_buffer_id;
         weights_manager_->RegisterWeightsConversion(
             {shared_tensor_id}, weights_desc, shape, DataType::kInt8,
@@ -680,10 +713,12 @@ absl::Status SharedMemoryManager::CreateQuantizedInt8WeightsTensor(
             weights_i8_tensor_desc.GetDataType());
         return absl::OkStatus();
       }
-      uint32_t external_buffer_id = MaybeGetExternalBufferId(shared_tensor_id);
-      if (!weights_manager_ && IsValidExternalBufferId(external_buffer_id)) {
+      // CPU packing below reads host memory, which is unavailable for streamed
+      // weights (Emscripten/Web); host-bound external weights work normally.
+      if (is_streamed) {
         return absl::FailedPreconditionError(
-            "Externalized weights are not supported without weights manager.");
+            "Streamed external weights are not supported without weights "
+            "manager.");
       }
       TensorDescriptor weights_i8_td = GetInt8TensorDesc(
           gpu_info_, create_info_, shape, tflite_tensor.data.int8,
@@ -731,13 +766,23 @@ absl::Status SharedMemoryManager::CreateQuantizedInt4WeightsTensor(
       // weights; otherwise, we will pack the weights on CPU.
       // TODO(linchan): Support Int4 weights conversion on Gpu for unaligned
       // shapes.
+      const uint32_t external_buffer_id =
+          MaybeGetExternalBufferId(shared_tensor_id);
+      const bool is_streamed =
+          IsStreamedExternalWeight(external_buffer_id, tflite_tensor);
+      if (!is_streamed && tflite_tensor.data.raw_const == nullptr) {
+        return absl::FailedPreconditionError(
+            "Quantized INT4 weights tensor has no data.");
+      }
       if (weights_manager_) {
-        uint32_t external_buffer_id =
-            MaybeGetExternalBufferId(shared_tensor_id);
-        if (shape.i % 4 != 0 && IsValidExternalBufferId(external_buffer_id)) {
+        // GPU Int4 packing requires shape.i % 4 == 0. Unaligned shapes fall
+        // through to CPU packing below, which works for regular and host-bound
+        // external weights, but cannot read streamed weights (Emscripten/Web).
+        if (shape.i % 4 != 0 && is_streamed) {
           return absl::FailedPreconditionError(
-              "Externalized weights with unaligned input dimension (not "
-              "divisible by 4) are not supported on GPU.");
+              "Streamed external weights with unaligned input dimension (not "
+              "divisible by 4) are not supported on GPU; CPU fallback requires "
+              "host-accessible weights.");
         }
         if (shape.i % 4 == 0) {
           weight_id_to_external_buffer_id_[shared_tensor_id] =
@@ -754,11 +799,12 @@ absl::Status SharedMemoryManager::CreateQuantizedInt4WeightsTensor(
           return absl::OkStatus();
         }
       }
-      // If the tensor is not prepacked, prepack it now.
-      uint32_t external_buffer_id = MaybeGetExternalBufferId(shared_tensor_id);
-      if (!weights_manager_ && IsValidExternalBufferId(external_buffer_id)) {
+      // If the tensor is not prepacked, prepack it on CPU now. CPU packing
+      // reads host memory, so streamed weights require `weights_manager_`.
+      if (is_streamed) {
         return absl::FailedPreconditionError(
-            "Externalized weights are not supported without weights manager.");
+            "Streamed external weights are not supported without weights "
+            "manager.");
       }
       TensorDescriptor weights_i4_td = GetInt4TensorDesc(
           gpu_info_, create_info_, shape, tflite_tensor.data.int8,
@@ -805,9 +851,15 @@ absl::Status SharedMemoryManager::CreateQuantizedInt2WeightsTensor(
                                 weights_desc, shape, tflite_tensor));
     } else {
       // If the tensor is not prepacked, prepack it now.
+      const uint32_t external_buffer_id =
+          MaybeGetExternalBufferId(shared_tensor_id);
+      const bool is_streamed =
+          IsStreamedExternalWeight(external_buffer_id, tflite_tensor);
+      if (!is_streamed && tflite_tensor.data.raw_const == nullptr) {
+        return absl::FailedPreconditionError(
+            "Quantized INT2 weights tensor has no data.");
+      }
       if (weights_manager_) {
-        uint32_t external_buffer_id =
-            MaybeGetExternalBufferId(shared_tensor_id);
         weight_id_to_external_buffer_id_[shared_tensor_id] = external_buffer_id;
         weights_manager_->RegisterWeightsConversion(
             {shared_tensor_id}, weights_desc, shape, DataType::kInt2,
@@ -820,10 +872,12 @@ absl::Status SharedMemoryManager::CreateQuantizedInt2WeightsTensor(
             weights_i2_tensor_desc.GetDataType());
         return absl::OkStatus();
       }
-      uint32_t external_buffer_id = MaybeGetExternalBufferId(shared_tensor_id);
-      if (!weights_manager_ && IsValidExternalBufferId(external_buffer_id)) {
+      // CPU packing below reads host memory, which is unavailable for streamed
+      // weights (Emscripten/Web); host-bound external weights work normally.
+      if (is_streamed) {
         return absl::FailedPreconditionError(
-            "Externalized weights are not supported without weights manager.");
+            "Streamed external weights are not supported without weights "
+            "manager.");
       }
       TensorDescriptor weights_i2_td = GetInt2TensorDesc(
           gpu_info_, create_info_, shape, tflite_tensor.data.int8,
@@ -954,6 +1008,17 @@ absl::Status SharedMemoryManager::CreateAffineQuantizationParams(
         src_data_type = DataType::kInt4;
       } else if (tflite_tensor.type == TfLiteType::kTfLiteInt2) {
         src_data_type = DataType::kInt2;
+      }
+      const uint32_t external_buffer_id =
+          MaybeGetExternalBufferId(shared_tensor_id);
+      if (!IsStreamedExternalWeight(external_buffer_id, tflite_tensor) &&
+          tflite_tensor.data.raw_const == nullptr) {
+        return absl::FailedPreconditionError(
+            "Quantized weights tensor has no data for weights_sum_i.");
+      }
+      if (IsValidExternalBufferId(external_buffer_id)) {
+        weight_id_to_external_buffer_id_[weights_sum_i_value_id] =
+            external_buffer_id;
       }
       weights_manager_->RegisterWeightsSumIConversion(
           {weights_sum_i_value_id}, weights_shape, src_data_type,
@@ -1127,9 +1192,12 @@ absl::Status SharedMemoryManager::CreateBlockwiseV2BatchedWeightsTensor(
       return absl::UnimplementedError(
           "Prepacked batched blockwise quantized weights are not supported.");
     }
-    if (IsValidExternalBufferId(MaybeGetExternalBufferId(shared_tensor_id))) {
+    // Batched blockwise weights are packed on CPU from host memory, so streamed
+    // weights (Emscripten/Web) cannot be read here.
+    if (IsStreamedExternalWeight(MaybeGetExternalBufferId(shared_tensor_id),
+                                 tflite_tensor)) {
       return absl::UnimplementedError(
-          "Externalized batched blockwise quantized weights are not "
+          "Streamed external batched blockwise quantized weights are not "
           "supported.");
     }
     if (tflite_tensor.data.raw_const == nullptr) {
@@ -1546,10 +1614,11 @@ absl::Status SharedMemoryManager::CreateQuantizedTensorWithScaleAndZeroPoint(
   bool is_weight_sum_i_required = false;
   std::vector<bool> consumer_needs_weight_sum_i(weight_consumers.size(), false);
   uint32_t external_buffer_id = MaybeGetExternalBufferId(shared_tensor_id);
-  bool is_streamed = IsValidExternalBufferId(external_buffer_id);
-  // When weights are streamed, they have null data pointers
-  // (tflite_tensor.data.int8 is null). Bypassing weights_sum_i calculation is
-  // required to avoid dereferencing null data during initialization.
+  bool is_streamed =
+      IsStreamedExternalWeight(external_buffer_id, tflite_tensor);
+  // When weights are streamed, they have null or sentinel data pointers
+  // (tflite_tensor.data.int8 is not dereferenceable). Bypassing weights_sum_i
+  // calculation avoids dereferencing invalid host data during initialization.
   if (!is_streamed) {
     for (size_t i = 0; i < weight_consumers.size(); ++i) {
       const uint32_t op_id = weight_consumers[i];
@@ -1798,10 +1867,12 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
   if (!shared_tensor.scale_global_tensor_id.has_value()) {
     return absl::InternalError("Expected scale tensor id to be set.");
   }
-  // Streamed external weights carry sentinel/null data pointers, so blockwise
-  // v2 consumers of them never run as int8 convolutions.
+  // Streamed external weights carry sentinel/null data pointers, so consumers
+  // cannot compute weights_sum_i from host memory.
+  const uint32_t external_buffer_id =
+      MaybeGetExternalBufferId(shared_tensor_id);
   const bool is_streamed =
-      IsValidExternalBufferId(MaybeGetExternalBufferId(shared_tensor_id));
+      IsStreamedExternalWeight(external_buffer_id, tflite_tensor);
   for (uint32_t fc_op_id : weight_consumers) {
     DataType data_type = data_type_;
     if (data_type_ == DataType::kFloat32) {
@@ -1810,10 +1881,10 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
       }
     }
     bool is_weight_sum_i_required = false;
-    if (graph_adapter_->GetOpTypeName(fc_op_id) ==
-            ToString(OperationType::kFullyConnectedInt8) ||
-        graph_adapter_->GetOpTypeName(fc_op_id) ==
-            ToString(OperationType::kFullyConnectedInt4)) {
+    if (!is_streamed && (graph_adapter_->GetOpTypeName(fc_op_id) ==
+                             ToString(OperationType::kFullyConnectedInt8) ||
+                         graph_adapter_->GetOpTypeName(fc_op_id) ==
+                             ToString(OperationType::kFullyConnectedInt4))) {
       const BHWC fc_src_shape = graph_adapter_->GetOpFirstInputShape(fc_op_id);
       const bool is_conv_int8_supported =
           IsConvInt8Supported(create_info_, gpu_info_, fc_src_shape) &&
@@ -1866,14 +1937,32 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
           // creator was an op that didn't support weights_sum_i.
           shared_tensor.weights_sum_i_global_tensor_id =
               ++next_const_tensor_id_;
+          const uint32_t sum_i_global_id =
+              shared_tensor.weights_sum_i_global_tensor_id.value();
+          const Linear weights_sum_i_shape(
+              tflite_tensor.dims->data[quant_params->quantized_dimension]);
+
+          TensorDescriptor serialized_tensor_desc;
+          const bool serialized_tensor_found =
+              serialization_cache_ &&
+              serialization_cache_
+                  ->LookUp(sum_i_global_id,
+                           /*is_quantization_param_tensor=*/true,
+                           serialized_tensor_desc)
+                  .ok();
 
           ValueId weights_sum_i_value_id;
-          if (weights_manager_) {
+          if (serialized_tensor_found) {
             ABSL_ASSIGN_OR_RETURN(
                 weights_sum_i_value_id,
-                AddInputNode(
-                    shared_tensor.weights_sum_i_global_tensor_id.value(),
-                    scale_or_zero_point_shape, fc_op_id, DataType::kInt32));
+                AddInputWithData<int32_t>(sum_i_global_id, weights_sum_i_shape,
+                                          fc_op_id, /*data=*/nullptr,
+                                          DataType::kInt32));
+          } else if (weights_manager_) {
+            ABSL_ASSIGN_OR_RETURN(
+                weights_sum_i_value_id,
+                AddInputNode(sum_i_global_id, scale_or_zero_point_shape,
+                             fc_op_id, DataType::kInt32));
 
             OHWI weights_shape =
                 OHWI(shared_const_shape.b, shared_const_shape.h,
@@ -1886,47 +1975,35 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
             } else if (tflite_tensor.type == TfLiteType::kTfLiteInt2) {
               src_data_type = DataType::kInt2;
             }
+            if (!IsStreamedExternalWeight(external_buffer_id, tflite_tensor) &&
+                tflite_tensor.data.raw_const == nullptr) {
+              return absl::FailedPreconditionError(
+                  "Quantized weights tensor has no data for weights_sum_i.");
+            }
+            if (IsValidExternalBufferId(external_buffer_id)) {
+              weight_id_to_external_buffer_id_[weights_sum_i_value_id] =
+                  external_buffer_id;
+            }
             weights_manager_->RegisterWeightsSumIConversion(
                 {weights_sum_i_value_id}, weights_shape, src_data_type,
                 tflite_tensor.data.int8);
-
           } else {
             if (shared_tensor.weights_sum_i.data.empty()) {
-              // Check if serialized or need to calculate.
-              TensorDescriptor serialized_tensor_desc;
-              bool serialized_tensor_found =
-                  serialization_cache_ &&
-                  serialization_cache_
-                      ->LookUp(
-                          shared_tensor.weights_sum_i_global_tensor_id.value(),
-                          /*is_quantization_param_tensor=*/true,
-                          serialized_tensor_desc)
-                      .ok();
-              // If we do not have the weights_sum_i cached in RAM and it was
-              // not serialized, calculate it here.
-              if (!serialized_tensor_found) {
-                ABSL_RETURN_IF_ERROR(
-                    CalculateWeightsSumI(tflite_tensor, shared_const_shape,
-                                         &shared_tensor.weights_sum_i));
-              }
+              ABSL_RETURN_IF_ERROR(
+                  CalculateWeightsSumI(tflite_tensor, shared_const_shape,
+                                       &shared_tensor.weights_sum_i));
             }
             auto* weights_sum_i_data =
                 (shared_tensor.weights_sum_i.data.empty())
                     ? nullptr
                     : shared_tensor.weights_sum_i.data.data();
-            Linear weights_sum_i_shape = Linear(
-                tflite_tensor.dims->data[quant_params->quantized_dimension]);
-            absl::StatusOr<ValueId> status_or_value_id = AddInputWithData(
-                shared_tensor.weights_sum_i_global_tensor_id.value(),
-                weights_sum_i_shape, fc_op_id, weights_sum_i_data,
-                DataType::kInt32);
-            if (!status_or_value_id.ok()) {
-              return status_or_value_id.status();
-            }
-            weights_sum_i_value_id = status_or_value_id.value();
+            ABSL_ASSIGN_OR_RETURN(
+                weights_sum_i_value_id,
+                AddInputWithData(sum_i_global_id, weights_sum_i_shape, fc_op_id,
+                                 weights_sum_i_data, DataType::kInt32));
           }
-          (*external_tensors)[weights_sum_i_value_id] = GlobalId::BuildParamId(
-              shared_tensor.weights_sum_i_global_tensor_id.value());
+          (*external_tensors)[weights_sum_i_value_id] =
+              GlobalId::BuildParamId(sum_i_global_id);
         }
       }
     } else if (tflite_tensor.quantization.type ==
