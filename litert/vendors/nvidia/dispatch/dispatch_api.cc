@@ -121,6 +121,7 @@
 #include "litert/vendors/nvidia/dispatch/pending_runs.h"
 #include "litert/vendors/nvidia/dispatch/runtime_cache.h"
 #include "litert/vendors/nvidia/dispatch/step_feed_kernel.h"
+#include "litert/vendors/nvidia/dispatch/step_graph_mode.h"
 #include "litert/vendors/nvidia/dispatch/step_sample_kernel.h"
 #include "litert/vendors/nvidia/dispatch/step_sampler_c_api.h"
 #include "litert/vendors/nvidia/dispatch/tensor_buffer_copy.h"
@@ -8860,6 +8861,7 @@ class LiteRtDispatchInvocationContextT {
     LITERT_RETURN_IF_ERROR(InitDraftFeed());
     DumpEngineInfo();
     whole_graph_capture_ = false;
+    own_graph_enabled_ = false;
     completed_enqueues_ = 0;
     device_context_->ClearLastMoeStreamBindError();
     const int64_t max_non_state_rows = ComputeMaxNonStateRows();
@@ -8875,11 +8877,40 @@ class LiteRtDispatchInvocationContextT {
     // non-streaming models.
     const bool allow_cuda_graph =
         !(device_context_->HasMoeStreamSources() && max_non_state_rows != 1);
-    const bool own_graph = allow_cuda_graph && OwnCudaGraph(&own_graph_mode_);
-    if (allow_cuda_graph && (UseCudaGraph() || own_graph)) {
+    // Which CUDA graph the steps run in: step_graph_mode.h has the rules of
+    // LITERT_NVIDIA_DISPATCH_CUDA_GRAPH and of the default. The variable is
+    // read at every initialization.
+    litert::nvidia::StepGraphFacts graph_facts;
+    graph_facts.graph_allowed = allow_cuda_graph;
+    graph_facts.layer_profiling =
+        litert::nvidia::DispatchLayerProfilingEnabled();
+    graph_facts.shares_process_arena = bytecode_.ShareProcessArena();
+    graph_facts.slots_variable_set = SlotsVariablesSet();
+    const char* graph_value = std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH");
+    if (graph_facts.graph_allowed && !graph_facts.layer_profiling &&
+        litert::nvidia::IsUnknownOwnStepGraphValue(graph_value)) {
+      LITERT_LOG(LITERT_WARNING,
+                 "NVIDIA dispatch context %s: "
+                 "LITERT_NVIDIA_DISPATCH_CUDA_GRAPH=%s is neither own nor "
+                 "own-relaxed; the context runs without a CUDA graph",
+                 bytecode_.function_name.c_str(), graph_value);
+    }
+    const litert::nvidia::StepGraphMode graph_mode =
+        litert::nvidia::ResolveStepGraphMode(graph_value, graph_facts);
+    const bool own_graph =
+        graph_mode == litert::nvidia::StepGraphMode::kOwn ||
+        graph_mode == litert::nvidia::StepGraphMode::kOwnRelaxed;
+    if (own_graph) {
+      // Assigned for both modes: a context that is initialized again does not
+      // keep the mode of its life before.
+      own_graph_mode_ = graph_mode == litert::nvidia::StepGraphMode::kOwnRelaxed
+                            ? cudaStreamCaptureModeRelaxed
+                            : cudaStreamCaptureModeThreadLocal;
+    }
+    if (graph_mode != litert::nvidia::StepGraphMode::kNone) {
       // TensorRT-RTX owns whole-graph CUDA-graph capture/replay through the
       // runtime config; this collapses per-kernel launch overhead, which
-      // dominates decode-step time on WSL. With OwnCudaGraph the context
+      // dominates decode-step time on WSL. A context with its own step graph
       // captures the step itself instead (EnqueueStep).
       runtime_config_.reset(engine_->createRuntimeConfig());
       if (runtime_config_) {
@@ -12281,49 +12312,22 @@ class LiteRtDispatchInvocationContextT {
     return true;
   }
 
-  static bool UseCudaGraph() {
-    // Layer profiling requires per-kernel synchronization; it supersedes
-    // graph capture.
-    if (litert::nvidia::DispatchLayerProfilingEnabled()) {
-      return false;
-    }
-    const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH");
-    if (value != nullptr && value[0] != '\0') {
-      return std::strcmp(value, "0") != 0 && std::strncmp(value, "own", 3) != 0;
-    }
-    return true;
+  // Whether LITERT_NVIDIA_DISPATCH_SLOTS or LITERT_NVIDIA_EXECUTOR_SLOTS is
+  // set: a context then keeps TensorRT-RTX's capture by default
+  // (step_graph_mode.h). Both are read at every call, not once. DispatchSlots()
+  // holds the slots that the dispatch read from the first variable at its
+  // first use, whatever the variable says now.
+  static bool SlotsVariablesSet() {
+    return DispatchSlots() >= 2 ||
+           litert::nvidia::SlotsVariableSet(
+               std::getenv("LITERT_NVIDIA_DISPATCH_SLOTS")) ||
+           litert::nvidia::SlotsVariableSet(
+               std::getenv("LITERT_NVIDIA_EXECUTOR_SLOTS"));
   }
 
-  // LITERT_NVIDIA_DISPATCH_CUDA_GRAPH=own|own-relaxed: TensorRT-RTX's graph
-  // strategy stays off and this context captures its own step graph around
-  // enqueueV3 and the external head (EnqueueStep), the external head
-  // included, which TensorRT-RTX's whole-graph capture cannot take (that
-  // capture does take the plugin layers' launches: a plugin's kernel launched
-  // as a programmatic dependent is in its graph, which is where the dense
-  // GEMV's early trigger broke the 26B's decode on 2026-11-04). `own`
-  // captures in thread-local mode (an unsafe CUDA call during the capture
-  // fails it, loudly); `own-relaxed` lets such calls through.
-  static bool OwnCudaGraph(cudaStreamCaptureMode* mode) {
-    if (litert::nvidia::DispatchLayerProfilingEnabled()) {
-      return false;
-    }
-    const char* value = std::getenv("LITERT_NVIDIA_DISPATCH_CUDA_GRAPH");
-    if (value == nullptr) {
-      return false;
-    }
-    if (std::strcmp(value, "own") == 0) {
-      *mode = cudaStreamCaptureModeThreadLocal;
-      return true;
-    }
-    if (std::strcmp(value, "own-relaxed") == 0) {
-      *mode = cudaStreamCaptureModeRelaxed;
-      return true;
-    }
-    return false;
-  }
-
-  // The step graphs of this context's own (OwnCudaGraph): the bindings they
-  // were captured for, or seen once without a graph yet (exec null).
+  // The step graphs of this context's own (StepGraphMode::kOwn and
+  // kOwnRelaxed): the bindings they were captured for, or seen once without a
+  // graph yet (exec null).
   struct OwnGraph {
     std::vector<void*> inputs;
     std::vector<void*> outputs;
@@ -12794,9 +12798,9 @@ class LiteRtDispatchInvocationContextT {
     return targets;
   }
 
-  // The step's work: enqueued directly, or (OwnCudaGraph) replayed from the
-  // graph captured for the current bindings. Bindings seen for the first
-  // time run directly, so that lazy work (expert arenas, kernel
+  // The step's work: enqueued directly, or (the context's own step graph)
+  // replayed from the graph captured for the current bindings. Bindings seen
+  // for the first time run directly, so that lazy work (expert arenas, kernel
   // specialization) stays out of the graph; their second step captures.
   Expected<void> EnqueueStep(bool* enqueue_v3_failed = nullptr) {
     if (enqueue_v3_failed != nullptr) *enqueue_v3_failed = false;

@@ -109,6 +109,12 @@ cc_library(
     hdrs = ["capture_fallback.h"],
 )
 
+# Pure-host choice of the CUDA graph that a context's steps run in.
+cc_library(
+    name = "step_graph_mode",
+    hdrs = ["step_graph_mode.h"],
+)
+
 cc_library(
     name = "runtime_cache",
     srcs = ["runtime_cache.cc"],
@@ -460,6 +466,7 @@ litert_dispatch_api(
         ":moe_stream_session_cuda",
         ":runtime_cache",
         ":step_feed_kernel",
+        ":step_graph_mode",
         ":step_sample_kernel",
         ":step_sampler_c_api",
         ":tensor_buffer_copy_c_api",
@@ -545,6 +552,16 @@ cc_test(
     srcs = ["capture_fallback_test.cc"],
     deps = [
         ":capture_fallback",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Which CUDA graph a context's steps run in: needs no GPU.
+cc_test(
+    name = "step_graph_mode_test",
+    srcs = ["step_graph_mode_test.cc"],
+    deps = [
+        ":step_graph_mode",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -1058,6 +1075,7 @@ cc_test(
     }),
     deps = [
         ":dispatch_api",
+        ":step_graph_mode",
         "//litert/c:litert_common",
         "//litert/c:litert_custom_tensor_buffer",
         "//litert/c:litert_model_types",
