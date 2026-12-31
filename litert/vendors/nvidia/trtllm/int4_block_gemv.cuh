@@ -452,6 +452,216 @@ __device__ __forceinline__ void ReduceRows(float values[Rows], float* scratch) {
   }
 }
 
+// --- One input block of the fused decode down projection --------------------
+//
+// The kernels that take a decode row's routed experts in one launch
+// (MoeDownFusedSlotsKernel of int4_block_gemv.cu) give a lane one input block
+// of one expert: the block's 32 activations times the tile's weights, into
+// the lane's accumulators. A row's FP32 operations and their order are
+// AccumulateTileWithTid's (columns 0 to 31 ascending, a fused multiply-add
+// each), so its sums have that function's bits.
+
+// The values q[j] of nibbles j = 0 to 7 of an INT4 word (columns 8w to 8w + 7
+// of its block), Nibble's bit for bit, by byte permutes into FP32 mantissas.
+__device__ __forceinline__ void DecodeNibbles(uint32_t word, float q[8]) {
+  // A nibble with its sign bit flipped is v = value + 8 in 0 to 15; the bytes
+  // {v, 0, 0, 0x4b} are the float 2^23 + v, and 2^23 + 8 less is the value
+  // exactly (+0.0f for zero, as Nibble's).
+  const uint32_t flipped = word ^ 0x88888888u;
+  const uint32_t even = flipped & 0x0f0f0f0fu;
+  const uint32_t odd = (flipped >> 4) & 0x0f0f0f0fu;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    q[2 * k] = __uint_as_float(__byte_perm(even, 0x4b000000u, 0x7540u + k)) -
+               8388616.0f;
+    q[2 * k + 1] = __uint_as_float(__byte_perm(odd, 0x4b000000u, 0x7540u + k)) -
+                   8388616.0f;
+  }
+}
+
+// The values q[j] of crumbs j = 0 to 7 of the low 16 bits of `crumbs`
+// (columns 8w to 8w + 7 of an INT2 block), Crumb's bit for bit.
+__device__ __forceinline__ void DecodeCrumbs(uint32_t crumbs, float q[8]) {
+#pragma unroll
+  for (int j = 0; j < 8; ++j) q[j] = Crumb(crumbs, j);
+}
+
+// Word `w` (columns 8w to 8w + 7) of a block's 16 INT4 bytes.
+__device__ __forceinline__ uint32_t BlockWord(const uint4& words, int w) {
+  return w == 0 ? words.x : w == 1 ? words.y : w == 2 ? words.z : words.w;
+}
+
+// The 16 crumbs of columns 8w to 8w + 7 of a block's 8 INT2 bytes (.x columns
+// 0 to 15, .y 16 to 31), in the low 16 bits.
+__device__ __forceinline__ uint32_t BlockCrumbs(const uint2& words, int w) {
+  return (w < 2 ? words.x : words.y) >> (16 * (w & 1));
+}
+
+// A block's scale of a row from the code the walk of a block holds for it
+// until the row is taken: the block's FP16 scale's bits, or with compact scales
+// the row's maximum's FP16 bits and, 16 bits up, the block's fraction of it
+// (the product AccumulateTileWithTid forms; zero for a zero code).
+template <bool kCompact>
+__device__ __forceinline__ float DownBlockScale(uint32_t code) {
+  if constexpr (kCompact) {
+    return __half2float(
+               __ushort_as_half(static_cast<unsigned short>(code & 0xffffu))) *
+           (1.0f / 255.0f) * static_cast<float>(code >> 16);
+  } else {
+    return __half2float(__ushort_as_half(static_cast<unsigned short>(code)));
+  }
+}
+
+// The rows whose weights the walk of a block has asked for and not yet taken:
+// their words are what a lane holds beside the block's 32 activations. The
+// tiles of 4 rows that MoeDownFusedSlotsKernel walks have every row asked
+// for at the start.
+constexpr int kDownRowsAhead = 4;
+
+// A row's weights of one input block and the code of its scale there.
+struct DownRow {
+  uint4 words;  // INT2: .x and .y alone
+  uint32_t scale_code;
+};
+
+// Row i of the tile at `block`: zero words and a zero scale past the tile.
+template <bool kCompact, int kBits>
+__device__ __forceinline__ DownRow LoadDownRow(const WeightTile& tile,
+                                               int block, int i) {
+  DownRow row = {make_uint4(0, 0, 0, 0), 0};
+  if (i < tile.valid_rows) {
+    if constexpr (kBits == 2) {
+      const uint2 crumbs = __ldg(reinterpret_cast<const uint2*>(
+          tile.weights + i * tile.weight_stride + block * (kBlock / 4)));
+      row.words.x = crumbs.x;
+      row.words.y = crumbs.y;
+    } else {
+      row.words = __ldg(reinterpret_cast<const uint4*>(
+          tile.weights + i * tile.weight_stride + block * (kBlock / 2)));
+    }
+    if constexpr (kCompact) {
+      row.scale_code =
+          static_cast<uint32_t>(
+              __half_as_ushort(__ldg(tile.scale_max + i * tile.max_stride))) |
+          (static_cast<uint32_t>(
+               __ldg(tile.fractions + i * tile.scale_stride + block))
+           << 16);
+    } else {
+      row.scale_code =
+          __half_as_ushort(__ldg(tile.scales + i * tile.scale_stride + block));
+    }
+  }
+  return row;
+}
+
+// A row as it is, read through bits of the sum of the row before it, which
+// the caller clears with a mask of no bits that the compiler cannot know to
+// be zero: the row's products then wait for that sum. The rows' sums are
+// independent of each other, and left to itself the compiler interleaves
+// them, so that every row's weights are read early and no row is done before
+// all have arrived; in order, a row waits for its own weights alone.
+__device__ __forceinline__ DownRow DownRowAfter(const DownRow& row,
+                                                uint32_t after) {
+  DownRow ordered = row;
+  ordered.words.x ^= after;
+  ordered.words.y ^= after;
+  ordered.words.z ^= after;
+  ordered.words.w ^= after;
+  ordered.scale_code ^= after;
+  return ordered;
+}
+
+// acc plus a row's products with the block's activations xv, columns 0 to 31
+// in ascending order, a fused multiply-add each: AccumulateTileWithTid's sum
+// of the row and block, bit for bit.
+template <int kBits>
+__device__ __forceinline__ float AccumulateDownRow(const uint4& words,
+                                                   float scale, int centered,
+                                                   const float xv[kBlock],
+                                                   float acc) {
+  if constexpr (kBits == 2) {
+    // A weight is fmaf(q, mul, add).
+    const float mul = CrumbMul(scale, centered);
+    const float add = CrumbAdd(scale, centered);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      float q[8];
+      DecodeCrumbs(BlockCrumbs(make_uint2(words.x, words.y), w), q);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc = fmaf(xv[8 * w + j], fmaf(q[j], mul, add), acc);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      float q[8];
+      DecodeNibbles(BlockWord(words, w), q);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc = fmaf(xv[8 * w + j], q[j] * scale, acc);
+      }
+    }
+  }
+  return acc;
+}
+
+// acc[i] += the dot product of the block's activations x[0..32) with row i's
+// weights of input block `block`, for the tile's rows; rows past the tile
+// keep their sums.
+//
+// AccumulateTileWithTid's block takes every row's products of columns 0 to 7,
+// then of 8 to 15, and so on, so that no product is formed before every row's
+// weights are in. This walk loads the block's activations once and finishes
+// one row after the other, with the weights of the next kDownRowsAhead rows
+// asked for: a row needs its own weights alone, so the rows that have arrived
+// are done while the later ones are on their way. Both add a row's products
+// in the same order. `no_bits` is zero, from a source the compiler cannot
+// fold (DownRowAfter): the walk ties each row to the sum of the row before
+// it.
+template <int TileRows, bool kCompact, int kBits>
+__device__ __forceinline__ void AccumulateDownBlock(const WeightTile& tile,
+                                                    const float* x, int block,
+                                                    int centered,
+                                                    uint32_t no_bits,
+                                                    float acc[TileRows]) {
+  static_assert(kBits == 4 || (kBits == 2 && kCompact),
+                "INT2 tiles carry compact scales");
+  // The first rows' weights and the block's activations, then a row at a
+  // time, another row's weights asked for as each row is taken.
+  DownRow rows[TileRows];
+#pragma unroll
+  for (int i = 0; i < TileRows; ++i) {
+    if (i < kDownRowsAhead) {
+      rows[i] = LoadDownRow<kCompact, kBits>(tile, block, i);
+    }
+  }
+  float xv[kBlock];
+#pragma unroll
+  for (int k = 0; k < kBlock / 4; ++k) {
+    const float4 v = __ldg(reinterpret_cast<const float4*>(x) + k);
+    xv[4 * k] = v.x;
+    xv[4 * k + 1] = v.y;
+    xv[4 * k + 2] = v.z;
+    xv[4 * k + 3] = v.w;
+  }
+  // The row before's sum with every bit cleared: what makes a row's weights
+  // wait for that sum (DownRowAfter). The first row waits for none.
+  uint32_t after = 0;
+#pragma unroll
+  for (int i = 0; i < TileRows; ++i) {
+    const DownRow row = DownRowAfter(rows[i], after);
+    acc[i] = AccumulateDownRow<kBits>(row.words,
+                                      DownBlockScale<kCompact>(row.scale_code),
+                                      centered, xv, acc[i]);
+    after = __float_as_uint(acc[i]) & no_bits;
+    if (i + kDownRowsAhead < TileRows) {
+      rows[i + kDownRowsAhead] =
+          LoadDownRow<kCompact, kBits>(tile, block, i + kDownRowsAhead);
+    }
+  }
+}
+
 // Gate activations of a gated feed-forward: act(gate) * up, with the tanh
 // approximation (1) or the exact erf form (2) of GELU, or SiLU (3).
 __device__ __forceinline__ float Gelu(float x, int gate) {

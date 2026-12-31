@@ -30,6 +30,9 @@
 // pure function of the layer graph, with no TensorRT, CUDA or LiteRT types; the
 // builder extracts the graph from its network and adds the layers
 // (windowed_moe_lowering.inc).
+//
+// The prefetch of a streamed LUT-MoE layer is anchored the same way, and
+// ahead of the layers that run beside it and its experts as well.
 
 #include <cstddef>
 #include <cstdint>
@@ -219,15 +222,37 @@ inline std::vector<uint8_t> Reach(
 // reads): the same over the other outputs of the layers that produce the
 // sources.
 //
+// Tier 3, for the prefetch of a streamed LUT-MoE layer only (`lut_prefetch`:
+// `moe_layers` are then its stream layers, whose inputs 1 and 2 are routing
+// uses). The experts of such a layer may take their own input from the tensor
+// the router's branch forks from: the router reads the state before the layer
+// that mixes it, and so do the experts. The mixer is then on no way to the MoE
+// layer. It runs beside the router and the experts, its result meets theirs
+// downstream of the MoE layer, and tiers 1 and 2 leave it free to run first.
+// With
+//  - a layer joining the MoE layers when it is live and a descendant of a live
+//    MoE layer,
+//  - the bypass consumers of a tensor being its live consumers that are
+//    neither `router`, an ancestor of it nor a descendant of it, are not
+//    router-only, and are ancestors of a live MoE layer or of a layer that
+//    joins them (an eligible trunk consumer is one),
+//  - the stem being the tensors that the layers producing the sources read,
+//    without the outputs of routers and the tensors constants alone determine,
+// each anchorable source or stem tensor with a bypass consumer is a site, with
+// its bypass edges. Tier 3 only adds: every site and edge of tiers 1 and 2
+// stays.
+//
 // Rewiring a site's edges to a layer that reads the site's tensor and an
-// output of `router` adds no cycle: every new path runs from `router` to an
-// eligible consumer, and none of those is an ancestor of `router`. Planning
-// `router` again right after that has no site: a live MoE layer downstream of
-// `router` makes `router` live before, so the new layer changes which layers
-// are live, router-only or on the way to an MoE layer for none of the others,
-// and it is a descendant of `router` itself. (Not so across routers: behind
-// another router's anchor on the same tensor, the first router would be
-// planned an anchor more. Each router is planned once.)
+// output of `router` adds no cycle and leaves the ancestors of `router` as
+// they are: the tensor of a site is a network input or an output of an
+// ancestor of `router`, every new path runs from `router` to a rewired
+// consumer, and none of those is an ancestor of `router`. Planning `router`
+// again right after that has no site: a live MoE layer downstream of `router`
+// makes `router` live before, so the new layer changes which layers are live,
+// router-only, on the way to an MoE layer or to a layer that joins them for
+// none of the others, and it is a descendant of `router` itself. (Not so
+// across routers: behind another router's anchor on the same tensor, the
+// first router would be planned an anchor more. Each router is planned once.)
 //
 // No site, with `skip_reason`: "invalid_graph" (an index out of range, a
 // tensor with two producers, a cycle), "no_moe" (an MoE layer that is not
@@ -419,6 +444,74 @@ inline RouterAnchorPlan PlanWindowedRouterAnchor(
       }
     }
     add_sites(is_fork_output);
+  }
+  // Tier 3, for a LUT prefetch: the bypass consumers of the sources and of
+  // the stem.
+  if (lut_prefetch) {
+    // The ancestors of the layers that join the MoE layers.
+    std::vector<uint8_t> join_ancestor(num_layers, 0);
+    std::vector<int32_t> pending;
+    for (const int32_t moe : moe_layers) {
+      if (!live[moe]) continue;
+      const std::vector<uint8_t> downstream =
+          internal::Reach(moe, maps.successors);
+      for (int32_t layer = 0; layer < num_layers; ++layer) {
+        if (downstream[layer] && live[layer]) pending.push_back(layer);
+      }
+    }
+    while (!pending.empty()) {
+      const int32_t layer = pending.back();
+      pending.pop_back();
+      for (const int32_t producer : maps.predecessors[layer]) {
+        if (join_ancestor[producer]) continue;
+        join_ancestor[producer] = 1;
+        pending.push_back(producer);
+      }
+    }
+    // In (layer, input) order, as the consumers are.
+    const auto bypass_edges = [&](int32_t tensor) {
+      std::vector<RouterAnchorEdge> edges;
+      for (const RouterAnchorEdge& edge : maps.consumers[tensor]) {
+        const int32_t layer = edge.layer;
+        if (live[layer] && !router_or_ancestor[layer] &&
+            !router_descendant[layer] && !router_only[layer] &&
+            (moe_ancestor[layer] || join_ancestor[layer])) {
+          edges.push_back(edge);
+        }
+      }
+      return edges;
+    };
+    // The stem.
+    std::vector<uint8_t> is_stem(num_tensors, 0);
+    for (int32_t tensor = 0; tensor < num_tensors; ++tensor) {
+      if (!is_source[tensor] || maps.producer[tensor] < 0) continue;
+      for (const int32_t input : graph.layers[maps.producer[tensor]].inputs) {
+        if (input < 0) continue;
+        const int32_t producer = maps.producer[input];
+        if (producer >= 0 && (is_router[producer] || constant[producer])) {
+          continue;
+        }
+        is_stem[input] = 1;
+      }
+    }
+    // The sites of tiers 1 and 2 are sorted by tensor, and so is the result.
+    // The bypass edges of a site's tensor hold the site's edges, as an
+    // eligible trunk consumer is a bypass consumer; a site on a tensor that
+    // is neither a source nor of the stem keeps its edges.
+    std::vector<RouterAnchorSite> sites;
+    size_t planned = 0;
+    for (int32_t tensor = 0; tensor < num_tensors; ++tensor) {
+      std::vector<RouterAnchorEdge> edges;
+      if ((is_source[tensor] || is_stem[tensor]) && graph.anchorable[tensor]) {
+        edges = bypass_edges(tensor);
+      }
+      if (planned < plan.sites.size() && plan.sites[planned].tensor == tensor) {
+        if (edges.empty()) edges = std::move(plan.sites[planned].edges);
+        ++planned;
+      }
+      if (!edges.empty()) sites.push_back({tensor, std::move(edges)});
+    }
+    plan.sites = std::move(sites);
   }
   if (!plan.sites.empty()) return plan;
 
