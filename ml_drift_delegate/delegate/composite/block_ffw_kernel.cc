@@ -1345,9 +1345,10 @@ absl::Status AddBlockFfwEdgeFc(GpuModelBuilder* builder,
       ::ml_drift::CreateFullyConnectedExternalWeights(
           gpu_info, precision, ref_src_desc, ref_dst_desc, ref_weights,
           /*bias=*/nullptr, &ref_dst_shape));
-  const int wg_y = reference.work_group_size_.y;
-  if (reference.work_group_size_.z != 1 || wg_y <= 1 ||
-      (wg_y & (wg_y - 1)) != 0) {
+  const ::ml_drift::int3 ref_wg_size(reference.GetConfig().wg_x,
+                                     reference.GetConfig().wg_y, 1);
+  const int wg_y = ref_wg_size.y;
+  if (wg_y <= 1 || (wg_y & (wg_y - 1)) != 0) {
     return absl::UnimplementedError(
         "BlockFfwEdgeFc requires work_group_size.z == 1 and power-of-2 "
         "work_group_size.y > 1.");
@@ -1392,8 +1393,7 @@ absl::Status AddBlockFfwEdgeFc(GpuModelBuilder* builder,
                                 : DataType::kFloat32;
   const bool use_fma = ::ml_drift::fc::UseFMA(gpu_info);
   const bool has_zp = w0.zero_point.has_value();
-  const std::string reduction_size =
-      std::to_string(reference.work_group_size_.y);
+  const std::string reduction_size = std::to_string(ref_wg_size.y);
   const bool src_has_batch = src.tensor_desc.HasAxis(Axis::kBatch);
   const bool dst_has_batch = dst.tensor_desc.HasAxis(Axis::kBatch);
 
@@ -1494,8 +1494,7 @@ absl::Status AddBlockFfwEdgeFc(GpuModelBuilder* builder,
   }
 
   c += "  }\n";  // end if (dst_s < dst_end_slice)
-  absl::StrAppend(&c, "  __local AccType temp[",
-                  reference.work_group_size_.x * reference.work_group_size_.y,
+  absl::StrAppend(&c, "  __local AccType temp[", ref_wg_size.x * ref_wg_size.y,
                   "];\n");
   c += ::ml_drift::fc::GetReductionCode(/*first=*/0, /*last=*/0,
                                         /*local_batch_size=*/1, "tid.x",
@@ -1523,7 +1522,7 @@ absl::Status AddBlockFfwEdgeFc(GpuModelBuilder* builder,
   }
   c += "}\n";
 
-  op->work_group_size_ = reference.work_group_size_;
+  op->work_group_size_ = ref_wg_size;
   op->compiler_options_ = reference.compiler_options_;
   op->code_ = absl::StrReplaceAll(
       c, {{"SType", ::ml_drift::ToUclDataType(data_type, 1)},
