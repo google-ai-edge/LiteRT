@@ -205,6 +205,7 @@ def _dawn_repo_impl(rctx):
         src = rctx.path(".")
         rctx.download_and_extract(
             url = "https://github.com/google/dawn/archive/v%s.tar.gz" % _DAWN_VERSION,
+            sha256 = "8f2db59ad449043f5c80ac3d397963004c5ffa971bcc4ac50d53a0830aa485c1",
             stripPrefix = "dawn-" + _DAWN_VERSION,
         )
         bash = rctx.getenv(_ENV_SH) or "bash"
