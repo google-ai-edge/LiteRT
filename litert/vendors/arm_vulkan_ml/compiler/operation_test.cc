@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 
@@ -917,6 +922,113 @@ struct OpFixture {
         BufferRef<uint8_t>(bytes.data(), bytes.size()));
   }
 };
+
+TEST(OperationTest, Padv2CompilesConstantInt64PaddingsThatFitInt32) {
+  for (auto type : {tflite::TensorType_INT8, tflite::TensorType_INT16,
+                    tflite::TensorType_FLOAT32}) {
+    SCOPED_TRACE(static_cast<int>(type));
+    OpFixture f(tflite::BuiltinOperator_PADV2);
+    const int input = f.Tensor(type, {2, 3}, .125f, 0);
+    const int paddings = f.Constant<int64_t>(
+        tflite::TensorType_INT64, {2, 2}, {1, 0, 0, 1});
+    const int fill = type == tflite::TensorType_INT8
+                         ? f.Constant<int8_t>(type, {}, {5}, .125f, 0)
+                     : type == tflite::TensorType_INT16
+                         ? f.Constant<int16_t>(type, {}, {5}, .125f, 0)
+                         : f.Constant<float>(type, {}, {2.5f});
+    const int output = f.Tensor(type, {3, 4}, .125f, 0);
+    f.op->inputs = {input, paddings, fill};
+    f.op->outputs = {output};
+    f.graph->inputs = {input};
+    f.graph->outputs = {output};
+    auto model = f.Load();
+    ASSERT_TRUE(model);
+    auto subgraph = model->Subgraph(0);
+    ASSERT_TRUE(subgraph);
+    std::string reason;
+    auto plan = AnalyzeOperation(subgraph->Ops()[0], reason);
+    ASSERT_TRUE(plan) << reason;
+    EXPECT_EQ(plan->runtime_inputs, (std::vector<int>{0}));
+    EXPECT_TRUE(CompilePartition(*subgraph, reason)) << reason;
+  }
+}
+
+TEST(OperationTest, Padv2RejectsInvalidInt64Paddings) {
+  for (auto type : {tflite::TensorType_INT8, tflite::TensorType_INT16,
+                    tflite::TensorType_FLOAT32}) {
+    for (int variant = 0; variant < 5; ++variant) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(variant);
+      OpFixture f(tflite::BuiltinOperator_PADV2);
+      const int input = f.Tensor(type, {2, 3}, .125f, 0);
+      const int64_t invalid =
+          variant == 0 ? int64_t{std::numeric_limits<int32_t>::max()} + 1
+                       : int64_t{std::numeric_limits<int32_t>::min()} - 1;
+      const std::vector<int32_t> padding_shape =
+          variant == 3 ? std::vector<int32_t>{1, 4}
+          : variant == 4 ? std::vector<int32_t>{2, 1, 2}
+                         : std::vector<int32_t>{2, 2};
+      const int paddings = variant == 2
+                               ? f.Tensor(tflite::TensorType_INT64, {2, 2})
+                               : f.Constant<int64_t>(
+                                     tflite::TensorType_INT64, padding_shape,
+                                     {variant < 2 ? invalid : 1, 0, 0, 1});
+      const int fill = type == tflite::TensorType_INT8
+                           ? f.Constant<int8_t>(type, {}, {5}, .125f, 0)
+                       : type == tflite::TensorType_INT16
+                           ? f.Constant<int16_t>(type, {}, {5}, .125f, 0)
+                           : f.Constant<float>(type, {}, {2.5f});
+      const int output = f.Tensor(type, {3, 4}, .125f, 0);
+      f.op->inputs = {input, paddings, fill};
+      f.op->outputs = {output};
+      f.graph->inputs = variant == 2 ? std::vector<int32_t>{input, paddings}
+                                     : std::vector<int32_t>{input};
+      f.graph->outputs = {output};
+      auto model = f.Load();
+      ASSERT_TRUE(model);
+      auto subgraph = model->Subgraph(0);
+      ASSERT_TRUE(subgraph);
+      std::string reason;
+      EXPECT_FALSE(AnalyzeOperation(subgraph->Ops()[0], reason));
+    }
+  }
+}
+
+TEST(OperationTest, Padv2RejectsRank6Input) {
+  for (auto type : {tflite::TensorType_INT8, tflite::TensorType_INT16,
+                    tflite::TensorType_FLOAT32}) {
+    for (auto padding_type : {tflite::TensorType_INT32,
+                              tflite::TensorType_INT64}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      SCOPED_TRACE(static_cast<int>(padding_type));
+      OpFixture f(tflite::BuiltinOperator_PADV2);
+      const int input = f.Tensor(type, {1, 1, 1, 1, 2, 3}, .125f, 0);
+      const int paddings = padding_type == tflite::TensorType_INT32
+                               ? f.Constant<int32_t>(
+                                     padding_type, {6, 2},
+                                     {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1})
+                               : f.Constant<int64_t>(
+                                     padding_type, {6, 2},
+                                     {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1});
+      const int fill = type == tflite::TensorType_INT8
+                           ? f.Constant<int8_t>(type, {}, {5}, .125f, 0)
+                       : type == tflite::TensorType_INT16
+                           ? f.Constant<int16_t>(type, {}, {5}, .125f, 0)
+                           : f.Constant<float>(type, {}, {2.5f});
+      const int output = f.Tensor(type, {1, 1, 1, 1, 3, 4}, .125f, 0);
+      f.op->inputs = {input, paddings, fill};
+      f.op->outputs = {output};
+      f.graph->inputs = {input};
+      f.graph->outputs = {output};
+      auto model = f.Load();
+      ASSERT_TRUE(model);
+      auto subgraph = model->Subgraph(0);
+      ASSERT_TRUE(subgraph);
+      std::string reason;
+      EXPECT_FALSE(AnalyzeOperation(subgraph->Ops()[0], reason)) << reason;
+    }
+  }
+}
 
 TEST(OperationTest,
      FloatAndQuantizedConvolutionsAndDepthwiseConvolutionsCompileAndValidate) {
