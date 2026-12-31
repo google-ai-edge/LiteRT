@@ -307,7 +307,7 @@ apple_static_xcframework(
 #
 # bazel build -c opt --config=ios //litert/swift:TensorFlowLiteC
 apple_static_xcframework(
-    name = "TensorFlowLiteC",
+    name = "TensorFlowLiteC_raw",
     bundle_name = "TensorFlowLiteC",
     # Like `:CLiteRT`, the Simulator slice is arm64 only, so running in the
     # Simulator requires an Apple silicon Mac.
@@ -324,9 +324,38 @@ apple_static_xcframework(
     public_hdrs = [
         ":TensorFlowLiteC_headers",
     ],
+    visibility = ["//visibility:private"],
     deps = [
         ":TensorFlowLiteC_objc",
     ],
+)
+
+# rules_apple writes only the XCFramework's root plist for static frameworks.
+# Xcode 27 validates the embedded framework after injecting a stub binary.
+genrule(
+    name = "TensorFlowLiteC",
+    srcs = [
+        ":CLiteRT_info_plist",
+        ":TensorFlowLiteC_raw",
+    ],
+    outs = ["TensorFlowLiteC.xcframework.zip"],
+    cmd = """
+python3 - <<'PYTHON'
+import plistlib
+import shutil
+import zipfile
+from pathlib import Path
+
+plist = Path("$(location :CLiteRT_info_plist)").read_bytes().replace(b"CLiteRT", b"TensorFlowLiteC")
+shutil.copyfile("$(location :TensorFlowLiteC_raw)", "$@")
+with zipfile.ZipFile("$@", "a") as archive:
+    root = "TensorFlowLiteC.xcframework"
+    manifest = plistlib.loads(archive.read(root + "/Info.plist"))
+    for library in manifest["AvailableLibraries"]:
+        path = "/".join([root, library["LibraryIdentifier"], library["LibraryPath"], "Info.plist"])
+        archive.writestr(zipfile.ZipInfo(path), plist)
+PYTHON
+    """,
 )
 
 # The delegate headers are vended by their own xcframeworks but include the
