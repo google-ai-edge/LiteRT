@@ -240,11 +240,13 @@ cc_library(
     linkstatic = True,
     deps = [
         ":file_util",
-        ":flexbuffers_util",
         ":mmap_handle",
         ":moe_delegate_kernel",
         ":qsa_delegate_kernel",
         ":quantization_util",
+        ":runtime_bmm_delegate_kernel",
+        ":runtime_delegate_kernel_util",
+        ":runtime_sdpa_delegate_kernel",
         ":tflite_with_xnnpack_dynamic_fully_connected",  # buildcleaner: keep
         ":tflite_with_xnnpack_logging",  # buildcleaner: keep
         ":tflite_with_xnnpack_qs8",  # buildcleaner: keep
@@ -294,11 +296,13 @@ cc_library(
     linkstatic = True,
     deps = [
         ":file_util",
-        ":flexbuffers_util",
         ":mmap_handle",
         ":moe_delegate_kernel",
         ":qsa_delegate_kernel",
         ":quantization_util",
+        ":runtime_bmm_delegate_kernel",
+        ":runtime_delegate_kernel_util",
+        ":runtime_sdpa_delegate_kernel",
         ":weight_cache",
         "//tflite:array",
         "//tflite:kernel_api",
@@ -1378,6 +1382,7 @@ cc_library(
     copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"] + MOE_VECTORIZE_HINT_COPTS,
     deps = [
         ":moe_block_scale",
+        ":runtime_delegate_kernel_util",
         "//tflite:builtin_ops",
         "//tflite/c:common",
         "//tflite/core/c:common",
@@ -1398,11 +1403,64 @@ cc_library(
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"],
     deps = [
+        ":runtime_delegate_kernel_util",
         "//tflite:builtin_ops",
         "//tflite/core/c:common",
         "//tflite/kernels:kernel_util",
         "//tflite/kernels/internal:tensor_ctypes",
         "@FP16",
+        "@XNNPACK",
+        "@flatbuffers//:runtime_cc",
+        "@pthreadpool",
+    ],
+)
+
+cc_library(
+    name = "runtime_delegate_kernel_util",
+    srcs = ["runtime_delegate_kernel_util.cc"],
+    hdrs = ["runtime_delegate_kernel_util.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"],
+    deps = [
+        ":flexbuffers_util",
+        "//tflite:builtin_ops",
+        "//tflite/core/c:common",
+        "//tflite/kernels:kernel_util",
+        "@XNNPACK",
+        "@flatbuffers//:runtime_cc",
+        "@pthreadpool",
+    ],
+)
+
+cc_library(
+    name = "runtime_bmm_delegate_kernel",
+    srcs = ["runtime_bmm_delegate_kernel.cc"],
+    hdrs = ["runtime_bmm_delegate_kernel.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"],
+    deps = [
+        ":runtime_delegate_kernel_util",
+        "//tflite:builtin_ops",
+        "//tflite/core:subgraph",
+        "//tflite/core/c:common",
+        "//tflite/kernels:kernel_util",
+        "@XNNPACK",
+        "@flatbuffers//:runtime_cc",
+        "@pthreadpool",
+    ],
+)
+
+cc_library(
+    name = "runtime_sdpa_delegate_kernel",
+    srcs = ["runtime_sdpa_delegate_kernel.cc"],
+    hdrs = ["runtime_sdpa_delegate_kernel.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"],
+    deps = [
+        ":runtime_delegate_kernel_util",
+        "//tflite:builtin_ops",
+        "//tflite/core/c:common",
+        "//tflite/kernels:kernel_util",
         "@XNNPACK",
         "@flatbuffers//:runtime_cc",
         "@pthreadpool",
@@ -1805,6 +1863,30 @@ cc_test(
         "//tflite/schema:schema_fbs",
         "@com_google_googletest//:gtest",
         "@eigen_archive//:eigen3",
+        "@flatbuffers",
+    ],
+)
+
+cc_test(
+    name = "odml_runtime_bmm_test",
+    srcs = ["odml_runtime_bmm_test.cc"],
+    linkopts = select({
+        "@org_tensorflow//tensorflow:emscripten": EMSCRIPTEN_LINKOPTS,
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":test_main",
+        ":xnnpack_delegate_test_mode",
+        "//tflite:framework",
+        "//tflite:version",
+        "//tflite/c:c_api_types",
+        "//tflite/converter/schema:schema_conversion_utils",
+        "//tflite/core:framework",
+        "//tflite/core/c:common",
+        "//tflite/core/kernels:builtin_ops",
+        "//tflite/kernels:kernel_util",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest",
         "@flatbuffers",
     ],
 )
