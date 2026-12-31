@@ -26,6 +26,7 @@
 #include <limits>
 #include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -528,6 +529,67 @@ TEST(TensorUtilsTest, WriteOutputBuffersToFilesSuccess) {
     std::string file_path =
         (std::filesystem::path(std::string(temp_dir.Str())) /
          (std::string(name) + ".raw"))
+            .string();
+    LITERT_ASSERT_OK_AND_ASSIGN(auto read_bytes,
+                                ReadTensorDataFromRawFile(file_path));
+    EXPECT_EQ(read_bytes, expected_bytes[i]);
+  }
+}
+
+TEST(TensorUtilsTest, WriteOutputBuffersToFilesWritesPackedSizeWhenPadded) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto env, Environment::Create({}));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto compiled_model,
+      CompiledModel::Create(
+          env, testing::GetTestFilePath("simple_quantized_ops.tflite"),
+          HwAccelerators::kCpu));
+
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto output_names,
+      compiled_model.GetSignatureOutputNames(/*signature_index=*/0));
+  ASSERT_FALSE(output_names.empty());
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      auto default_buffers,
+      compiled_model.CreateOutputBuffers(/*signature_index=*/0));
+  ASSERT_EQ(default_buffers.size(), output_names.size());
+
+  constexpr size_t kExtraPaddingBytes = 32;
+  std::vector<TensorBuffer> padded_buffers;
+  padded_buffers.reserve(default_buffers.size());
+  std::vector<std::vector<char>> expected_bytes(default_buffers.size());
+  for (size_t i = 0; i < default_buffers.size(); ++i) {
+    LITERT_ASSERT_OK_AND_ASSIGN(auto tensor_type,
+                                default_buffers[i].TensorType());
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t packed_size,
+                                default_buffers[i].PackedSize());
+    ASSERT_GT(packed_size, 0);
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto padded, TensorBuffer::CreateManaged(
+                         env, TensorBufferType::kHostMemory, tensor_type,
+                         packed_size + kExtraPaddingBytes));
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t padded_packed_size, padded.PackedSize());
+    EXPECT_EQ(padded_packed_size, packed_size);
+    LITERT_ASSERT_OK_AND_ASSIGN(size_t alloc_size, padded.Size());
+    ASSERT_GE(alloc_size, packed_size + kExtraPaddingBytes);
+    expected_bytes[i].assign(packed_size, static_cast<char>(i + 3));
+    LITERT_ASSERT_OK_AND_ASSIGN(void* ptr,
+                                padded.Lock(TensorBuffer::LockMode::kWrite));
+    auto* dst = static_cast<char*>(ptr);
+    std::fill_n(dst, alloc_size, static_cast<char>(0x5A));
+    std::copy(expected_bytes[i].begin(), expected_bytes[i].end(), dst);
+    LITERT_ASSERT_OK(padded.Unlock());
+    padded_buffers.push_back(std::move(padded));
+  }
+
+  LITERT_ASSERT_OK_AND_ASSIGN(auto temp_dir,
+                              testing::UniqueTestDirectory::Create());
+  LITERT_EXPECT_OK(WriteOutputBuffersToFiles(
+      compiled_model, /*signature_index=*/0, padded_buffers, temp_dir.Str()));
+
+  for (size_t i = 0; i < output_names.size(); ++i) {
+    std::string file_path =
+        (std::filesystem::path(std::string(temp_dir.Str())) /
+         (std::string(output_names[i]) + ".raw"))
             .string();
     LITERT_ASSERT_OK_AND_ASSIGN(auto read_bytes,
                                 ReadTensorDataFromRawFile(file_path));

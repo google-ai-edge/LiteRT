@@ -331,7 +331,7 @@ Expected<void> WriteOutputBuffersToFiles(
   for (size_t i = 0; i < output_names.size(); ++i) {
     const auto output_name = output_names[i];
     auto& output_buffer = output_buffers[i];
-    LITERT_ASSIGN_OR_RETURN(size_t buffer_size, output_buffer.Size());
+    LITERT_ASSIGN_OR_RETURN(size_t packed_size, output_buffer.PackedSize());
     LITERT_ASSIGN_OR_RETURN(void* host_mem_addr,
                             output_buffer.Lock(TensorBuffer::LockMode::kRead));
     absl::Cleanup unlock = [&output_buffer] { output_buffer.Unlock(); };
@@ -343,14 +343,16 @@ Expected<void> WriteOutputBuffersToFiles(
                         absl::StrFormat("Failed to open output file %s.",
                                         output_file_path.string()));
     }
-    file.write(static_cast<const char*>(host_mem_addr), buffer_size);
+    if (packed_size > 0) {
+      file.write(static_cast<const char*>(host_mem_addr), packed_size);
+    }
     file.close();
     if (!file) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                         absl::StrFormat("Failed to write output file %s.",
                                         output_file_path.string()));
     }
-    ABSL_LOG(INFO) << "Wrote output " << output_name << " (" << buffer_size
+    ABSL_LOG(INFO) << "Wrote output " << output_name << " (" << packed_size
                    << " bytes) to " << output_file_path;
   }
   return {};
