@@ -38,14 +38,17 @@ class BaseAddOpModel : public SingleOpModel {
  public:
   BaseAddOpModel(const TensorData& input1, const TensorData& input2,
                  const TensorData& output,
-                 ActivationFunctionType activation_type) {
+                 ActivationFunctionType activation_type, bool allocate = true) {
     input1_ = AddInput(input1);
     input2_ = AddInput(input2);
     output_ = AddOutput(output);
     SetBuiltinOp(BuiltinOperator_ADD, BuiltinOptions_AddOptions,
                  CreateAddOptions(builder_, activation_type).Union());
     SetBypassDefaultDelegates();
-    BuildInterpreter({GetShape(input1_), GetShape(input2_)});
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/true,
+                     /*allocate_and_delegate=*/allocate);
   }
 
   BaseAddOpModel(TensorType type, const std::vector<int>& input1_shape,
@@ -1203,6 +1206,33 @@ TEST(QuantizedAddOpModel, QuantizedWithGenericdBroadcastInt8) {
 
 TEST(QuantizedAddOpModel, QuantizedWithGenericdBroadcastInt16) {
   QuantizedWithGenericBroadcast<TensorType_INT16, int16_t>();
+}
+
+TEST(QuantizedAddOpModel, InvalidScaleRejectedInPrepare) {
+  const float invalid_scales[] = {0.0f, -0.5f,
+                                  std::numeric_limits<float>::infinity(),
+                                  std::numeric_limits<float>::quiet_NaN()};
+  for (TensorType type :
+       {TensorType_UINT8, TensorType_INT8, TensorType_INT16}) {
+    for (float bad_scale : invalid_scales) {
+      for (int bad_tensor = 0; bad_tensor < 3; ++bad_tensor) {
+        // SingleOpModel adds a tensor with a zero scale without quantization
+        // parameters, and an int16 ADD whose first input is not quantized is
+        // a plain integer add, which does not use the scales.
+        if (type == TensorType_INT16 && bad_tensor == 0 && bad_scale == 0.0f) {
+          continue;
+        }
+        std::vector<TensorData> tensors(
+            3, TensorData(type, {1, 4}, 0.0f, 0.0f, 0.5f, 0));
+        tensors[bad_tensor].scale = bad_scale;
+        IntegerAddOpModel m(tensors[0], tensors[1], tensors[2],
+                            ActivationFunctionType_NONE, /*allocate=*/false);
+        EXPECT_EQ(m.AllocateTensors(), kTfLiteError)
+            << EnumNameTensorType(type) << " with scale " << bad_scale
+            << " on tensor " << bad_tensor;
+      }
+    }
+  }
 }
 
 }  // namespace

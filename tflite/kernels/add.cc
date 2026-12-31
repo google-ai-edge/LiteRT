@@ -18,6 +18,7 @@ limitations under the License.
 #include <stdint.h>
 
 #include <algorithm>
+#include <cmath>
 
 #include "tflite/core/c/builtin_op_data.h"
 #include "tflite/core/c/c_api_types.h"
@@ -109,6 +110,21 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_TYPES_EQ(context, input1->type, input2->type);
   output->type = input2->type;
 
+  const bool input_quantized =
+      input1->quantization.type != kTfLiteNoQuantization;
+
+  if (output->type == kTfLiteUInt8 || output->type == kTfLiteInt8 ||
+      (output->type == kTfLiteInt16 && input_quantized)) {
+    // The quantized paths below derive their rescaling multipliers from these
+    // scales, which must therefore be positive and finite.
+    TF_LITE_ENSURE(context, input1->params.scale > 0.0f &&
+                                std::isfinite(input1->params.scale));
+    TF_LITE_ENSURE(context, input2->params.scale > 0.0f &&
+                                std::isfinite(input2->params.scale));
+    TF_LITE_ENSURE(context, output->params.scale > 0.0f &&
+                                std::isfinite(output->params.scale));
+  }
+
   const bool requires_broadcast = !HaveSameShapes(input1, input2);
 
   TfLiteIntArray* output_size = nullptr;
@@ -136,8 +152,6 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   int input1_scale_log2_rounded{0};
   int input2_scale_log2_rounded{0};
   int output_scale_log2_rounded{0};
-
-  bool input_quantized = input1->quantization.type != kTfLiteNoQuantization;
 
   if (input1->type == kTfLiteInt16 && input2->type == kTfLiteInt16 &&
       output->type == kTfLiteInt16 && input_quantized) {
