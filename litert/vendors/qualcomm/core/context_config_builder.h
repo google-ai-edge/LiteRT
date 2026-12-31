@@ -154,10 +154,29 @@ class HtpInitAccelerationConfig {
   QnnHtpContext_CustomConfig_t config_;
 };
 
+class HtpExtendedUdmaConfig {
+ public:
+  explicit HtpExtendedUdmaConfig(bool enabled)
+      : config_(QNN_HTP_CONTEXT_CUSTOM_CONFIG_INIT) {
+    config_.option = QNN_HTP_CONTEXT_CONFIG_OPTION_USE_EXTENDED_UDMA;
+    config_.useExtendedUdma = enabled;
+  }
+
+  QnnContext_Config_t BuildQnnConfig() {
+    QnnContext_Config_t config = QNN_CONTEXT_CONFIG_INIT;
+    config.option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM;
+    config.customConfig = &config_;
+    return config;
+  }
+
+ private:
+  QnnHtpContext_CustomConfig_t config_;
+};
+
 using ContextConfigVariant =
     std::variant<PriorityConfig, EnableGraphsConfig, GpuPerformanceConfig,
                  HtpWeightSharingConfig, HtpFileReadMemoryBudgetConfig,
-                 HtpInitAccelerationConfig>;
+                 HtpInitAccelerationConfig, HtpExtendedUdmaConfig>;
 
 class ContextConfigsBuilder;
 
