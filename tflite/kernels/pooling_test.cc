@@ -481,6 +481,25 @@ TEST(QuantizedPoolingOpTest, SymmetricAveragePool16) {
               ElementsAreArray({(44 - 128) * 256, (92 - 128) * 256}));
 }
 
+TEST(QuantizedPoolingOpTest, SymmetricAveragePool16LargeWindow) {
+  for (int size : {256, 257}) {
+    SCOPED_TRACE(size);
+    SymmetricQuantizedPoolingOpModel16 m(
+        BuiltinOperator_AVERAGE_POOL_2D,
+        /*input=*/{TensorType_INT16, {1, size, size, 2}, 0, 0, 1, 0},
+        /*filter_width=*/size, /*filter_height=*/size,
+        /*output=*/{TensorType_INT16, {}, 0, 0, 1, 0});
+    std::vector<float> input(size * size * 2);
+    for (int i = 0; i < size * size; ++i) {
+      input[2 * i] = -32768;
+      input[2 * i + 1] = 32767;
+    }
+    m.SetInput(input);
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetOutput(), ElementsAreArray({-32768, 32767}));
+  }
+}
+
 // Test quantized AveragePool with int8 input and output. The input is the same
 // as the uint8 test QuantizedPoolingOpTest.AveragePool. The float output is
 // identical to uint8 test and quantized output is identical to uint8 test with
