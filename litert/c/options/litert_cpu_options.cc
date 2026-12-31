@@ -27,6 +27,7 @@
 struct LrtCpuOptions {
   std::optional<LiteRtCpuKernelMode> kernel_mode;
   std::optional<bool> enable_ynnpack;
+  std::optional<bool> ynnpack_static_shape;
   std::optional<int32_t> num_threads;
   std::optional<uint32_t> flags;
   std::optional<std::string> weight_cache_file_path;
@@ -89,6 +90,10 @@ LiteRtStatus LrtGetOpaqueCpuOptionsData(const LrtCpuOptions* options,
   if (options->enable_ynnpack.has_value()) {
     LITERT_RETURN_IF_ERROR(
         encoder.EncodeBool("enable_ynnpack", *options->enable_ynnpack));
+  }
+  if (options->ynnpack_static_shape.has_value()) {
+    LITERT_RETURN_IF_ERROR(encoder.EncodeBool("ynnpack_static_shape",
+                                              *options->ynnpack_static_shape));
   }
   if (options->num_threads.has_value()) {
     LITERT_RETURN_IF_ERROR(
@@ -164,6 +169,27 @@ LiteRtStatus LrtGetCpuOptionsEnableYNNPack(const LrtCpuOptions* options,
     return kLiteRtStatusErrorNotFound;
   }
   *enable_ynnpack = *options->enable_ynnpack;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtSetCpuOptionsYNNPackStaticShape(LrtCpuOptions* options,
+                                                bool static_shape) {
+  LITERT_ENSURE(options != nullptr, kLiteRtStatusErrorInvalidArgument,
+                "options is null.");
+  options->ynnpack_static_shape = static_shape;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LrtGetCpuOptionsYNNPackStaticShape(const LrtCpuOptions* options,
+                                                bool* const static_shape) {
+  LITERT_ENSURE(options != nullptr, kLiteRtStatusErrorInvalidArgument,
+                "options is null.");
+  LITERT_ENSURE(static_shape != nullptr, kLiteRtStatusErrorInvalidArgument,
+                "static_shape is null.");
+  if (!options->ynnpack_static_shape.has_value()) {
+    return kLiteRtStatusErrorNotFound;
+  }
+  *static_shape = *options->ynnpack_static_shape;
   return kLiteRtStatusOk;
 }
 
