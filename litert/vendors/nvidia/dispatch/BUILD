@@ -411,6 +411,7 @@ litert_dispatch_api(
         "cuda_buffer_host_cache.h",
         "decode_slot_bindings.h",
         "draft_chain.h",
+        "dump_output_filter.h",
         "dump_outputs_spec.h",
         "fused_topk_registry.h",
         "in_place_state.h",
@@ -637,6 +638,18 @@ cc_test(
     srcs = [
         "dump_outputs_spec.h",
         "dump_outputs_spec_test.cc",
+    ],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Which outputs the dispatch's dumps take as state and as logits: needs no GPU.
+cc_test(
+    name = "dump_output_filter_test",
+    srcs = [
+        "dump_output_filter.h",
+        "dump_output_filter_test.cc",
     ],
     deps = [
         "@com_google_googletest//:gtest_main",

@@ -105,6 +105,7 @@
 #include "litert/vendors/nvidia/dispatch/deferred_run_c_api.h"
 #include "litert/vendors/nvidia/dispatch/dispatch_profiler.h"
 #include "litert/vendors/nvidia/dispatch/draft_chain.h"
+#include "litert/vendors/nvidia/dispatch/dump_output_filter.h"
 #include "litert/vendors/nvidia/dispatch/dump_outputs_spec.h"
 #include "litert/vendors/nvidia/dispatch/fused_topk_registry.h"
 #include "litert/vendors/nvidia/dispatch/greedy_sampler_c_api.h"
@@ -8310,7 +8311,18 @@ class LiteRtDispatchInvocationContextT {
       memory_profiler_.Log("invoke_synchronized",
                            bytecode_.function_name.c_str());
     }
-    if (DispatchDumpIoEnabled()) {
+    const bool dump_io = DispatchDumpIoEnabled();
+    const bool dump_outputs = DumpOutputsSpec() != nullptr;
+    // The KV caches are state: LiteRT-LM attaches one buffer as the cache
+    // input and the cache output of a step (in place, whether or not the
+    // engine declares the alias). An output that shares its device memory
+    // with an input is not what the step computed for its caller: the top-K
+    // dump leaves it out, and the outputs dump marks it.
+    std::vector<bool> state_of_output;
+    if (dump_io || dump_outputs) {
+      LITERT_ASSIGN_OR_RETURN(state_of_output, StateOfOutputs());
+    }
+    if (dump_io) {
       for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
         LITERT_ASSIGN_OR_RETURN(auto* record,
                                 device_context_->GetRecord(output_handles_[i]));
@@ -8319,45 +8331,24 @@ class LiteRtDispatchInvocationContextT {
                                  record->device_ptr, record->size);
         }
         DumpDeviceBufferTop(bytecode_.output_names[i], record->tensor_buffer,
-                            record->device_ptr, record->size);
+                            record->device_ptr, record->size,
+                            state_of_output[i]);
         DumpDeviceBufferToFile("output", i, record->device_ptr, record->size);
       }
     }
     if (!debug_outputs_.empty()) {
       WriteDebugOutputs();
     }
-    if (DumpOutputsSpec() != nullptr) {
-      // The KV caches are state: LiteRT-LM attaches one buffer as the cache
-      // input and the cache output of a step (in place, whether or not the
-      // engine declares the alias). An output that shares its device memory
-      // with an input is not what the step computed for its caller. A
-      // prefill's whole output is its caches, one chunk per step, so a
+    if (dump_outputs) {
+      // A prefill's whole output is its caches, one chunk per step, so a
       // context that emits nothing but state has its state dumped at every
       // step (a change in a later chunk is then named at that chunk); a
       // context with other outputs (a decode step's logits) has its state
       // dumped at its first step only, where the caches hold the prefill's
       // work.
-      std::vector<const void*> input_ptrs;
-      input_ptrs.reserve(input_handles_.size());
-      for (const auto handle : input_handles_) {
-        if (handle == 0) continue;
-        auto input_record = device_context_->GetRecord(handle);
-        if (input_record.HasValue() && (*input_record)->device_ptr != nullptr) {
-          input_ptrs.push_back((*input_record)->device_ptr);
-        }
-      }
-      std::vector<bool> state_of_output(output_handles_.size(), false);
-      bool any_non_state = false;
-      for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
-        LITERT_ASSIGN_OR_RETURN(auto* record,
-                                device_context_->GetRecord(output_handles_[i]));
-        state_of_output[i] =
-            (i < static_cast<int>(aliased_input_of_output_.size()) &&
-             aliased_input_of_output_[i] >= 0) ||
-            std::find(input_ptrs.begin(), input_ptrs.end(),
-                      record->device_ptr) != input_ptrs.end();
-        any_non_state |= !state_of_output[i];
-      }
+      const bool any_non_state =
+          std::find(state_of_output.begin(), state_of_output.end(), false) !=
+          state_of_output.end();
       const std::string input_dims = DumpInputDims();
       for (int i = 0; i < static_cast<int>(output_handles_.size()); ++i) {
         if (state_of_output[i] && any_non_state && dump_outputs_step_ != 1) {
@@ -13597,10 +13588,11 @@ class LiteRtDispatchInvocationContextT {
   }
 
   // LITERT_NVIDIA_DISPATCH_DUMP_IO=top<K>[:<file>] also records the K largest
-  // values of every row of every large float output (the logits) with their
-  // indices: a numerics probe of one step against the same step on another
-  // build or backend. Without <file> the rows go to the log; with it, one JSON
-  // line per output and step is appended to <file>:
+  // values of every row of every large float output that is no state (the
+  // logits; a long context's KV caches, as wide as a vocabulary, are left
+  // out) with their indices: a numerics probe of one step against the same
+  // step on another build or backend. Without <file> the rows go to the log;
+  // with it, one JSON line per output and step is appended to <file>:
   //   {"context":C,"function":"decode","step":N,"output":"logits","rows":R,
   //    "columns":V,"top":[[[index,value],...],...]}
   // where C numbers the invocation contexts of the process (two models, the
@@ -13666,6 +13658,29 @@ class LiteRtDispatchInvocationContextT {
   static uint64_t NextDumpOutputsSeq() {
     static std::atomic<uint64_t> next{0};
     return next.fetch_add(1);
+  }
+
+  // Which of the step's outputs are state, for the dumps
+  // (dump_output_filter.h): from the engine's aliases and the device
+  // addresses the step's tensor buffers have now.
+  Expected<std::vector<bool>> StateOfOutputs() {
+    std::vector<const void*> input_ptrs;
+    input_ptrs.reserve(input_handles_.size());
+    for (const auto handle : input_handles_) {
+      if (handle == 0) continue;
+      auto input_record = device_context_->GetRecord(handle);
+      if (input_record.HasValue() && (*input_record)->device_ptr != nullptr) {
+        input_ptrs.push_back((*input_record)->device_ptr);
+      }
+    }
+    std::vector<const void*> output_ptrs;
+    output_ptrs.reserve(output_handles_.size());
+    for (const auto handle : output_handles_) {
+      LITERT_ASSIGN_OR_RETURN(auto* record, device_context_->GetRecord(handle));
+      output_ptrs.push_back(record->device_ptr);
+    }
+    return litert::nvidia::ClassifyStateOutputs(aliased_input_of_output_,
+                                                input_ptrs, output_ptrs);
   }
 
   // The dims of the step's token input (the first integer input of rank at
@@ -13842,7 +13857,7 @@ class LiteRtDispatchInvocationContextT {
 
   void DumpDeviceBufferTop(const std::string& name,
                            LiteRtTensorBuffer tensor_buffer, void* device_ptr,
-                           size_t size) {
+                           size_t size, bool state) {
     const int top = DispatchDumpTopCount();
     if (top <= 0 || device_ptr == nullptr || tensor_buffer == nullptr ||
         runtime_context_ == nullptr ||
@@ -13873,14 +13888,17 @@ class LiteRtDispatchInvocationContextT {
       // is not among the dumps.
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch dump inventory context=%d %s output=%s "
-                 "type=%d rank=%u columns=%zu bytes=%zu element_bytes=%zu",
+                 "type=%d rank=%u columns=%zu bytes=%zu element_bytes=%zu "
+                 "state=%d",
                  dump_context_id_, bytecode_.function_name.c_str(),
                  name.c_str(), static_cast<int>(type.element_type),
-                 type.layout.rank, columns, size, element_bytes);
+                 type.layout.rank, columns, size, element_bytes, state ? 1 : 0);
     }
-    // Logits only: a vocabulary's width, not an activation's.
-    if (columns < 65536 || count < columns || count % columns != 0) return;
-    const size_t rows = count / columns;
+    // Logits only: a vocabulary's width, not an activation's, and no state
+    // (a long context's KV caches are as wide as a vocabulary).
+    const size_t rows =
+        litert::nvidia::TopKDumpRows(state, columns, size, element_bytes);
+    if (rows == 0) return;
     const size_t k = std::min(static_cast<size_t>(top), columns);
     std::vector<float> values(count);
     cudaStreamSynchronize(stream_);
