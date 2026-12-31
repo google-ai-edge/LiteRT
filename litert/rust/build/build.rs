@@ -35,7 +35,7 @@ const CARGO_DOCS_RS: &str = "DOCS_RS";
 // It's defined as a macro, so it can be used inside concat! macros below.
 macro_rules! litert_sdk_version {
     () => {
-        "2.5.0"
+        "2.5.1"
     };
 }
 
@@ -241,6 +241,68 @@ fn check_tool_installed(tool: &str) -> Result<(), String> {
         Ok(output) if output.status.success() => Ok(()),
         _ => Err(format!("Required tool '{}' is not installed or not in PATH.", tool)),
     }
+}
+
+// Verify that `clang++` can compile and link a minimal C++20 program using the standard library.
+// `clang++ --version` alone succeeds even when C++ standard library headers, runtime libraries, or
+// C++20 support are missing, which would otherwise fail later inside CMake or linking after
+// downloading the SDK.
+fn check_cpp_toolchain(out_dir: &Path) -> Result<(), String> {
+    const PROBE_SOURCE: &str = "\
+#include <string>
+#if __cplusplus < 202002L
+#error \"C++20 support is required\"
+#endif
+int main() {
+    std::string s = \"litert_cpp20_probe_string_exceeding_sso\";
+    return s.empty() ? 1 : 0;
+}
+";
+
+    let probe_dir = out_dir.join("cxx_probe");
+    let _ = fs::remove_dir_all(&probe_dir);
+    fs::create_dir_all(&probe_dir).map_err(|err| {
+        format!("Failed to create C++ probe directory '{}': {}", probe_dir.display(), err)
+    })?;
+
+    let result = (|| -> Result<(), String> {
+        let src_path = probe_dir.join("probe.cc");
+        let mut bin_path = probe_dir.join("probe");
+        bin_path.set_extension(env::consts::EXE_EXTENSION);
+
+        fs::write(&src_path, PROBE_SOURCE).map_err(|err| {
+            format!("Failed to write C++ probe source '{}': {}", src_path.display(), err)
+        })?;
+
+        let output = Command::new("clang++")
+            .arg("-std=c++20")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .map_err(|err| format!("Failed to execute 'clang++' for C++20 probe: {}", err))?;
+
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match (stdout.trim(), stderr.trim()) {
+            ("", "") => {}
+            (out, "") => eprintln!("clang++ C++20 probe output:\n{}", out),
+            ("", err) => eprintln!("clang++ C++20 probe output:\n{}", err),
+            (out, err) => eprintln!("clang++ C++20 probe output:\n{}\n{}", out, err),
+        }
+        Err(format!(
+            "'clang++' failed to compile and link a minimal C++20 program ({}). Ensure a \
+             C++20-capable clang++ and the C++ standard library headers and runtime are installed.",
+            output.status
+        ))
+    })();
+
+    let _ = fs::remove_dir_all(&probe_dir);
+    result
 }
 
 // Resolve a program name against PATH, returning its absolute path. If `program`
@@ -625,8 +687,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     check_tool_installed("cmake")?;
     check_tool_installed("clang")?;
+    // The LiteRT C++ SDK is built with CMake using `clang++` and C++20, and the crate links
+    // against its static C++ archives and the platform C++ standard library. Check `clang++` and
+    // run a minimal C++20 compile-and-link probe before downloading the SDK so missing compilers,
+    // headers, or runtime libraries fail fast with a clear error.
+    check_tool_installed("clang++")?;
 
     let out_dir = PathBuf::from(env::var(OUT_DIR_ENV_VAR)?);
+    check_cpp_toolchain(&out_dir)?;
     let litert_sdk = download_and_build_cpp_sdk(&target_platform, &out_dir)?;
     info!("Runtime dir {}", litert_sdk.sdk_root_dir.display());
     info!("Build dir {}", litert_sdk.sdk_build_dir.display());
