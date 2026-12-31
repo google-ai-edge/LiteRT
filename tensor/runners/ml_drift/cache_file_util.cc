@@ -261,6 +261,22 @@ absl::StatusOr<int> OpenValidatedCacheFileForRead(int dir_fd,
       return absl::PermissionDeniedError(
           absl::StrCat("Cache file ", path, " must not be a symlink"));
     }
+    // An existing file we may not read (e.g. another user's) or an unopenable
+    // special file (socket, device node) must not be replaced by a rebuild.
+    if (err == EACCES || err == EPERM
+#if defined(EOPNOTSUPP)
+        || err == EOPNOTSUPP
+#endif
+#if defined(ENXIO)
+        || err == ENXIO
+#endif
+#if defined(ENODEV)
+        || err == ENODEV
+#endif
+    ) {
+      return absl::PermissionDeniedError(absl::StrCat(
+          "Can't open the cache file ", path, ": ", std::strerror(err)));
+    }
     return absl::UnavailableError(absl::StrCat("Can't open the cache file ",
                                                path, ": ", std::strerror(err)));
   }

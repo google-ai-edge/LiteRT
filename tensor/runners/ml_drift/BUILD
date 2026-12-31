@@ -510,6 +510,44 @@ cc_test(
     ],
 )
 
+cc_library(
+    name = "kernel_tuning_cache",
+    srcs = ["kernel_tuning_cache.cc"],
+    hdrs = ["kernel_tuning_cache.h"],
+    deps = [
+        ":cache_file_util",
+        ":persistent_weight_cache",
+        "//tensor/backends/ml_drift:ml_drift_tuning_config",
+        "//tensor/utils:macros",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_test(
+    name = "kernel_tuning_cache_test",
+    srcs = ["kernel_tuning_cache_test.cc"],
+    # persistent_weight_cache pulls in ml_drift headers, which fail to compile
+    # under OSS Linux's libstdc++ 8 sysroot.
+    tags = ["no_oss"],
+    deps = [
+        ":kernel_tuning_cache",
+        ":persistent_weight_cache",
+        "//tensor/backends/ml_drift:ml_drift_tuning_config",
+        "//tensor/utils:matchers",
+        "@com_google_absl//absl/crc:crc32c",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # Packed GPU weights persisted across runs (`SharedWeightsCache` warm start).
 cc_library(
     name = "persistent_weight_cache",

@@ -102,6 +102,7 @@ limitations under the License.
 #include "tensor/models/common/ml_drift_profile.h"
 #include "tensor/models/common/transformer_blocks.h"
 #include "tensor/runners/ml_drift/compiled_ml_drift_model_runner.h"
+#include "tensor/runners/ml_drift/kernel_tuning_cache.h"
 #include "tensor/runners/ml_drift/ml_drift_cl_model_runner.h"
 #include "tensor/runners/ml_drift/persistent_weight_cache.h"
 #include "tensor/tensor.h"
@@ -2601,12 +2602,11 @@ class MlDriftLayoutForwardPass : public ForwardPass {
         static_cast<int>(state_->precision), ":",
         static_cast<int>(MlDriftClBackend::GetStorageTypeForBuilder(
             state_->env, /*env_initialized=*/true)));
-    const uint64_t device =
-        WeightCacheIdentifier(cl.vendor_name, cl.device_name, capability);
-    const uint64_t driver = WeightCacheIdentifier(
-        "opencl", cl.driver_version, cl.platform_version);
-    json.insert(1, absl::StrCat("\"tuning_device\":\"opencl:", device, ":",
-                                driver, "\","));
+    const TuningDeviceIdentity identity = ComputeTuningDeviceIdentity(
+        "opencl", cl.vendor_name, cl.device_name, capability, cl.driver_version,
+        cl.platform_version);
+    json.insert(
+        1, absl::StrCat("\"tuning_device\":\"", identity.formatted, "\","));
     return json;
   }
 

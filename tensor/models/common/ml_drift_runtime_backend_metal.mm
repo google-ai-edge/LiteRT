@@ -106,6 +106,7 @@ limitations under the License.
 #include "tensor/models/common/ml_drift_runtime_backend.h"
 #include "tensor/models/common/transformer_blocks.h"
 #include "tensor/runners/ml_drift/compiled_ml_drift_model_runner.h"
+#include "tensor/runners/ml_drift/kernel_tuning_cache.h"
 #include "tensor/runners/ml_drift/ml_drift_metal_model_runner.h"
 #include "tensor/runners/ml_drift/persistent_weight_cache.h"
 #include "tensor/tensor.h"
@@ -2767,11 +2768,11 @@ class MlDriftLayoutForwardPass : public ForwardPass {
           static_cast<int>(state_->precision), ":",
           static_cast<int>(MlDriftMetalBackend::GetStorageTypeForBuilder(
               state_->env, /*env_initialized=*/true)));
-      const uint64_t device = WeightCacheIdentifier("metal", [name UTF8String], capability);
       // Metal drivers are distributed with the OS.
-      const uint64_t driver = WeightCacheIdentifier(
-          "metal", [os UTF8String], absl::StrCat(static_cast<int>(gpu.metal_info.language_version)));
-      json.insert(1, absl::StrCat("\"tuning_device\":\"metal:", device, ":", driver, "\","));
+      const TuningDeviceIdentity identity = ComputeTuningDeviceIdentity(
+          "metal", "metal", [name UTF8String], capability, [os UTF8String],
+          absl::StrCat(static_cast<int>(gpu.metal_info.language_version)));
+      json.insert(1, absl::StrCat("\"tuning_device\":\"", identity.formatted, "\","));
     }
     return json;
   }

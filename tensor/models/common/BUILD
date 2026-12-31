@@ -614,6 +614,7 @@ _ML_DRIFT_OPENCL_DEPS = [
     "//tensor:datatypes",
     "//tensor/backends/ml_drift:ml_drift_helpers",
     "//tensor/runners/ml_drift:compiled_ml_drift_model_runner",
+    "//tensor/runners/ml_drift:kernel_tuning_cache",
     "//tensor/runners/ml_drift:ml_drift_cl_model_runner",
     "//tensor/runners/ml_drift:persistent_weight_cache",
 ]
@@ -855,6 +856,7 @@ objc_library(
         "//tensor/examples/utils:tensor_mapping",
         "//tensor/internal:graph",
         "//tensor/runners/ml_drift:compiled_ml_drift_model_runner",
+        "//tensor/runners/ml_drift:kernel_tuning_cache",
         "//tensor/runners/ml_drift:ml_drift_metal_model_runner",
         "//tensor/runners/ml_drift:persistent_weight_cache",
         "//tensor/utils:macros",

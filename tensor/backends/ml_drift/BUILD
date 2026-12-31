@@ -21,6 +21,25 @@ package(
 )
 
 cc_library(
+    name = "ml_drift_tuning_config",
+    srcs = ["ml_drift_tuning_config.cc"],
+    hdrs = ["ml_drift_tuning_config.h"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/hash",
+    ],
+)
+
+cc_test(
+    name = "ml_drift_tuning_config_test",
+    srcs = ["ml_drift_tuning_config_test.cc"],
+    deps = [
+        ":ml_drift_tuning_config",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "ml_drift_buffer",
     srcs = ["ml_drift_buffer.cc"],
     hdrs = ["ml_drift_buffer.h"],
