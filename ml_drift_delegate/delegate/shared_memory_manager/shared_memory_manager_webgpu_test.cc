@@ -55,6 +55,8 @@
 
 namespace ml_drift {
 
+using ::testing::Each;
+using ::testing::FloatNear;
 using ::testing::status::StatusIs;
 
 class SharedMemoryManagerTest : public webgpu::WebGpuOperationTest {};
@@ -804,6 +806,96 @@ TEST_F(SharedMemoryManagerTest, IrSharedConstantIsMutatedInPlaceWithStableId) {
   EXPECT_EQ(buffer_id_to_spatial_tensor.size(), 1);
 
   TfLiteIntArrayFree(tflite_tensor.dims);
+}
+
+TEST_F(
+    SharedMemoryManagerTest,
+    CreatePerTensorQuantizedWeightsBroadcastsScaleAndZeroPointToOutChannels) {
+  constexpr int kOutChannels = 8;
+  constexpr int kInChannels = 16;
+
+  ValueIdToSharedTensorMap buffer_id_to_spatial_tensor;
+  ValueIdToSharedTensorMap quant_param_tensors;
+  CreateGpuModelInfo create_info;
+  create_info.precision = CalculationsPrecision::kF32;
+  create_info.storage_type = TensorStorageType::kBuffer;
+
+  GraphFloat32 graph;
+  Node* node = graph.NewNode();
+  node->operation.type = "fully_connected_int8";
+  Value* input = graph.NewValue();
+  input->tensor.shape = BHWC(1, 1, 1, kInChannels);
+  input->tensor.type = DataType::kFloat32;
+  graph.AddConsumer(node->id, input->id);
+
+  Value* weights_val = graph.NewValue();
+  weights_val->tensor.shape = BHWC(kOutChannels, 1, 1, kInChannels);
+  weights_val->tensor.type = DataType::kInt8;
+  graph.AddConsumer(node->id, weights_val->id);
+
+  TfLiteContext context{};
+  TfLiteTensor tflite_tensor{};
+  tflite_tensor.type = TfLiteType::kTfLiteInt8;
+  tflite_tensor.dims = TfLiteIntArrayCreate(2);
+  tflite_tensor.dims->data[0] = kOutChannels;
+  tflite_tensor.dims->data[1] = kInChannels;
+  std::vector<int8_t> weights_data(kOutChannels * kInChannels, 1);
+  tflite_tensor.data.int8 = weights_data.data();
+  tflite_tensor.bytes = weights_data.size();
+
+  TfLiteAffineQuantization quant_params{};
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.25f;
+  quant_params.zero_point = TfLiteIntArrayCreate(1);
+  quant_params.zero_point->data[0] = -3;
+  quant_params.quantized_dimension = 0;
+  tflite_tensor.quantization.type = kTfLiteAffineQuantization;
+  tflite_tensor.quantization.params = &quant_params;
+  context.tensors_size = 1;
+  context.tensors = &tflite_tensor;
+
+  auto manager = MakeSharedMemoryManagerWebgpu(
+      exec_env_.GetEnv(), create_info,
+      std::make_unique<GraphFloat32Adapter>(graph), &context,
+      buffer_id_to_spatial_tensor, quant_param_tensors,
+      /*has_prepacked_tflite_tensors=*/false, /*serialization_cache=*/nullptr,
+      /*upload_executor=*/nullptr, /*madvise_original_tensors=*/false);
+
+  ::litert::ml_drift::SharedTfliteTensor shared_tflite_tensor;
+  shared_tflite_tensor.tflite_tensor_id = 0;
+  shared_tflite_tensor.global_id = 0;
+
+  absl::flat_hash_map<ml_drift::ValueId, SharedMemoryManager::GlobalId>
+      local_to_global_id_map;
+  ASSERT_OK(manager->RegisterExternalConstantTensors(
+      weights_val->id, shared_tflite_tensor, local_to_global_id_map));
+
+  ASSERT_EQ(quant_param_tensors.size(), 2);
+  ASSERT_TRUE(buffer_id_to_spatial_tensor.contains(0));
+  const SharedConstTensor& entry = buffer_id_to_spatial_tensor.at(0);
+  ASSERT_TRUE(entry.scale_global_tensor_id.has_value());
+  ASSERT_TRUE(entry.zero_point_global_tensor_id.has_value());
+
+  auto verify_param_tensor = [&](uint32_t param_id, float expected_value) {
+    ASSERT_OK_AND_ASSIGN(
+        ml_drift::GpuSpatialTensor * param_tensor,
+        manager->GetExternalConstantTensor(
+            SharedMemoryManager::GlobalId::BuildParamId(param_id)));
+    EXPECT_EQ(param_tensor->GetDescriptor().GetBHWCShape(),
+              BHWC(1, 1, 1, kOutChannels));
+    TensorDescriptor readback;
+    ASSERT_OK(static_cast<webgpu::SpatialTensor*>(param_tensor)
+                  ->ToDescriptor(exec_env_.GetEnv().device(), &readback));
+    std::vector<float> values(kOutChannels);
+    readback.DownloadData(values.data());
+    EXPECT_THAT(values, Each(FloatNear(expected_value, 1e-5f)));
+  };
+  verify_param_tensor(*entry.scale_global_tensor_id, 0.25f);
+  verify_param_tensor(*entry.zero_point_global_tensor_id, -3.0f);
+
+  TfLiteIntArrayFree(tflite_tensor.dims);
+  TfLiteFloatArrayFree(quant_params.scale);
+  TfLiteIntArrayFree(quant_params.zero_point);
 }
 
 #if !defined(_WIN32)
