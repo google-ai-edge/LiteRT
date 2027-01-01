@@ -167,7 +167,10 @@ built models through this library.
 
 The real library builds for macOS and iOS devices and needs an Apple-silicon
 device on macOS or iOS 27 or later to run (see the
-[tools README](../tools/README.md)):
+[tools README](../tools/README.md); C++ runners built with
+`commandline_flag_copts()` preserve `--apple_coreai_*` runtime flag names on
+macOS by default and on iOS with
+`--//litert/build_common:enable_ios_commandline_flags=true`):
 
 ```shell
 bazel build -c opt --config=macos_arm64 \

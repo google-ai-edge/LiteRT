@@ -307,6 +307,29 @@ selects.config_setting_group(
     ],
 )
 
+# Opt-in flag to preserve Abseil/Google command-line flag names on iOS runner
+# builds (e.g. benchmark_model, run_model) without disabling mobile flag
+# stripping in shipped production iOS frameworks.
+bool_flag(
+    name = "enable_ios_commandline_flags",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "ios_commandline_flags_flag",
+    flag_values = {":enable_ios_commandline_flags": "true"},
+)
+
+selects.config_setting_group(
+    name = "ios_commandline_flags_enabled",
+    match_all = [
+        "//litert:ios",
+        ":ios_commandline_flags_flag",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 selects.config_setting_group(
     name = "windows_gpu_enabled",
     match_all = [
