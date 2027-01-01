@@ -292,8 +292,15 @@ class FlatBufferModelBase {
           if (!buffer_ || !buffer_->data()) continue;
           auto* buffer = buffer_->data();
           uint8_t* buff_ = const_cast<uint8_t*>(buffer->data());
-          ByteSwapBuffer(tensor->type(), buffer->size(), buff_,
-                         from_big_endian);
+          // A constant VARIANT tensor stores the data of its single subtype.
+          tflite::TensorType tensor_type = tensor->type();
+          if (tensor_type == tflite::TensorType_VARIANT &&
+              tensor->variant_tensors() &&
+              tensor->variant_tensors()->size() == 1 &&
+              tensor->variant_tensors()->Get(0) != nullptr) {
+            tensor_type = tensor->variant_tensors()->Get(0)->type();
+          }
+          ByteSwapBuffer(tensor_type, buffer->size(), buff_, from_big_endian);
           buffer_swapped[tensor->buffer()] = true;
         }
       }
@@ -346,7 +353,14 @@ class FlatBufferModelBase {
               &(tfl_modelt->buffers[tensor->buffer].get()->data);
           if (buffer && buffer->data()) {
             uint8_t* buff_ = const_cast<uint8_t*>(buffer->data());
-            ByteSwapBuffer(tensor->type, buffer->size(), buff_,
+            // A constant VARIANT tensor stores the data of its single subtype.
+            tflite::TensorType tensor_type = tensor->type;
+            if (tensor_type == tflite::TensorType_VARIANT &&
+                tensor->variant_tensors.size() == 1 &&
+                tensor->variant_tensors[0] != nullptr) {
+              tensor_type = tensor->variant_tensors[0]->type;
+            }
+            ByteSwapBuffer(tensor_type, buffer->size(), buff_,
                            from_big_endian);
             buffer_swapped[tensor->buffer] = true;
           }
