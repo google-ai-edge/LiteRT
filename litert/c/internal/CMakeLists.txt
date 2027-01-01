@@ -36,6 +36,7 @@ set(LITERT_C_INTERNAL_HEADERS
     internal/litert_runtime_context.h
     internal/litert_scheduling_info.h
     internal/litert_tensor_buffer_registry.h
+    internal/litert_tflite_context_info.h
     internal/litert_toml_parser.h
     internal/litert_weight_stream_sources.h
 )
@@ -50,6 +51,7 @@ set(LITERT_C_INTERNAL_SOURCES
     internal/litert_runtime_builtin.cc
     internal/litert_runtime_context.cc
     internal/litert_tensor_buffer_registry.cc
+    internal/litert_tflite_context_info.cc
 )
 
 set(LITERT_C_INTERNAL_ALL_SOURCES

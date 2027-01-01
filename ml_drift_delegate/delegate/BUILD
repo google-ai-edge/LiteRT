@@ -803,6 +803,38 @@ cc_test(
 )
 
 cc_library(
+    name = "subgraph_constant_info",
+    srcs = ["subgraph_constant_info.cc"],
+    hdrs = ["subgraph_constant_info.h"],
+    deps = [
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_abi_header",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//tflite/core:framework",
+        "//tflite/core/c:private_common",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_test(
+    name = "subgraph_constant_info_test",
+    srcs = ["subgraph_constant_info_test.cc"],
+    deps = [
+        ":subgraph_constant_info",
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_tflite_context_info",
+        "//tflite/core:framework",
+        "//tflite/core/c:private_common",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "delegate_kernel",
     srcs = ["delegate_kernel.cc"],
     hdrs = ["delegate_kernel.h"],
@@ -815,6 +847,7 @@ cc_library(
         ":ml_drift_custom_op_registry_bridge",
         ":precision",
         ":quantization_util",
+        ":subgraph_constant_info",
         ":tflite_profile",
         ":unowned_tensor_desc",
         "@com_google_absl//absl/container:flat_hash_map",
@@ -1021,6 +1054,8 @@ cc_test(
         ":tflite_profile",
         ":unowned_tensor_desc",
         "//litert/c:litert_common",
+        "//litert/c/internal:litert_runtime_context_header",
+        "//litert/c/internal:litert_tflite_context_info",
         "//ml_drift_delegate/delegate/serialization_weight_cache",
         "//ml_drift_delegate/delegate/shared_memory_manager",
         "//ml_drift_delegate/delegate/shared_memory_manager:graph_adapter",
@@ -1034,8 +1069,10 @@ cc_test(
         "//tflite/kernels:builtin_ops",
         "//tflite/schema:schema_fbs",
         "//weight_loader:external_weight_loader",
+        "@com_google_absl//absl/base:log_severity",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log:scoped_mock_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

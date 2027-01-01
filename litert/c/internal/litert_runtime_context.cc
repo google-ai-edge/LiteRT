@@ -16,6 +16,7 @@
 
 #include "litert/c/internal/litert_delegate_wrapper.h"
 #include "litert/c/internal/litert_external_litert_buffer_context.h"
+#include "litert/c/internal/litert_tflite_context_info.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment.h"
 #include "litert/c/litert_environment_options.h"
@@ -33,7 +34,7 @@ LiteRtRuntimeContext* LrtGetRuntimeContext() {
               .struct_size = sizeof(LiteRtRuntimeContext),
               // LINT.IfChange(runtime_context_version)
               .major_version = 1,
-              .minor_version = 3,
+              .minor_version = 4,
               // LINT.ThenChange(./litert_runtime_context.h:runtime_context_table)
               .reserved = 0,
           },
@@ -105,6 +106,8 @@ LiteRtRuntimeContext* LrtGetRuntimeContext() {
       .append_metric = LiteRtAppendMetric,
       .create_tensor_buffer_requirements_with_alignment =
           LiteRtCreateTensorBufferRequirementsWithAlignment,
+      .get_tensor_constant_buffer_ids = LrtGetTensorConstantBufferIds,
+      .get_subgraph_index_and_name = LrtGetSubgraphIndexAndName,
   };
   return &context;
 }

@@ -37,6 +37,7 @@ extern "C" {
 #include "tflite/c/c_api_types.h"
 
 typedef struct TfLiteTensor TfLiteTensor;
+typedef struct TfLiteContext TfLiteContext;
 typedef struct AHardwareBuffer AHardwareBuffer;
 
 /// A function table that contains LiteRT C APIs needed for Accelerators.
@@ -197,6 +198,31 @@ typedef struct LiteRtRuntimeContext {
       const LiteRtTensorBufferType* supported_tensor_buffer_types,
       size_t buffer_size, int num_strides, const uint32_t* strides,
       size_t alignment, LiteRtTensorBufferRequirements* requirements);
+
+  // Added in version 1.4.0
+  // Gets the buffer identifiers the interpreter recorded for tensor
+  // `tensor_index` of the subgraph that `context` belongs to: the FlatBuffer
+  // buffer index of a read-only tensor and the external buffer id of a tensor
+  // whose data is outside the FlatBuffer. Either is kTfLiteNoBufferIdentifier
+  // when the subgraph recorded none; otherwise the values are those of
+  // tflite::Subgraph::GetTensorBufferIdentifiers() and
+  // GetExternalTensorBufferIdentifiers(). Reads the subgraph inside the
+  // runtime, so the caller's C++ standard library does not matter. Returns
+  // kLiteRtStatusErrorInvalidArgument for a null pointer or a tensor index
+  // outside `context`.
+  LiteRtStatus (*get_tensor_constant_buffer_ids)(const TfLiteContext* context,
+                                                 int tensor_index,
+                                                 size_t* buffer_id,
+                                                 size_t* external_buffer_id);
+
+  // Added in version 1.4.0
+  // Gets the index of the subgraph that `context` belongs to and its name.
+  // `*name` points into the subgraph and is valid until the subgraph is
+  // destroyed or renamed; copy it before returning control to the runtime.
+  // Returns kLiteRtStatusErrorInvalidArgument for a null pointer.
+  LiteRtStatus (*get_subgraph_index_and_name)(const TfLiteContext* context,
+                                              int* subgraph_index,
+                                              const char** name);
 } LiteRtRuntimeContext;
 // LINT.ThenChange(./litert_runtime_context.cc:runtime_context_version)
 
@@ -206,7 +232,7 @@ typedef struct LiteRtRuntimeContext {
 // changes to this struct.
 #if defined(__cplusplus) && defined(__SIZEOF_POINTER__) && \
     __SIZEOF_POINTER__ == 8
-static_assert(sizeof(LiteRtRuntimeContext) == 424,
+static_assert(sizeof(LiteRtRuntimeContext) == 440,
               "LiteRtRuntimeContext size mismatch");
 static_assert(offsetof(LiteRtRuntimeContext, abi_header) == 0,
               "LiteRtRuntimeContext abi_header offset mismatch");
@@ -360,6 +386,12 @@ static_assert(
              create_tensor_buffer_requirements_with_alignment) == 416,
     "LiteRtRuntimeContext create_tensor_buffer_requirements_with_alignment "
     "offset mismatch");
+static_assert(
+    offsetof(LiteRtRuntimeContext, get_tensor_constant_buffer_ids) == 424,
+    "LiteRtRuntimeContext get_tensor_constant_buffer_ids offset mismatch");
+static_assert(
+    offsetof(LiteRtRuntimeContext, get_subgraph_index_and_name) == 432,
+    "LiteRtRuntimeContext get_subgraph_index_and_name offset mismatch");
 #endif  // __cplusplus
 
 LiteRtRuntimeContext* LrtGetRuntimeContext();

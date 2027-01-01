@@ -41,7 +41,6 @@
 #include "ml_drift_delegate/delegate/gpu_backend_metal.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/graph_adapter.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/shared_memory_manager_metal.h"
-#include "tflite/core/subgraph.h"
 
 namespace litert::ml_drift {
 
@@ -161,17 +160,15 @@ absl::StatusOr<std::unique_ptr<::ml_drift::SharedMemoryManager>>
 GpuBackendMetalLitert::CreateSharedMemoryManager(
     const ::ml_drift::CreateGpuModelInfo& create_info,
     std::unique_ptr<::ml_drift::GraphAdapter> graph_adapter, TfLiteContext* context,
+    const std::unordered_map<size_t, size_t>* external_buffer_ids,
     MlDriftDelegateData& delegate_data, ::ml_drift::SerializationWeightCache* serialization_cache) {
-  const std::unordered_map<size_t, size_t>* external_buffer_id_map =
-      &(reinterpret_cast<const tflite::Subgraph*>(context->impl_)
-            ->GetExternalTensorBufferIdentifiers());
   return ::ml_drift::MakeSharedMemoryManagerMetal(
       metal_device(), create_info, std::move(graph_adapter), context,
       GetBufferIdToSpatialTensorMap(delegate_data),
       GetQuantParamIdToSpatialTensorMap(delegate_data),
       delegate_data.options->has_prepacked_external_tflite_tensors, serialization_cache,
       delegate_data.options->madvise_original_shared_tensors, runtime_context_,
-      delegate_data.weight_loader, external_buffer_id_map);
+      delegate_data.weight_loader, external_buffer_ids);
 }
 
 absl::StatusOr<std::unique_ptr<GpuIOBuffer>> GpuBackendMetalLitert::CreateIOBuffer(

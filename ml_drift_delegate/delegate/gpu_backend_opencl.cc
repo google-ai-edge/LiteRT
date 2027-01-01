@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -171,7 +172,9 @@ absl::StatusOr<std::unique_ptr<::ml_drift::SharedMemoryManager>>
 GpuBackendOpenCl::CreateSharedMemoryManager(
     const ::ml_drift::CreateGpuModelInfo& create_info,
     std::unique_ptr<::ml_drift::GraphAdapter> graph_adapter,
-    TfLiteContext* context, MlDriftDelegateData& delegate_data,
+    TfLiteContext* context,
+    const std::unordered_map<size_t, size_t>* external_buffer_ids,
+    MlDriftDelegateData& delegate_data,
     ::ml_drift::SerializationWeightCache* serialization_cache) {
   return ::ml_drift::MakeSharedMemoryManagerCl(
       *env_, create_info, std::move(graph_adapter), context,

@@ -40,6 +40,7 @@
 #include "ml_drift_delegate/delegate/gpu_backend.h"
 #include "ml_drift_delegate/delegate/serialization_weight_cache/serialization_weight_cache.h"
 #include "ml_drift_delegate/delegate/shared_memory_manager/graph_adapter.h"
+#include "ml_drift_delegate/delegate/subgraph_constant_info.h"
 #include "ml_drift_delegate/tflite/shared_const_tensor_map.h"
 #include "tflite/core/c/common.h"
 #include "tflite/delegates/serialization.h"
@@ -217,11 +218,24 @@ class DelegateKernel {
   // to index 0) must scope `model_token` per pruned signature set; otherwise a
   // pruned peer subgraph at index 0 bypasses the `|sg:...` suffix and can
   // collide with the original subgraph 0 entry.
-  uint64_t ComputeProgramCacheFingerprint(
+  //
+  // Fails if `context` has a subgraph that cannot be read; a null `context` or
+  // one without a subgraph gets the key without a suffix.
+  absl::StatusOr<uint64_t> ComputeProgramCacheFingerprint(
       TfLiteContext* context,
       const TfLiteDelegateParams* delegate_params) const;
 
   friend class DelegateKernelTestPeer;
+
+  // Fills `subgraph_constants_` for the subgraph behind `context`.
+  //
+  // If the source is SubgraphConstantInfoSource::kNone it reads nothing: it
+  // fails with FailedPrecondition when a weight loader is set, and otherwise
+  // turns off constant tensor sharing and the program cache. If the read
+  // itself fails, it fails with Internal when constant tensor sharing is on or
+  // a weight loader is set, and otherwise turns off the program cache. It logs
+  // a warning when it turns off something that was in use.
+  absl::Status ReadSubgraphConstants(TfLiteContext* context);
 
   // Restores inference context from the serialized data.
   absl::Status InitInferenceContextFromSerializedData(
@@ -274,8 +288,9 @@ class DelegateKernel {
   // Computes the 64-bit external weight-cache identifier for a delegated
   // subgraph partition, incorporating constant/external buffer IDs across all
   // subgraph tensors so peer subgraphs with identical topology and tensor
-  // sizes but distinct weights do not collide.
-  uint64_t ComputeExternalWeightCacheIdentifier(
+  // sizes but distinct weights do not collide. Fails if `context` has a
+  // subgraph that cannot be read.
+  absl::StatusOr<uint64_t> ComputeExternalWeightCacheIdentifier(
       TfLiteContext* context, const TfLiteDelegateParams* delegate_params,
       bool prepare_weights_in_batches) const;
 
@@ -329,6 +344,11 @@ class DelegateKernel {
   absl::flat_hash_map<int, int> quant_conversion_map_;
   // Lazily allocated process-unique ID tagging this kernel's profiler events.
   std::optional<int64_t> kernel_id_;
+  // Constant buffer ids, external buffer ids, index and name of the delegated
+  // subgraph, read in Initialize(). Backends and the external weight reader
+  // keep pointers into it, so it lives as long as the kernel. The two cache key
+  // functions read the context they are given again instead.
+  std::optional<SubgraphConstantInfo> subgraph_constants_;
 };
 
 }  // namespace litert::ml_drift

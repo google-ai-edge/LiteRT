@@ -17,17 +17,21 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>  // NOLINT(build/c++17)
 #include <memory>
 #include <string>
 #include <system_error>  // NOLINT(build/c++11)
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "testing/base/public/gmock.h"
 #include "testing/base/public/gunit.h"
+#include "absl/base/log_severity.h"  // from @com_google_absl
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/container/flat_hash_set.h"  // from @com_google_absl
+#include "absl/log/scoped_mock_log.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
@@ -51,6 +55,8 @@
 #include "ml_drift/common/task/tensor_desc.h"  // from @ml_drift
 #include "ml_drift/common/tensor.h"  // from @ml_drift
 #include "ml_drift/common/types.h"  // from @ml_drift
+#include "litert/c/internal/litert_runtime_context.h"
+#include "litert/c/internal/litert_tflite_context_info.h"
 #include "litert/c/litert_common.h"
 #include "ml_drift_delegate/delegate/delegate_data.h"
 #include "ml_drift_delegate/delegate/delegate_options.h"
@@ -85,9 +91,23 @@ class DelegateKernelTestPeer {
   static uint64_t ComputeProgramCacheFingerprint(
       const DelegateKernel& kernel, TfLiteContext* context,
       const TfLiteDelegateParams* delegate_params) {
-    return kernel.ComputeProgramCacheFingerprint(context, delegate_params);
+    return kernel.ComputeProgramCacheFingerprint(context, delegate_params)
+        .value();
   }
   static uint64_t ComputeExternalWeightCacheIdentifier(
+      const DelegateKernel& kernel, TfLiteContext* context,
+      const TfLiteDelegateParams* delegate_params) {
+    return kernel
+        .ComputeExternalWeightCacheIdentifier(
+            context, delegate_params, /*prepare_weights_in_batches=*/false)
+        .value();
+  }
+  static absl::StatusOr<uint64_t> TryComputeProgramCacheFingerprint(
+      const DelegateKernel& kernel, TfLiteContext* context,
+      const TfLiteDelegateParams* delegate_params) {
+    return kernel.ComputeProgramCacheFingerprint(context, delegate_params);
+  }
+  static absl::StatusOr<uint64_t> TryComputeExternalWeightCacheIdentifier(
       const DelegateKernel& kernel, TfLiteContext* context,
       const TfLiteDelegateParams* delegate_params) {
     return kernel.ComputeExternalWeightCacheIdentifier(
@@ -101,11 +121,15 @@ class DelegateKernelTestPeer {
 
 namespace {
 
+using ::testing::_;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::FieldsAre;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Ne;
+using ::testing::Not;
 
 class ScopedTempDir {
  public:
@@ -397,8 +421,15 @@ class FakeGpuBackend : public GpuBackend {
   CreateSharedMemoryManager(
       const ::ml_drift::CreateGpuModelInfo& create_info,
       std::unique_ptr<::ml_drift::GraphAdapter> graph_adapter,
-      TfLiteContext* context, MlDriftDelegateData& delegate_data,
+      TfLiteContext* context,
+      const std::unordered_map<size_t, size_t>* external_buffer_ids,
+      MlDriftDelegateData& delegate_data,
       ::ml_drift::SerializationWeightCache* serialization_cache) override {
+    ++shared_memory_manager_count_;
+    has_external_buffer_ids_ = external_buffer_ids != nullptr;
+    if (external_buffer_ids != nullptr) {
+      external_buffer_ids_ = *external_buffer_ids;
+    }
     return std::make_unique<::ml_drift::SharedMemoryManager>(
         gpu_info_, create_info, std::move(graph_adapter),
         [](::ml_drift::TensorDescriptor& td, size_t /*page_adjusted_offset*/,
@@ -482,11 +513,22 @@ class FakeGpuBackend : public GpuBackend {
 
   int create_count() const { return create_count_; }
   int restore_count() const { return restore_count_; }
+  // What the last CreateSharedMemoryManager() call was given.
+  int shared_memory_manager_count() const {
+    return shared_memory_manager_count_;
+  }
+  bool has_external_buffer_ids() const { return has_external_buffer_ids_; }
+  const std::unordered_map<size_t, size_t>& external_buffer_ids() const {
+    return external_buffer_ids_;
+  }
 
  private:
   ::ml_drift::GpuInfo gpu_info_;
   int create_count_ = 0;
   int restore_count_ = 0;
+  int shared_memory_manager_count_ = 0;
+  bool has_external_buffer_ids_ = false;
+  std::unordered_map<size_t, size_t> external_buffer_ids_;
 };
 
 class TestDelegateKernel : public DelegateKernel {
@@ -1289,6 +1331,477 @@ TEST(DelegateKernelFingerprintTest,
           kernel, sg1->context(), /*delegate_params=*/nullptr);
   EXPECT_NE(ext_sg0_canonical_id, ext_sg1_distinct_id);
   session.delegate_data->weight_loader = nullptr;
+}
+
+// A runtime context table with only the two subgraph accessors filled in,
+// wired to the runtime's implementation of them.
+LiteRtRuntimeContext SubgraphAccessorsOnly() {
+  LiteRtRuntimeContext runtime_context;
+  std::memset(&runtime_context, 0, sizeof(runtime_context));
+  runtime_context.abi_header.struct_size = sizeof(LiteRtRuntimeContext);
+  runtime_context.abi_header.major_version = 1;
+  runtime_context.abi_header.minor_version = 4;
+  runtime_context.get_tensor_constant_buffer_ids =
+      LrtGetTensorConstantBufferIds;
+  runtime_context.get_subgraph_index_and_name = LrtGetSubgraphIndexAndName;
+  return runtime_context;
+}
+
+// The table as a runtime from before the accessors hands it out.
+LiteRtRuntimeContext RuntimeContextBeforeAccessors() {
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  runtime_context.abi_header.minor_version = 3;
+  runtime_context.abi_header.struct_size = static_cast<uint16_t>(
+      offsetof(LiteRtRuntimeContext, get_tensor_constant_buffer_ids));
+  return runtime_context;
+}
+
+// Accessors that report ids no subgraph in these tests records, a subgraph
+// index of 3 and the name "fake".
+LiteRtStatus FakeBufferIds(const TfLiteContext*, int tensor_index,
+                           size_t* buffer_id, size_t* external_buffer_id) {
+  *buffer_id = tensor_index == 1 ? 42 : kTfLiteNoBufferIdentifier;
+  *external_buffer_id = tensor_index == 2 ? 8 : kTfLiteNoBufferIdentifier;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus NoBufferIds(const TfLiteContext*, int, size_t* buffer_id,
+                         size_t* external_buffer_id) {
+  *buffer_id = kTfLiteNoBufferIdentifier;
+  *external_buffer_id = kTfLiteNoBufferIdentifier;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus FakeIndexAndName(const TfLiteContext*, int* subgraph_index,
+                              const char** name) {
+  *subgraph_index = 3;
+  *name = "fake";
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus FailingBufferIds(const TfLiteContext*, int, size_t*, size_t*) {
+  return kLiteRtStatusErrorInvalidArgument;
+}
+
+// Whether a runtime context without the accessors leaves the delegate without
+// a way to read the subgraph (SubgraphConstantInfoSource::kNone). This test is
+// built with the same C++ standard library as the delegate.
+#if defined(_LIBCPP_VERSION) && !defined(__APPLE__) && !defined(__ANDROID__)
+constexpr bool kOlderRuntimeIsNotRead = true;
+#else
+constexpr bool kOlderRuntimeIsNotRead = false;
+#endif
+
+TEST(DelegateKernelRuntimeContextTest, AccessorKeepsTheCacheKeys) {
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<float> c2 = {100.0f, 200.0f, 300.0f, 400.0f};
+  const std::vector<uint8_t> model_bytes = BuildMultiSubgraphAddModel(
+      {c0, c1, c2}, {{.name = "stage_0", .const_buffer_idx = 1},
+                     {.name = "decode", .const_buffer_idx = 2},
+                     {.name = "", .const_buffer_idx = 3}});
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  ScopedTempDir temp_dir("accessor_cache_keys");
+  const std::string model_token = "accessor_cache_keys";
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), model_token, /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/true);
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+  loaded.interpreter->subgraph(1)->SetTensorExternalBufferId(
+      /*tensor_index=*/1, /*external_buffer_id=*/200);
+  const DelegateKernel& kernel = *session.kernels[0];
+
+  // Keys from reading tflite::Subgraph directly (no runtime context) and from
+  // the runtime context's accessors must be the same.
+  for (int i = 0; i < 3; ++i) {
+    TfLiteContext* context = loaded.interpreter->subgraph(i)->context();
+    session.delegate_data->options->runtime_context = nullptr;
+    const uint64_t direct_program_key =
+        DelegateKernelTestPeer::ComputeProgramCacheFingerprint(
+            kernel, context, /*delegate_params=*/nullptr);
+    const uint64_t direct_weight_key =
+        DelegateKernelTestPeer::ComputeExternalWeightCacheIdentifier(
+            kernel, context, /*delegate_params=*/nullptr);
+    session.delegate_data->options->runtime_context = &runtime_context;
+    EXPECT_EQ(DelegateKernelTestPeer::ComputeProgramCacheFingerprint(
+                  kernel, context, /*delegate_params=*/nullptr),
+              direct_program_key)
+        << "subgraph " << i;
+    EXPECT_EQ(DelegateKernelTestPeer::ComputeExternalWeightCacheIdentifier(
+                  kernel, context, /*delegate_params=*/nullptr),
+              direct_weight_key)
+        << "subgraph " << i;
+  }
+
+  // The program cache key is the one the delegate wrote before it read the
+  // subgraph through the runtime context: no suffix for subgraph 0 and
+  // "|sg:<index>:<name>" for the others. A program cache on disk stays valid.
+  const std::string options_fingerprint =
+      DelegateKernelTestPeer::ComputeOptionsFingerprint(kernel);
+  const std::vector<std::string> suffixes = {"", "|sg:1:decode", "|sg:2:"};
+  for (int i = 0; i < 3; ++i) {
+    TfLiteContext* context = loaded.interpreter->subgraph(i)->context();
+    EXPECT_EQ(DelegateKernelTestPeer::ComputeProgramCacheFingerprint(
+                  kernel, context, /*delegate_params=*/nullptr),
+              tflite::delegates::Serialization::GetFingerprint(
+                  model_token, options_fingerprint + suffixes[i], context,
+                  /*delegate_params=*/nullptr))
+        << "subgraph " << i;
+  }
+  session.delegate_data->options->runtime_context = nullptr;
+}
+
+// The crash this change fixes is the delegate reading tflite::Subgraph through
+// another C++ standard library's layout. Here `impl_` points at bytes that are
+// no Subgraph at all, so a key computed from a direct read of it would differ
+// from the expected one, if the read returned at all.
+TEST(DelegateKernelRuntimeContextTest, CacheKeysNeverTouchTheSubgraph) {
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  ScopedTempDir temp_dir("keys_without_subgraph");
+  const std::string model_token = "keys_without_subgraph";
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), model_token, /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/true);
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+  const DelegateKernel& kernel = *session.kernels[0];
+
+  alignas(tflite::Subgraph) unsigned char fake_impl[sizeof(tflite::Subgraph)];
+  std::memset(fake_impl, 0xA5, sizeof(fake_impl));
+  TfLiteTensor tensors[3] = {};
+  for (TfLiteTensor& tensor : tensors) {
+    tensor.type = kTfLiteFloat32;
+    tensor.allocation_type = kTfLiteMmapRo;
+    tensor.bytes = c0.size() * sizeof(float);
+  }
+  TfLiteContext context = {};
+  context.tensors = tensors;
+  context.tensors_size = 3;
+  context.impl_ = fake_impl;
+
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  runtime_context.get_tensor_constant_buffer_ids = FakeBufferIds;
+  runtime_context.get_subgraph_index_and_name = FakeIndexAndName;
+  session.delegate_data->options->runtime_context = &runtime_context;
+  EXPECT_EQ(DelegateKernelTestPeer::ComputeProgramCacheFingerprint(
+                kernel, &context, /*delegate_params=*/nullptr),
+            tflite::delegates::Serialization::GetFingerprint(
+                model_token,
+                DelegateKernelTestPeer::ComputeOptionsFingerprint(kernel) +
+                    "|sg:3:fake",
+                &context, /*delegate_params=*/nullptr));
+  const absl::StatusOr<uint64_t> weight_key =
+      DelegateKernelTestPeer::TryComputeExternalWeightCacheIdentifier(
+          kernel, &context, /*delegate_params=*/nullptr);
+  ASSERT_OK(weight_key.status());
+
+  // The identifier depends on the buffer ids the accessor reports.
+  runtime_context.get_tensor_constant_buffer_ids = NoBufferIds;
+  const absl::StatusOr<uint64_t> weight_key_without_ids =
+      DelegateKernelTestPeer::TryComputeExternalWeightCacheIdentifier(
+          kernel, &context, /*delegate_params=*/nullptr);
+  ASSERT_OK(weight_key_without_ids.status());
+  EXPECT_NE(*weight_key, *weight_key_without_ids);
+  session.delegate_data->options->runtime_context = nullptr;
+}
+
+class DelegateKernelRuntimeContextPipelineTest
+    : public ::testing::TestWithParam<bool> {
+ protected:
+  bool UseIrModel() const { return GetParam(); }
+};
+
+TEST_P(DelegateKernelRuntimeContextPipelineTest, NewRuntimeKeepsSharing) {
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  ScopedTempDir temp_dir("new_runtime_sharing");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "new_runtime_sharing", UseIrModel(),
+                    /*enable_constant_tensors_sharing=*/true,
+                    /*serialize_external_tensors=*/true);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kWarning, _, HasSubstr("turning off")))
+      .Times(0);
+  log.StartCapturingLogs();
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+  log.StopCapturingLogs();
+  EXPECT_TRUE(session.delegate_data->options->enable_constant_tensors_sharing);
+  EXPECT_TRUE(session.delegate_data->options->serialize_program_cache);
+  EXPECT_EQ(session.backend->shared_memory_manager_count(), 1);
+}
+
+// The backends resolve external weights through the map of external buffer
+// ids they are handed, so it has to be the delegated subgraph's.
+TEST_P(DelegateKernelRuntimeContextPipelineTest,
+       BackendGetsTheSubgraphsExternalBufferIds) {
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  // Once reading tflite::Subgraph directly and once through the accessors.
+  for (LiteRtRuntimeContext* runtime :
+       {static_cast<LiteRtRuntimeContext*>(nullptr), &runtime_context}) {
+    ScopedTempDir temp_dir("backend_external_ids");
+    SubgraphSession session =
+        CreateSession(temp_dir.path(), "backend_external_ids", UseIrModel(),
+                      /*enable_constant_tensors_sharing=*/true,
+                      /*serialize_external_tensors=*/false);
+    session.delegate_data->options->runtime_context = runtime;
+    LoadedModel loaded = BuildInterpreter(model_bytes);
+    tflite::Subgraph* subgraph = loaded.interpreter->subgraph(1);
+    subgraph->SetTensorExternalBufferId(/*tensor_index=*/1,
+                                        /*external_buffer_id=*/200);
+    ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 1));
+    ASSERT_EQ(session.backend->shared_memory_manager_count(), 1);
+    ASSERT_TRUE(session.backend->has_external_buffer_ids());
+    EXPECT_EQ(session.backend->external_buffer_ids(),
+              (std::unordered_map<size_t, size_t>{{1, 200}}));
+    EXPECT_EQ(session.backend->external_buffer_ids(),
+              subgraph->GetExternalTensorBufferIdentifiers());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(GraphAndIrPipelines,
+                         DelegateKernelRuntimeContextPipelineTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "IrModel" : "GraphFloat32";
+                         });
+
+TEST(DelegateKernelRuntimeContextTest, OlderRuntimeTurnsOffSharing) {
+  if (!kOlderRuntimeIsNotRead) {
+    GTEST_SKIP() << "This build reads tflite::Subgraph directly next to a "
+                    "runtime context without the accessors.";
+  }
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = RuntimeContextBeforeAccessors();
+  ScopedTempDir temp_dir("older_runtime_sharing");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "older_runtime_sharing",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/true,
+                    /*serialize_external_tensors=*/true);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  // One warning names everything that goes off and the version it found.
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                       AllOf(HasSubstr("constant tensor sharing"),
+                             HasSubstr("the weight cache"),
+                             HasSubstr("the program cache"),
+                             HasSubstr("(version 1.3)"))))
+      .Times(1);
+  log.StartCapturingLogs();
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+  log.StopCapturingLogs();
+  EXPECT_FALSE(session.delegate_data->options->enable_constant_tensors_sharing);
+  EXPECT_FALSE(session.delegate_data->options->serialize_program_cache);
+  EXPECT_EQ(session.backend->shared_memory_manager_count(), 0);
+}
+
+TEST(DelegateKernelRuntimeContextTest, OlderRuntimeTurnsOffTheProgramCache) {
+  if (!kOlderRuntimeIsNotRead) {
+    GTEST_SKIP() << "This build reads tflite::Subgraph directly next to a "
+                    "runtime context without the accessors.";
+  }
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = RuntimeContextBeforeAccessors();
+  ScopedTempDir temp_dir("older_runtime_program_cache");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "older_runtime_program_cache",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  // Sharing was off already, so the warning names the program cache alone.
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
+                       AllOf(HasSubstr("turning off the program cache"),
+                             Not(HasSubstr("constant tensor sharing")),
+                             Not(HasSubstr("the weight cache")))))
+      .Times(1);
+  log.StartCapturingLogs();
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 1));
+  log.StopCapturingLogs();
+  EXPECT_FALSE(session.delegate_data->options->serialize_program_cache);
+  // Nothing was written under a key that lacks the subgraph's index.
+  EXPECT_TRUE(std::filesystem::is_empty(temp_dir.path()));
+}
+
+TEST(DelegateKernelRuntimeContextTest, OlderRuntimeIsQuietWhenNothingIsLost) {
+  if (!kOlderRuntimeIsNotRead) {
+    GTEST_SKIP() << "This build reads tflite::Subgraph directly next to a "
+                    "runtime context without the accessors.";
+  }
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = RuntimeContextBeforeAccessors();
+  // No sharing and nowhere to keep a program cache: nothing is in use.
+  SubgraphSession session =
+      CreateSession(/*cache_dir=*/"", "older_runtime_quiet",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kWarning, _, HasSubstr("turning off")))
+      .Times(0);
+  log.StartCapturingLogs();
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 1));
+  log.StopCapturingLogs();
+  EXPECT_FALSE(session.delegate_data->options->serialize_program_cache);
+}
+
+TEST(DelegateKernelRuntimeContextTest, OlderRuntimeWithExternalWeightsFails) {
+  if (!kOlderRuntimeIsNotRead) {
+    GTEST_SKIP() << "This build reads tflite::Subgraph directly next to a "
+                    "runtime context without the accessors.";
+  }
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = RuntimeContextBeforeAccessors();
+  FakeWeightLoader weight_loader({});
+  ScopedTempDir temp_dir("older_runtime_weights");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "older_runtime_weights",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  session.delegate_data->weight_loader = &weight_loader;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  const absl::Status status =
+      session.InitializeSubgraph(*loaded.interpreter, 0);
+  EXPECT_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
+  EXPECT_THAT(std::string(status.message()), HasSubstr("(version 1.3)"));
+  session.delegate_data->weight_loader = nullptr;
+}
+
+TEST(DelegateKernelRuntimeContextTest, OlderRuntimeIsReadDirectlyOtherwise) {
+  if (kOlderRuntimeIsNotRead) {
+    GTEST_SKIP() << "This build does not read tflite::Subgraph next to a "
+                    "runtime context without the accessors.";
+  }
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = RuntimeContextBeforeAccessors();
+  ScopedTempDir temp_dir("older_runtime_direct");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "older_runtime_direct",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/true,
+                    /*serialize_external_tensors=*/true);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 0));
+  EXPECT_TRUE(session.delegate_data->options->enable_constant_tensors_sharing);
+  EXPECT_TRUE(session.delegate_data->options->serialize_program_cache);
+  EXPECT_EQ(session.backend->shared_memory_manager_count(), 1);
+}
+
+// A runtime context that has the accessors but fails the read.
+TEST(DelegateKernelRuntimeContextTest, FailedReadWithSharingFails) {
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  runtime_context.get_tensor_constant_buffer_ids = FailingBufferIds;
+  ScopedTempDir temp_dir("failed_read_sharing");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "failed_read_sharing",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/true,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  EXPECT_EQ(session.InitializeSubgraph(*loaded.interpreter, 0).code(),
+            absl::StatusCode::kInternal);
+  EXPECT_EQ(session.backend->shared_memory_manager_count(), 0);
+}
+
+TEST(DelegateKernelRuntimeContextTest, FailedReadWithExternalWeightsFails) {
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  runtime_context.get_tensor_constant_buffer_ids = FailingBufferIds;
+  FakeWeightLoader weight_loader({});
+  ScopedTempDir temp_dir("failed_read_weights");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "failed_read_weights",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  session.delegate_data->weight_loader = &weight_loader;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  EXPECT_EQ(session.InitializeSubgraph(*loaded.interpreter, 0).code(),
+            absl::StatusCode::kInternal);
+  session.delegate_data->weight_loader = nullptr;
+}
+
+TEST(DelegateKernelRuntimeContextTest, FailedReadTurnsOffTheProgramCache) {
+  const std::vector<float> c0 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> c1 = {10.0f, 20.0f, 30.0f, 40.0f};
+  const std::vector<uint8_t> model_bytes = BuildTwoSubgraphAddModel(c0, c1);
+  LiteRtRuntimeContext runtime_context = SubgraphAccessorsOnly();
+  runtime_context.get_tensor_constant_buffer_ids = FailingBufferIds;
+  ScopedTempDir temp_dir("failed_read_program_cache");
+  SubgraphSession session =
+      CreateSession(temp_dir.path(), "failed_read_program_cache",
+                    /*use_ir_model=*/false,
+                    /*enable_constant_tensors_sharing=*/false,
+                    /*serialize_external_tensors=*/false);
+  session.delegate_data->options->runtime_context = &runtime_context;
+  LoadedModel loaded = BuildInterpreter(model_bytes);
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kWarning, _,
+                  AllOf(HasSubstr("turning off the program cache"),
+                        HasSubstr("get_tensor_constant_buffer_ids failed"))))
+      .Times(1);
+  log.StartCapturingLogs();
+  // Subgraph 1: its key would need the "|sg:1:stage_1" suffix.
+  ASSERT_OK(session.InitializeSubgraph(*loaded.interpreter, 1));
+  log.StopCapturingLogs();
+  EXPECT_FALSE(session.delegate_data->options->serialize_program_cache);
+  EXPECT_TRUE(std::filesystem::is_empty(temp_dir.path()));
+
+  // The key functions report the failed read; they never give a key that
+  // lacks the subgraph's index or the buffer ids.
+  const DelegateKernel& kernel = *session.kernels[0];
+  TfLiteContext* context = loaded.interpreter->subgraph(1)->context();
+  EXPECT_EQ(DelegateKernelTestPeer::TryComputeProgramCacheFingerprint(
+                kernel, context, /*delegate_params=*/nullptr)
+                .status()
+                .code(),
+            absl::StatusCode::kInternal);
+  EXPECT_EQ(DelegateKernelTestPeer::TryComputeExternalWeightCacheIdentifier(
+                kernel, context, /*delegate_params=*/nullptr)
+                .status()
+                .code(),
+            absl::StatusCode::kInternal);
+  session.delegate_data->options->runtime_context = nullptr;
 }
 
 struct RecordedProfilerEvent {
