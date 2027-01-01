@@ -492,6 +492,19 @@ void ParseInputsWithConstTensor(
     } else {
       ::ml_drift::Tensor<::ml_drift::BHWC, ::ml_drift::DataType::kFloat32>
           tensor = ConvertToBhwcFloat32Tensor(constant_tensor, output_rank);
+      const auto& shape = tensor.shape;
+      const auto& runtime_desc = ir_model.tensor(op->inputs[0])->desc;
+      if (shape.b > 1 && !runtime_desc.HasAxis(::ml_drift::Axis::kBatch)) {
+        // A BHWC constant inherits the runtime layout. Give the constant its
+        // own batch axis so the kernel can address every batch.
+        ::ml_drift::Tensor<::ml_drift::BHWDC, ::ml_drift::DataType::kFloat32>
+            batched;
+        batched.shape =
+            ::ml_drift::BHWDC(shape.b, shape.h, shape.w, 1, shape.c);
+        batched.data = std::move(tensor.data);
+        *tensor_or_scalar = std::move(batched);
+        return;
+      }
       *tensor_or_scalar = std::move(tensor);
     }
   }
