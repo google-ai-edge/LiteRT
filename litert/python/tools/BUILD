@@ -45,6 +45,14 @@ py_test(
     ],
 )
 
+py_test(
+    name = "flatbuffer_utils_overflow_test",
+    srcs = ["flatbuffer_utils_overflow_test.py"],
+    deps = [
+        ":flatbuffer_utils",
+    ],
+)
+
 py_library(
     name = "mmap_utils",
     srcs = ["mmap_utils.py"],
