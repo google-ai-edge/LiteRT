@@ -28,7 +28,7 @@ limitations under the License.
 #include "tflite/create_op_resolver.h"
 #include "tflite/interpreter.h"
 #include "tflite/interpreter_builder.h"
-#if !TFLITE_IN_GMSCORE && TFLITE_WITH_STABLE_ABI
+#if !TFLITE_IN_GMSCORE && !TFLITE_WITH_STABLE_ABI
 #include "tflite/interpreter_options.h"
 #endif
 #include "tflite/model_builder.h"
@@ -464,11 +464,11 @@ Java_org_tensorflow_lite_NativeInterpreterWrapper_createInterpreter(
       std::make_unique<tflite::jni::OpResolverLazyDelegateProxy>(
           tflite::CreateOpResolver(), useXnnpack != JNI_FALSE);
 
-#if TFLITE_IN_GMSCORE || !TFLITE_WITH_STABLE_ABI
+#if TFLITE_IN_GMSCORE || TFLITE_WITH_STABLE_ABI
   if (compress_quantization_zero_points != JNI_FALSE) {
     TFLITE_LOG(tflite::TFLITE_LOG_WARNING,
-               "Not supported in internal service binding: "
-               "compress_quantization_zero_points=true");
+               "Not supported in ABI-stable internal service binding: "
+               "experimental option compress_quantization_zero_points=true");
   }
   InterpreterBuilder interpreter_builder(*model, *resolver);
 #else
