@@ -2891,6 +2891,339 @@ TEST_P(SparseFullyConnectedOpTest, Simple1x4TestMultiThreadedMoreBatches) {
   }
 }
 
+TEST_P(SparseFullyConnectedOpTest,
+       RejectsInvalidRowCountBeforeSegmentTraversal) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {2, 4};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {4};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(), /*units=*/2, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weight_data=*/{1, 2, 3, 4, 5, 6, 7, 8});
+  m.SetBias({1, 2});
+  m.SetInput({1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(31, 72));
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  auto& row_count = filter->sparsity->dim_metadata[0].dense_size;
+  const int original_row_count = row_count;
+  for (int invalid_row_count :
+       {-1, 0, original_row_count - 1, std::numeric_limits<int>::max()}) {
+    SCOPED_TRACE(invalid_row_count);
+    row_count = invalid_row_count;
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  row_count = original_row_count;
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(31, 72));
+}
+
+TEST_P(SparseFullyConnectedOpTest, RejectsNonIdentityTraversalOrder) {
+  // A 1x4 random-sparse weight matrix with a single stored value at column 3.
+  // The identity traversal order is the only order the sparse kernels support.
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {1, 4};
+  weight.traversal_order = {0, 1};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(), /*units=*/1, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weight_data=*/{0.0f, 0.0f, 0.0f, 5.0f});
+  m.SetBias({0.0f});
+  m.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+
+  // Positive control: the identity order is accepted.
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20.0f));
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* traversal_order = filter->sparsity->traversal_order;
+  ASSERT_NE(traversal_order, nullptr);
+  ASSERT_EQ(traversal_order->size, 2);
+
+  // A swapped order is a permutation, so it still passes the shape and segment
+  // checks while breaking the indexing the kernels implement.
+  traversal_order->data[0] = 1;
+  traversal_order->data[1] = 0;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+
+  traversal_order->data[0] = 0;
+  traversal_order->data[1] = 1;
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20.0f));
+}
+
+TEST_P(SparseFullyConnectedOpTest, RejectsOutOfRangeTraversalOrder) {
+  // A 1x4 random-sparse weight matrix with a single stored value at column 3.
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {1, 4};
+  weight.traversal_order = {0, 1};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(), /*units=*/1, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weight_data=*/{0.0f, 0.0f, 0.0f, 5.0f});
+  m.SetBias({0.0f});
+  m.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20.0f));
+
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_NE(filter, nullptr);
+  ASSERT_NE(filter->sparsity, nullptr);
+  TfLiteIntArray* traversal_order = filter->sparsity->traversal_order;
+  ASSERT_NE(traversal_order, nullptr);
+  ASSERT_EQ(traversal_order->size, 2);
+
+  // An entry outside the weight rank must be rejected before it is used as an
+  // index into the per-dimension bookkeeping.
+  traversal_order->data[0] = 7;
+  traversal_order->data[1] = 0;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+
+  traversal_order->data[0] = 0;
+  traversal_order->data[1] = 1;
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20.0f));
+}
+
+TEST(SparseFullyConnectedReferenceTest,
+     OutputDimensionBlocksRequireReferenceKernel) {
+  for (TfLiteRegistration* registration :
+       {ops::builtin::Register_FULLY_CONNECTED_REF(),
+        ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT()}) {
+    TensorData weight = {};
+    weight.type = TensorType_FLOAT32;
+    weight.shape = {4, 4};
+    weight.traversal_order = {0, 1, 2};
+    weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+    weight.block_map = {0};
+    weight.block_size = {4};
+    SparseFullyConnectedOpModel<float> m(
+        registration, /*units=*/4, /*batches=*/1,
+        /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+        /*weight_data=*/{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+    m.SetBias({0, 0, 0, 0});
+    m.SetInput({1, 2, 3, 4});
+    if (registration == ops::builtin::Register_FULLY_CONNECTED_REF()) {
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+      EXPECT_THAT(m.GetOutput(), ElementsAre(1, 2, 3, 4));
+    } else {
+      EXPECT_EQ(m.Invoke(), kTfLiteError);
+    }
+  }
+}
+
+// Replaces the row count and the CSR segments of a sparse weight tensor with
+// `segments` (one row per segment) and restores the originals on destruction.
+class ScopedSparseRows {
+ public:
+  ScopedSparseRows(TfLiteSparsity* sparsity, const std::vector<int>& segments)
+      : sparsity_(sparsity),
+        original_row_count_(sparsity->dim_metadata[0].dense_size),
+        original_segments_(sparsity->dim_metadata[1].array_segments),
+        segments_(TfLiteIntArrayCreate(static_cast<int>(segments.size()))) {
+    for (size_t i = 0; i < segments.size(); ++i) {
+      segments_->data[i] = segments[i];
+    }
+    sparsity_->dim_metadata[0].dense_size =
+        static_cast<int>(segments.size()) - 1;
+    sparsity_->dim_metadata[1].array_segments = segments_;
+  }
+  ScopedSparseRows(const ScopedSparseRows&) = delete;
+  ScopedSparseRows& operator=(const ScopedSparseRows&) = delete;
+  ~ScopedSparseRows() {
+    sparsity_->dim_metadata[0].dense_size = original_row_count_;
+    sparsity_->dim_metadata[1].array_segments = original_segments_;
+    TfLiteIntArrayFree(segments_);
+  }
+
+ private:
+  TfLiteSparsity* sparsity_;
+  int original_row_count_;
+  TfLiteIntArray* original_segments_;
+  TfLiteIntArray* segments_;
+};
+
+TEST_P(SparseFullyConnectedOpTest, RejectsRowCountBelowOutputDepth1x4) {
+  // Four output units with a single 1x4 block in the first row. The 1x4
+  // kernel walks one segment for every output unit, so a consistent CSR
+  // layout that only lists the first row must be rejected.
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {4, 4};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {4};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(), /*units=*/4, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weight_data=*/{1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  m.SetBias({0, 0, 0, 0});
+  m.SetInput({1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(30, 0, 0, 0));
+
+  TfLiteSparsity* sparsity = m.weight_tensor()->sparsity;
+  ASSERT_NE(sparsity, nullptr);
+  ASSERT_EQ(sparsity->dim_metadata[1].array_indices->size, 1);
+  {
+    ScopedSparseRows rows(sparsity, {0, 1});
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(30, 0, 0, 0));
+}
+
+TEST(SparseFullyConnectedReferenceTest, RejectsRowCountIgnoringOutputBlocks) {
+  // With blocks along the output dimension each CSR row covers several output
+  // units, so the row count must be the output depth divided by that block
+  // size. One row per output unit makes FormatConverter write past the dense
+  // weight buffer.
+  {
+    SCOPED_TRACE("4x1 blocks");
+    TensorData weight = {};
+    weight.type = TensorType_FLOAT32;
+    weight.shape = {4, 4};
+    weight.traversal_order = {0, 1, 2};
+    weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+    weight.block_map = {0};
+    weight.block_size = {4};
+    SparseFullyConnectedOpModel<float> m(
+        ops::builtin::Register_FULLY_CONNECTED_REF(), /*units=*/4,
+        /*batches=*/1, /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+        /*weight_data=*/{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+    m.SetBias({0, 0, 0, 0});
+    m.SetInput({1, 2, 3, 4});
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetOutput(), ElementsAre(1, 2, 3, 4));
+
+    TfLiteSparsity* sparsity = m.weight_tensor()->sparsity;
+    ASSERT_EQ(sparsity->dim_metadata[0].dense_size, 1);
+    ASSERT_EQ(sparsity->dim_metadata[1].array_indices->size, 4);
+    {
+      ScopedSparseRows rows(sparsity, {0, 1, 2, 3, 4});
+      EXPECT_EQ(m.Invoke(), kTfLiteError);
+    }
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetOutput(), ElementsAre(1, 2, 3, 4));
+  }
+  {
+    SCOPED_TRACE("2x2 blocks");
+    TensorData weight = {};
+    weight.type = TensorType_FLOAT32;
+    weight.shape = {4, 4};
+    weight.traversal_order = {0, 1, 2, 3};
+    weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+    weight.block_map = {0, 1};
+    weight.block_size = {2, 2};
+    SparseFullyConnectedOpModel<float> m(
+        ops::builtin::Register_FULLY_CONNECTED_REF(), /*units=*/4,
+        /*batches=*/1, /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+        /*weight_data=*/{1, 0, 2, 3, 0, 4, 0, 0, 0, 0, 5, 0, 0, 0, 0, 6});
+    m.SetBias({1, 2, 3, 4});
+    m.SetInput({1, 2, 3, 4});
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetOutput(), ElementsAre(20, 10, 18, 28));
+
+    TfLiteSparsity* sparsity = m.weight_tensor()->sparsity;
+    ASSERT_EQ(sparsity->dim_metadata[0].dense_size, 2);
+    ASSERT_EQ(sparsity->dim_metadata[1].array_indices->size, 3);
+    {
+      ScopedSparseRows rows(sparsity, {0, 1, 2, 3, 3});
+      EXPECT_EQ(m.Invoke(), kTfLiteError);
+    }
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetOutput(), ElementsAre(20, 10, 18, 28));
+  }
+}
+
+TEST(SparseFullyConnectedReferenceTest, RejectsBlockMapOutOfOrder) {
+  // FormatConverter assigns blocks to dimensions in ascending order. A swapped
+  // block map leaves one block size unset, and the densified weights are
+  // silently wrong.
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {4, 4};
+  weight.traversal_order = {0, 1, 2, 3};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {0, 1};
+  weight.block_size = {2, 2};
+  SparseFullyConnectedOpModel<float> m(
+      ops::builtin::Register_FULLY_CONNECTED_REF(), /*units=*/4,
+      /*batches=*/1, /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weight_data=*/{1, 0, 2, 3, 0, 4, 0, 0, 0, 0, 5, 0, 0, 0, 0, 6});
+  m.SetBias({1, 2, 3, 4});
+  m.SetInput({1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20, 10, 18, 28));
+
+  TfLiteIntArray* block_map = m.weight_tensor()->sparsity->block_map;
+  ASSERT_NE(block_map, nullptr);
+  ASSERT_EQ(block_map->size, 2);
+  block_map->data[0] = 1;
+  block_map->data[1] = 0;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+
+  block_map->data[0] = 0;
+  block_map->data[1] = 1;
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20, 10, 18, 28));
+}
+
+TEST_P(SparseFullyConnectedOpTest, RejectsBlockMapWithoutBlockDimensions) {
+  // Random sparse weights have no block dimensions, so a block map that names
+  // one describes a layout the kernels do not implement.
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {1, 4};
+  weight.traversal_order = {0, 1};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(), /*units=*/1, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weight_data=*/{0.0f, 0.0f, 0.0f, 5.0f});
+  m.SetBias({0.0f});
+  m.SetInput({1.0f, 2.0f, 3.0f, 4.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20.0f));
+
+  TfLiteSparsity* sparsity = m.weight_tensor()->sparsity;
+  ASSERT_NE(sparsity, nullptr);
+  ASSERT_EQ(sparsity->dim_metadata_size, 2);
+  TfLiteIntArray* const original_block_map = sparsity->block_map;
+  TfLiteIntArray* block_map = TfLiteIntArrayCreate(1);
+  block_map->data[0] = 1;
+  TfLiteIntArray* empty_block_map = TfLiteIntArrayCreate(0);
+
+  sparsity->block_map = block_map;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+
+  // An empty block map is the same as none.
+  sparsity->block_map = empty_block_map;
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20.0f));
+
+  sparsity->block_map = original_block_map;
+  TfLiteIntArrayFree(block_map);
+  TfLiteIntArrayFree(empty_block_map);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(20.0f));
+}
+
 TEST(SparseFullyConnectedReferenceTest, Supports2x2BlockSparseWeights) {
   std::initializer_list<float> weight_data = {
       1, 0, 2, 3,  // u = 0
@@ -2926,6 +3259,39 @@ TEST(SparseFullyConnectedReferenceTest, Supports2x2BlockSparseWeights) {
   EXPECT_THAT(m.GetOutputShape(), ElementsAre(2, 4));
   EXPECT_THAT(m.GetOutput(), ElementsAre(20, 10, 18, 28, 12, 14, 13, 10));
 }
+TEST(SparseFullyConnectedReferenceTest, Rejects2x2BlocksMappedToOneDimension) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {4, 4};
+  weight.traversal_order = {0, 1, 2, 3};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {0, 1};
+  weight.block_size = {2, 2};
+  SparseFullyConnectedOpModel<float> m(
+      ops::builtin::Register_FULLY_CONNECTED_REF(),
+      /*units=*/4, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 4}}, weight,
+      /*weight_data=*/{1, 0, 2, 3, 0, 4, 0, 0, 0, 0, 5, 0, 0, 0, 0, 6});
+  m.SetBias({1, 2, 3, 4});
+  m.SetInput({1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  const std::vector<float> expected = m.GetOutput();
+
+  TfLiteIntArray* block_map = m.weight_tensor()->sparsity->block_map;
+  ASSERT_EQ(block_map->size, 2);
+  // Both blocks along the input dimension, then both along the output one.
+  for (int mapped_dimension : {1, 0}) {
+    SCOPED_TRACE(mapped_dimension);
+    block_map->data[0] = 0;
+    block_map->data[1] = 1;
+    block_map->data[mapped_dimension == 1 ? 0 : 1] = mapped_dimension;
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  block_map->data[0] = 0;
+  block_map->data[1] = 1;
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_EQ(m.GetOutput(), expected);
+}
 
 TEST_P(SparseFullyConnectedOpTest,
        RejectsMismatchedDimMetadataAndTraversalOrderSize) {
@@ -2954,6 +3320,62 @@ TEST_P(SparseFullyConnectedOpTest,
 
   EXPECT_EQ(m.Invoke(), kTfLiteError);
   filter_tensor->sparsity->dim_metadata_size = original_dim_metadata_size;
+}
+
+TEST_P(SparseFullyConnectedOpTest, RejectsInvalidBlockMapping) {
+  TensorData weight = {};
+  weight.type = TensorType_FLOAT32;
+  weight.shape = {4, 8};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {4};
+  SparseFullyConnectedOpModel<float> m(
+      GetRegistration(), /*units=*/4, /*batches=*/1,
+      /*input=*/{TensorType_FLOAT32, {1, 8}}, weight,
+      /*weight_data=*/std::vector<float>(4 * 8, 1.0f));
+  m.SetBias({1, 2, 3, 4});
+  m.SetInput({1, 2, 3, 4, 5, 6, 7, 8});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  const std::vector<float> expected = m.GetOutput();
+
+  TfLiteSparsity* sparsity = m.weight_tensor()->sparsity;
+  ASSERT_NE(sparsity, nullptr);
+  ASSERT_EQ(sparsity->dim_metadata_size, 3);
+  TfLiteIntArray* const block_map = sparsity->block_map;
+  ASSERT_NE(block_map, nullptr);
+  ASSERT_EQ(block_map->size, 1);
+  TfLiteDimensionMetadata& block = sparsity->dim_metadata[2];
+
+  sparsity->block_map = nullptr;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+  sparsity->block_map = block_map;
+
+  block_map->size = 2;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+  block_map->size = 1;
+
+  for (int mapped_dimension : {-1, 2, 5}) {
+    SCOPED_TRACE(mapped_dimension);
+    block_map->data[0] = mapped_dimension;
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  block_map->data[0] = 1;
+
+  // The block size must be positive and divide the input depth of 8.
+  for (int block_size : {-4, 0, 3}) {
+    SCOPED_TRACE(block_size);
+    block.dense_size = block_size;
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  block.dense_size = 4;
+
+  block.format = kTfLiteDimSparseCSR;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+  block.format = kTfLiteDimDense;
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_EQ(m.GetOutput(), expected);
 }
 
 TEST_P(SparseHybridFullyConnectedOpTest, SparseHybrid1x16Test) {
@@ -3446,6 +3868,705 @@ TEST_P(SparseQuantizedFullyConnectedOpTest,
 
   EXPECT_THAT(m.GetOutputShape(), ElementsAre(2, 3));
   EXPECT_THAT(m.GetOutput(), ElementsAre(11, 1, 25, 0, 1, 21));
+}
+
+TEST_P(SparseQuantizedFullyConnectedOpTest,
+       RejectsBlocksAlongTheOutputDimension) {
+  // A block_map of {0} puts the 16-wide block on the output dimension (16x1).
+  // That is not the 1x16 layout the optimized kernel reads, so it must not be
+  // dispatched to it.
+  TensorData weight = {TensorType_INT8, {16, 16}, 0, 0, 1};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {0};
+  weight.block_size = {16};
+  SparseQuantizedFullyConnectedOpModel m(
+      GetRegistration(),
+      /*units=*/16, /*batches=*/1,
+      /*input=*/{TensorType_INT8, {1, 16}, 0, 0, 1}, weight,
+      std::vector<float>(16 * 16, 1.0f),
+      /*output=*/{TensorType_INT8, {}, 0, 0, 1});
+  m.SetBias(std::vector<float>(16, 0.0f));
+  m.SetInput(std::vector<float>(16, 1.0f));
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+}
+
+class MalformedSparseFullyConnectedOpModel : public SingleOpModel {
+ public:
+  MalformedSparseFullyConnectedOpModel(
+      const TensorData& input, const TensorData& weights,
+      const TensorData& output,
+      TfLiteRegistration* registration =
+          ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      bool allocate_and_delegate = true,
+      bool asymmetric_quantize_inputs = false) {
+    input_ = AddInput(input);
+    weights_ = AddInput(weights);
+    output_ = AddOutput(output);
+    SetBuiltinOp(
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOptions_FullyConnectedOptions,
+        CreateFullyConnectedOptions(builder_, ActivationFunctionType_NONE,
+                                    FullyConnectedOptionsWeightsFormat_DEFAULT,
+                                    /*keep_num_dims=*/false,
+                                    asymmetric_quantize_inputs)
+            .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({GetShape(input_), GetShape(weights_)},
+                     /*num_threads=*/1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/allocate_and_delegate);
+  }
+
+  using SingleOpModel::AllocateTensors;
+
+  void SetInput(std::initializer_list<float> data) {
+    PopulateTensor<float>(input_, data);
+  }
+
+  void SetWeights(std::initializer_list<float> data) {
+    PopulateTensor<float>(weights_, data);
+  }
+
+  void SetWeightsBytes(size_t bytes) {
+    interpreter_->tensor(weights_)->bytes = bytes;
+  }
+
+  void SetInt8Weights(const std::vector<int8_t>& data) {
+    PopulateTensor<int8_t>(weights_, data);
+  }
+
+  void SetFloatInput(const std::vector<float>& data) {
+    PopulateTensor<float>(input_, data);
+  }
+
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+
+  void SetSparsity(TfLiteSparsity* sparsity) {
+    interpreter_->tensor(weights_)->sparsity = sparsity;
+  }
+
+  void ResetSparsity() { interpreter_->tensor(weights_)->sparsity = nullptr; }
+
+ protected:
+  int input_;
+  int weights_;
+  int output_;
+};
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     BlockSparse1x4OutOfBoundsIndexRejected) {
+  // Construct a 1x4 block-sparse weights tensor where accum_depth=16,
+  // block_size=4. Valid block indices are in [0, 3].
+  // An unscaled block index idx=12 exceeds
+  // (accum_depth - block_size) / block_size = 3 and must be rejected before
+  // memory is accessed out-of-bounds.
+  for (TfLiteRegistration* registration :
+       {ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+        ops::builtin::Register_FULLY_CONNECTED_REF()}) {
+    MalformedSparseFullyConnectedOpModel model(
+        /*input=*/{TensorType_FLOAT32, {1, 16}},
+        /*weights=*/{TensorType_FLOAT32, {2, 16}},
+        /*output=*/{TensorType_FLOAT32, {1, 2}}, registration);
+    model.SetInput({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    model.SetWeights({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+    TfLiteIntArray* traversal_order = TfLiteIntArrayCreate(3);
+    traversal_order->data[0] = 0;
+    traversal_order->data[1] = 1;
+    traversal_order->data[2] = 2;
+    TfLiteIntArray* block_map = TfLiteIntArrayCreate(1);
+    block_map->data[0] = 1;
+
+    TfLiteIntArray* segments = TfLiteIntArrayCreate(3);
+    segments->data[0] = 0;
+    segments->data[1] = 1;
+    segments->data[2] = 2;
+
+    TfLiteIntArray* indices = TfLiteIntArrayCreate(2);
+    indices->data[0] = 0;
+    indices->data[1] = 3;
+
+    TfLiteDimensionMetadata meta[3] = {
+        {kTfLiteDimDense, 2, nullptr, nullptr},
+        {kTfLiteDimSparseCSR, 4, segments, indices},
+        {kTfLiteDimDense, 4, nullptr, nullptr},
+    };
+    TfLiteSparsity sparsity{traversal_order, block_map, meta, 3};
+
+    model.SetSparsity(&sparsity);
+    EXPECT_EQ(model.Invoke(), kTfLiteOk);
+
+    indices->data[1] = 12;
+    EXPECT_EQ(model.Invoke(), kTfLiteError);
+
+    model.ResetSparsity();
+    TfLiteIntArrayFree(traversal_order);
+    TfLiteIntArrayFree(block_map);
+    TfLiteIntArrayFree(segments);
+    TfLiteIntArrayFree(indices);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest, NonMonotonicSegmentsRejected) {
+  // Construct CSR sparsity where array_segments = {0, 2, 1} with
+  // array_indices of size 2 is non-monotonic (row_start > row_end on row 1)
+  // while keeping every segment endpoint <= indices->size.
+  for (TfLiteRegistration* registration :
+       {ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+        ops::builtin::Register_FULLY_CONNECTED_REF()}) {
+    MalformedSparseFullyConnectedOpModel model(
+        /*input=*/{TensorType_FLOAT32, {1, 8}},
+        /*weights=*/{TensorType_FLOAT32, {2, 8}},
+        /*output=*/{TensorType_FLOAT32, {1, 2}}, registration);
+    model.SetInput({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    model.SetWeights({0.0f, 0.0f, 0.0f, 0.0f});
+
+    TfLiteIntArray* traversal_order = TfLiteIntArrayCreate(2);
+    traversal_order->data[0] = 0;
+    traversal_order->data[1] = 1;
+    TfLiteIntArray* block_map = TfLiteIntArrayCreate(0);
+
+    TfLiteIntArray* bad_segments = TfLiteIntArrayCreate(3);
+    bad_segments->data[0] = 0;
+    bad_segments->data[1] = 1;
+    bad_segments->data[2] = 2;
+
+    TfLiteIntArray* indices = TfLiteIntArrayCreate(2);
+    indices->data[0] = 0;
+    indices->data[1] = 1;
+
+    TfLiteDimensionMetadata meta[2] = {
+        {kTfLiteDimDense, 2, nullptr, nullptr},
+        {kTfLiteDimSparseCSR, 8, bad_segments, indices},
+    };
+    TfLiteSparsity bad_seg_sparsity{traversal_order, block_map, meta, 2};
+
+    model.SetSparsity(&bad_seg_sparsity);
+    EXPECT_EQ(model.Invoke(), kTfLiteOk);
+
+    bad_segments->data[1] = 2;
+    bad_segments->data[2] = 1;
+    EXPECT_EQ(model.Invoke(), kTfLiteError);
+
+    model.ResetSparsity();
+    TfLiteIntArrayFree(traversal_order);
+    TfLiteIntArrayFree(block_map);
+    TfLiteIntArrayFree(bad_segments);
+    TfLiteIntArrayFree(indices);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest, TruncatedCompressedWeightsRejected) {
+  // Verify that when the compressed filter buffer holds fewer elements than
+  // indices->size * block_size, VerifySparsity rejects the tensor before
+  // reading past filter->data.
+  for (TfLiteRegistration* registration :
+       {ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+        ops::builtin::Register_FULLY_CONNECTED_REF()}) {
+    MalformedSparseFullyConnectedOpModel model(
+        /*input=*/{TensorType_FLOAT32, {1, 16}},
+        /*weights=*/{TensorType_FLOAT32, {2, 16}},
+        /*output=*/{TensorType_FLOAT32, {1, 2}}, registration);
+    model.SetInput({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                    0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    model.SetWeights({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+    TfLiteIntArray* traversal_order = TfLiteIntArrayCreate(3);
+    traversal_order->data[0] = 0;
+    traversal_order->data[1] = 1;
+    traversal_order->data[2] = 2;
+    TfLiteIntArray* block_map = TfLiteIntArrayCreate(1);
+    block_map->data[0] = 1;
+
+    TfLiteIntArray* segments = TfLiteIntArrayCreate(3);
+    segments->data[0] = 0;
+    segments->data[1] = 1;
+    segments->data[2] = 2;
+
+    TfLiteIntArray* indices = TfLiteIntArrayCreate(2);
+    indices->data[0] = 0;
+    indices->data[1] = 1;
+
+    TfLiteDimensionMetadata meta[3] = {
+        {kTfLiteDimDense, 2, nullptr, nullptr},
+        {kTfLiteDimSparseCSR, 4, segments, indices},
+        {kTfLiteDimDense, 4, nullptr, nullptr},
+    };
+    TfLiteSparsity sparsity{traversal_order, block_map, meta, 3};
+
+    model.SetSparsity(&sparsity);
+    model.SetWeightsBytes(8 * sizeof(float));
+    EXPECT_EQ(model.Invoke(), kTfLiteOk);
+
+    model.SetWeightsBytes(4 * sizeof(float));
+    EXPECT_EQ(model.Invoke(), kTfLiteError);
+
+    model.ResetSparsity();
+    TfLiteIntArrayFree(traversal_order);
+    TfLiteIntArrayFree(block_map);
+    TfLiteIntArrayFree(segments);
+    TfLiteIntArrayFree(indices);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     IndexPastWeightRowRejectedWhenInputHasExtraElements) {
+  // With keep_num_dims false, a 7-element input and 4-wide weights give one
+  // batch and 3 input elements that no weight row uses. An index has to stay
+  // inside the 4-wide weight row, not just inside the input.
+  for (TfLiteRegistration* registration :
+       {ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+        ops::builtin::Register_FULLY_CONNECTED_REF()}) {
+    MalformedSparseFullyConnectedOpModel model(
+        /*input=*/{TensorType_FLOAT32, {1, 7}},
+        /*weights=*/{TensorType_FLOAT32, {2, 4}},
+        /*output=*/{TensorType_FLOAT32, {1, 2}}, registration);
+    model.SetInput({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f});
+    model.SetWeights({2.0f, 3.0f});
+
+    TfLiteIntArray* traversal_order = TfLiteIntArrayCreate(2);
+    traversal_order->data[0] = 0;
+    traversal_order->data[1] = 1;
+
+    TfLiteIntArray* segments = TfLiteIntArrayCreate(3);
+    segments->data[0] = 0;
+    segments->data[1] = 1;
+    segments->data[2] = 2;
+
+    TfLiteIntArray* indices = TfLiteIntArrayCreate(2);
+    indices->data[0] = 0;
+    indices->data[1] = 3;
+
+    TfLiteDimensionMetadata meta[2] = {
+        {kTfLiteDimDense, 2, nullptr, nullptr},
+        {kTfLiteDimSparseCSR, 4, segments, indices},
+    };
+    TfLiteSparsity sparsity{traversal_order, nullptr, meta, 2};
+
+    model.SetSparsity(&sparsity);
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    EXPECT_THAT(model.GetOutput(), ElementsAre(2.0f, 12.0f));
+
+    for (int index : {4, 6}) {
+      SCOPED_TRACE(index);
+      indices->data[1] = index;
+      EXPECT_EQ(model.Invoke(), kTfLiteError);
+    }
+
+    indices->data[1] = 3;
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    EXPECT_THAT(model.GetOutput(), ElementsAre(2.0f, 12.0f));
+
+    model.ResetSparsity();
+    TfLiteIntArrayFree(traversal_order);
+    TfLiteIntArrayFree(segments);
+    TfLiteIntArrayFree(indices);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     HybridSparseMalformedLedgerMetadataRejected) {
+  MalformedSparseFullyConnectedOpModel model(
+      /*input=*/{TensorType_FLOAT32, {1, 16}},
+      /*weights=*/{TensorType_INT8, {2, 16}, -64.0f, 63.5f},
+      /*output=*/{TensorType_FLOAT32, {1, 2}},
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      /*allocate_and_delegate=*/false);
+
+  TfLiteIntArray* segments = TfLiteIntArrayCreate(3);
+  segments->data[0] = 0;
+  segments->data[1] = 1;
+  segments->data[2] = 1;
+
+  TfLiteIntArray* indices = TfLiteIntArrayCreate(2);
+  indices->data[0] = 0;
+  indices->data[1] = 0;
+
+  TfLiteIntArray* traversal_order = TfLiteIntArrayCreate(3);
+  traversal_order->data[0] = 0;
+  traversal_order->data[1] = 1;
+  traversal_order->data[2] = 2;
+
+  TfLiteDimensionMetadata meta[3] = {
+      {kTfLiteDimDense, 2, nullptr, nullptr},
+      {kTfLiteDimSparseCSR, 1, segments, indices},
+      {kTfLiteDimDense, 16, nullptr, nullptr},
+  };
+  TfLiteSparsity sparsity{traversal_order, nullptr, meta, 3};
+
+  // Terminal segment (1) != indices->size (2) must fail in CreateLedgerTensor.
+  model.SetSparsity(&sparsity);
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
+
+  // Repair terminal segment so CreateLedgerTensor succeeds.
+  segments->data[2] = 2;
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteOk);
+
+  model.ResetSparsity();
+  TfLiteIntArrayFree(traversal_order);
+  TfLiteIntArrayFree(segments);
+  TfLiteIntArrayFree(indices);
+}
+
+// Parameters of a float-input, int8-filter (hybrid) sparse filter. Every field
+// defaults to a valid 1x16 block-CSR layout, so a case only names the field it
+// corrupts.
+struct HybridSparseCase {
+  int input_depth = 16;
+  std::vector<int> segments = {0, 1, 2};
+  std::vector<int> indices = {0, 0};
+  std::vector<int> block_map = {1};
+  bool has_block_map = true;
+  int dim_metadata_size = 3;
+  TfLiteDimensionType block_format = kTfLiteDimDense;
+  int block_dense_size = 16;
+  // Empty means the identity order.
+  std::vector<int> traversal_order;
+  // Applied after AllocateTensors accepted the layout and before Invoke.
+  void (*corrupt_after_allocate)(TfLiteSparsity* sparsity) = nullptr;
+  std::vector<float> input;
+  std::vector<int8_t> weights;
+};
+
+struct HybridSparseOutcome {
+  TfLiteStatus allocate_status = kTfLiteError;
+  TfLiteStatus invoke_status = kTfLiteError;
+  std::vector<float> output;
+};
+
+HybridSparseOutcome RunHybridSparse(const HybridSparseCase& c,
+                                    bool asymmetric_quantize_inputs) {
+  MalformedSparseFullyConnectedOpModel model(
+      /*input=*/{TensorType_FLOAT32, {1, c.input_depth}},
+      /*weights=*/{TensorType_INT8, {2, c.input_depth}, -64.0f, 63.5f},
+      /*output=*/{TensorType_FLOAT32, {1, 2}},
+      ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT(),
+      /*allocate_and_delegate=*/false, asymmetric_quantize_inputs);
+
+  TfLiteIntArray* segments = TfLiteIntArrayCreate(c.segments.size());
+  for (size_t i = 0; i < c.segments.size(); ++i) {
+    segments->data[i] = c.segments[i];
+  }
+  TfLiteIntArray* indices = TfLiteIntArrayCreate(c.indices.size());
+  for (size_t i = 0; i < c.indices.size(); ++i) {
+    indices->data[i] = c.indices[i];
+  }
+  TfLiteIntArray* traversal_order = TfLiteIntArrayCreate(c.dim_metadata_size);
+  for (int i = 0; i < c.dim_metadata_size; ++i) {
+    traversal_order->data[i] =
+        c.traversal_order.empty() ? i : c.traversal_order[i];
+  }
+  TfLiteIntArray* block_map = nullptr;
+  if (c.has_block_map) {
+    block_map = TfLiteIntArrayCreate(c.block_map.size());
+    for (size_t i = 0; i < c.block_map.size(); ++i) {
+      block_map->data[i] = c.block_map[i];
+    }
+  }
+  TfLiteDimensionMetadata meta[4] = {
+      {kTfLiteDimDense, 2, nullptr, nullptr},
+      {kTfLiteDimSparseCSR, c.input_depth / 16, segments, indices},
+      {c.block_format, c.block_dense_size, nullptr, nullptr},
+      {kTfLiteDimDense, 1, nullptr, nullptr},
+  };
+  TfLiteSparsity sparsity{traversal_order, block_map, meta,
+                          c.dim_metadata_size};
+
+  HybridSparseOutcome outcome;
+  model.SetSparsity(&sparsity);
+  outcome.allocate_status = model.AllocateTensors();
+  if (outcome.allocate_status == kTfLiteOk) {
+    if (c.corrupt_after_allocate != nullptr) {
+      c.corrupt_after_allocate(&sparsity);
+    }
+    model.SetFloatInput(
+        c.input.empty() ? std::vector<float>(c.input_depth, 1.0f) : c.input);
+    model.SetInt8Weights(c.weights.empty()
+                             ? std::vector<int8_t>(2 * c.input_depth, 2)
+                             : c.weights);
+    outcome.invoke_status = model.Invoke();
+    if (outcome.invoke_status == kTfLiteOk) outcome.output = model.GetOutput();
+  }
+  model.ResetSparsity();
+  TfLiteIntArrayFree(traversal_order);
+  TfLiteIntArrayFree(block_map);
+  TfLiteIntArrayFree(segments);
+  TfLiteIntArrayFree(indices);
+  return outcome;
+}
+
+// The malformed hybrid layouts are only visible to the kernel at Invoke time,
+// after AllocateTensors accepted the ledger structure, so every rejection test
+// below requires AllocateTensors to succeed and Invoke to fail.
+void ExpectHybridSparseRejectedAtInvoke(const HybridSparseCase& c) {
+  for (bool asymmetric_quantize_inputs : {false, true}) {
+    SCOPED_TRACE(asymmetric_quantize_inputs);
+    const HybridSparseOutcome outcome =
+        RunHybridSparse(c, asymmetric_quantize_inputs);
+    ASSERT_EQ(outcome.allocate_status, kTfLiteOk);
+    EXPECT_EQ(outcome.invoke_status, kTfLiteError);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     HybridSparseValidLayoutControlsAccepted) {
+  for (bool asymmetric_quantize_inputs : {false, true}) {
+    SCOPED_TRACE(asymmetric_quantize_inputs);
+    {
+      // One 16-wide block per row at the start of a 16-wide row. The
+      // compressed filter buffer is exactly 2 blocks.
+      HybridSparseCase c;
+      const HybridSparseOutcome outcome =
+          RunHybridSparse(c, asymmetric_quantize_inputs);
+      ASSERT_EQ(outcome.allocate_status, kTfLiteOk);
+      ASSERT_EQ(outcome.invoke_status, kTfLiteOk);
+      // Weight 2 at scale 0.5 is 1.0, input is all 1.0: 16 * 1.0 * 1.0.
+      EXPECT_THAT(outcome.output,
+                  ElementsAreArray(ArrayFloatNear({16, 16}, 0.5)));
+    }
+    {
+      // The last block of a 48-wide row is the largest legal index (2), and
+      // each row selects a different input block.
+      HybridSparseCase c;
+      c.input_depth = 48;
+      c.indices = {2, 0};
+      c.input.assign(48, 1.0f);
+      std::fill(c.input.begin() + 32, c.input.end(), 2.0f);
+      c.weights.assign(2 * 48, 0);
+      std::fill(c.weights.begin(), c.weights.begin() + 16, 2);
+      std::fill(c.weights.begin() + 16, c.weights.begin() + 32, 6);
+      const HybridSparseOutcome outcome =
+          RunHybridSparse(c, asymmetric_quantize_inputs);
+      ASSERT_EQ(outcome.allocate_status, kTfLiteOk);
+      ASSERT_EQ(outcome.invoke_status, kTfLiteOk);
+      // Row 0: weight 1.0 on input block 2 (value 2.0). Row 1: weight 3.0 on
+      // input block 0 (value 1.0).
+      EXPECT_THAT(outcome.output,
+                  ElementsAreArray(ArrayFloatNear({32, 48}, 0.5)));
+    }
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     HybridSparseBlockIndexBeyondInputDepthRejectedAtInvoke) {
+  {
+    // Scaled offset 255 * 16 is far past a 16-wide input row.
+    HybridSparseCase c;
+    c.indices = {0, 255};
+    SCOPED_TRACE("index 255, depth 16");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    // First index past the last block of a 48-wide row (blocks 0 to 2).
+    HybridSparseCase c;
+    c.input_depth = 48;
+    c.indices = {3, 0};
+    SCOPED_TRACE("index 3, depth 48");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.indices = {0, -1};
+    SCOPED_TRACE("negative index");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     HybridSparseCompressedFilterTooShortRejectedAtInvoke) {
+  {
+    // 510 blocks need 8160 compressed bytes, the filter holds 32.
+    HybridSparseCase c;
+    c.segments = {0, 255, 510};
+    c.indices.assign(510, 0);
+    SCOPED_TRACE("510 blocks");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    // 3 blocks need 48 compressed bytes, the filter holds 32.
+    HybridSparseCase c;
+    c.segments = {0, 2, 3};
+    c.indices = {0, 0, 0};
+    SCOPED_TRACE("3 blocks");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     HybridSparseNon1x16LayoutRejectedAtInvoke) {
+  {
+    HybridSparseCase c;
+    c.block_dense_size = 4;
+    SCOPED_TRACE("1x4 block");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.block_dense_size = 32;
+    SCOPED_TRACE("1x32 block");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.block_format = kTfLiteDimSparseCSR;
+    SCOPED_TRACE("sparse block dimension");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.has_block_map = false;
+    SCOPED_TRACE("missing block map");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.block_map = {};
+    SCOPED_TRACE("empty block map");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.block_map = {0};
+    SCOPED_TRACE("block map names dimension 0");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.block_map = {1, 0};
+    SCOPED_TRACE("block map of two dimensions");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.dim_metadata_size = 2;
+    SCOPED_TRACE("two dimension metadata entries");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.dim_metadata_size = 4;
+    SCOPED_TRACE("four dimension metadata entries");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    // The traversal order still has 3 entries, so only the metadata size
+    // check rejects this.
+    HybridSparseCase c;
+    c.corrupt_after_allocate = [](TfLiteSparsity* sparsity) {
+      sparsity->dim_metadata_size = 2;
+    };
+    SCOPED_TRACE("two dimension metadata entries after AllocateTensors");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     HybridSparseNonIdentityTraversalOrderRejectedAtInvoke) {
+  // The ledger is built in storage order, so only the identity order matches
+  // the weight layout the hybrid kernels read.
+  for (const std::vector<int>& order :
+       {std::vector<int>{1, 0, 2}, std::vector<int>{0, 2, 1},
+        std::vector<int>{0, 1, 7}}) {
+    HybridSparseCase c;
+    c.traversal_order = order;
+    SCOPED_TRACE(::testing::PrintToString(order));
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.corrupt_after_allocate = [](TfLiteSparsity* sparsity) {
+      sparsity->traversal_order->size = 2;
+    };
+    SCOPED_TRACE("traversal order shorter than the metadata");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+  {
+    HybridSparseCase c;
+    c.corrupt_after_allocate = [](TfLiteSparsity* sparsity) {
+      sparsity->traversal_order = nullptr;
+    };
+    SCOPED_TRACE("missing traversal order");
+    ExpectHybridSparseRejectedAtInvoke(c);
+  }
+}
+
+TEST(MalformedSparseFullyConnectedOpTest,
+     HybridSparseInputDepthNotMultipleOfBlockRejectedAtInvoke) {
+  // Depth 40 is not a multiple of 16. Block index 0 and the compressed buffer
+  // size are both in range, so only the divisibility check rejects it.
+  HybridSparseCase c;
+  c.input_depth = 40;
+  SCOPED_TRACE("depth 40");
+  ExpectHybridSparseRejectedAtInvoke(c);
+}
+
+TEST_P(SparseQuantizedFullyConnectedOpTest,
+       RejectsCompressedFilterShorterThanItsBlocks) {
+  std::vector<float> weight_data = {
+      1,  2,  3,  4,  -1, -2, -3, -4, 1,  2,  3,  4, -4, -3, -2, -1,  // u = 0
+      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0, 0,  0,  0,  0,   // u = 1
+      -1, -2, -3, -4, 4,  3,  2,  1,  -1, -2, -3, 4, 1,  2,  3,  4,   // u = 2
+  };
+  TensorData weight = {TensorType_INT8, {3, 16}, 0, 0, 1};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {16};
+  SparseQuantizedFullyConnectedOpModel m(
+      GetRegistration(),
+      /*units=*/3, /*batches=*/1,
+      /*input=*/{TensorType_INT8, {1, 16}, 0, 0, 1}, weight, weight_data,
+      /*output=*/{TensorType_INT8, {}, 0, 0, 1});
+  m.SetBias({1, 2, 3});
+  m.SetInput({1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  // Two rows hold one 16-element block each, so the compressed filter must
+  // hold 32 bytes.
+  TfLiteTensor* filter = m.weight_tensor();
+  ASSERT_EQ(filter->sparsity->dim_metadata[1].array_indices->size, 2);
+  const size_t filter_bytes = filter->bytes;
+  ASSERT_GE(filter_bytes, 32);
+  filter->bytes = 16;
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+  filter->bytes = filter_bytes;
+  EXPECT_EQ(m.Invoke(), kTfLiteOk);
+}
+
+TEST_P(SparseQuantizedFullyConnectedOpTest,
+       RejectsRowCountBelowOutputDepth1x16) {
+  // Four output units with a single 1x16 block in the first row. The 1x16
+  // kernel walks one segment for every output unit, so a consistent CSR
+  // layout that only lists the first row must be rejected.
+  std::vector<float> weight_data(4 * 16, 0.0f);
+  std::fill(weight_data.begin(), weight_data.begin() + 16, 1.0f);
+  TensorData weight = {TensorType_INT8, {4, 16}, 0, 0, 1};
+  weight.traversal_order = {0, 1, 2};
+  weight.format = {kTfLiteDimDense, kTfLiteDimSparseCSR};
+  weight.block_map = {1};
+  weight.block_size = {16};
+  SparseQuantizedFullyConnectedOpModel m(
+      GetRegistration(),
+      /*units=*/4, /*batches=*/1,
+      /*input=*/{TensorType_INT8, {1, 16}, 0, 0, 1}, weight, weight_data,
+      /*output=*/{TensorType_INT8, {}, 0, 0, 1});
+  m.SetBias({0, 0, 0, 0});
+  m.SetInput(std::vector<float>(16, 1.0f));
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(16, 0, 0, 0));
+
+  TfLiteSparsity* sparsity = m.weight_tensor()->sparsity;
+  ASSERT_NE(sparsity, nullptr);
+  ASSERT_EQ(sparsity->dim_metadata[1].array_indices->size, 1);
+  {
+    ScopedSparseRows rows(sparsity, {0, 1});
+    EXPECT_EQ(m.Invoke(), kTfLiteError);
+  }
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(16, 0, 0, 0));
 }
 
 TEST(FullyConnectedInt16FilterInt16IndexingTest, AcceptsLargeSafeShapes) {
