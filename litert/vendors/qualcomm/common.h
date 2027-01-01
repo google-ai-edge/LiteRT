@@ -158,6 +158,8 @@ inline LiteRtStatus InitQnnOptions(
   qnn_options.SetHtpDeviceId(qualcomm_options.GetHtpDeviceId());
   qnn_options.SetHtpContextInitAcceleration(
       qualcomm_options.GetHtpContextInitAcceleration());
+  qnn_options.SetHtpUseExtendedUdma(
+      qualcomm_options.GetHtpUseExtendedUdma());
   qnn_options.SetNumHvxThreads(qualcomm_options.GetNumHvxThreads());
   qnn_options.SetHtpFileReadMemoryBudgetMB(
       qualcomm_options.GetHtpFileReadMemoryBudgetMB());

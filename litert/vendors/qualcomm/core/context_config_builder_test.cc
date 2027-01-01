@@ -162,6 +162,26 @@ TEST_P(HtpInitAccelerationConfigTest, SetsEnabledFlag) {
 INSTANTIATE_TEST_SUITE_P(EnabledAndDisabled, HtpInitAccelerationConfigTest,
                          ::testing::Bool());
 
+class HtpExtendedUdmaConfigTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(HtpExtendedUdmaConfigTest, SetsEnabledFlag) {
+  ContextConfigsBuilder builder;
+  builder.Emplace<HtpExtendedUdmaConfig>(GetParam());
+  const auto configs = std::move(builder).Build();
+
+  const auto span = configs.NullTerminatedConfigs();
+  ASSERT_EQ(span.size(), 2);
+  EXPECT_EQ(span[1], nullptr);
+  EXPECT_EQ(span[0]->option, QNN_CONTEXT_CONFIG_OPTION_CUSTOM);
+  const auto* htp = AsHtpConfig(span[0]);
+  ASSERT_NE(htp, nullptr);
+  EXPECT_EQ(htp->option, QNN_HTP_CONTEXT_CONFIG_OPTION_USE_EXTENDED_UDMA);
+  EXPECT_EQ(htp->useExtendedUdma, GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(EnabledAndDisabled, HtpExtendedUdmaConfigTest,
+                         ::testing::Bool());
+
 // Many entries make the builder's vector grow and the entries move. The
 // pointers handed to QNN must still reference the final storage.
 TEST(ContextConfigBuilderTest, PointersStayValidAfterBuilderGrows) {
