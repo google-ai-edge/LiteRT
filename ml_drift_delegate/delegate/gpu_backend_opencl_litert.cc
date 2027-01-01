@@ -294,7 +294,8 @@ GpuBackendOpenClLitert::GpuBackendOpenClLitert(
       egl_display_(egl_display),
 #if LITERT_HAS_OPENGL_SUPPORT
       gl_interop_fabric_(
-          ::ml_drift::cl::IsGlSharingSupported(env->device())
+          egl_display != LITE_RT_EGL_NO_DISPLAY &&
+                  ::ml_drift::cl::IsGlSharingSupported(env->device())
               ? std::make_unique<internal::GlInteropFabricLiteRt>(
                     egl_display, env->context().context(),
                     env->queue()->queue(),
