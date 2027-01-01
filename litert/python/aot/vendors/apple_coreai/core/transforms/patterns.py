@@ -42,12 +42,16 @@
     (`GELU * gate`) blocks adjacent to `FULLY_CONNECTED` / `BATCH_MATMUL` into
     `[B, C, 1, S]` so `MPSGraph` and `ANECompiler` do not wrap multi-op `GELU`
     elementwise chains in `[B, C, 1, S] <-> [B, S, 1, C]` transposes.
-*   **P8** (unfused last-axis `RMSNorm` folding to `odml.rms_norm`): collapses
-    `x * RSQRT(MEAN(square(x), axis=-1, keep_dims=True) + eps) [* scale]`
-    (including the variance-normalization half of mean-centered `LayerNorm`
-    after `d = SUB(x, MEAN(x, axis=-1))`) into `STABLEHLO_COMPOSITE`
-    (`odml.rms_norm`) when `odml.rms_norm` is registered and not configured for
-    decomposition, avoiding `FLOAT32` variance-cone GPU fallbacks on ANE.
+*   **P8** (unfused last-axis `RMSNorm` and `LayerNorm` folding to
+    `odml.rms_norm`): collapses unfused last-axis `RMSNorm` chains
+    (`x * RSQRT(MEAN(square(x)) + eps) [* scale]` and `SUM`-based equivalents)
+    and `LayerNorm` chains (mean-centered `d * RSQRT(...)` as well as
+    `SQUARED_DIFFERENCE`-based `x * inv + (-(mean * inv))` / `x * inv - mean *
+    inv` expansions with `keep_dims=True` or singleton-axis `keep_dims=False` +
+    `RESHAPE`) into `[MEAN(axis=-1, keep_dims=True) -> SUB ->]
+    STABLEHLO_COMPOSITE` (`odml.rms_norm`) when `odml.rms_norm` is registered
+    and not configured for decomposition, avoiding `FLOAT32` variance-cone GPU
+    fallbacks on ANE.
 *   **P9** (block-reshaped sliding-window `CONCATENATION` folding): replaces
     `[PAD(axis=1)] -> RESHAPE([1, N*B, *tail] -> [N, B, *tail]) ->
     SLICE(begin=[k, 0...], size=[W, B, *tail])_{k=0..K-1} ->
@@ -1942,7 +1946,7 @@ def _try_rewrite_rms_norm(
     var_in, eps_tensor, var_in_pos = add_op.inputs[1], add_op.inputs[0], 1
   else:
     return False
-  if eps_tensor.element_type not in ir_utils.FLOAT_TYPES:
+  if eps_tensor.element_type not in _FLOAT_TABLE_TYPES:
     return False
   eps_arr = ir_utils.constant_array(eps_tensor)
   if eps_arr.size != 1:
@@ -2031,56 +2035,12 @@ def _try_rewrite_rms_norm(
   if not all(prev.index < nxt.index for prev, nxt in zip(chain, chain[1:])):
     return False
 
-  scale_mul_op: ir.Op | None = None
-  scale_tensor: ir.Tensor | None = None
-  final_out = norm_out
-  if len(norm_out.users) == 1 and not norm_out.is_subgraph_output:
-    cand_op, cand_pos = norm_out.users[0]
-    if (
-        cand_op.code == OpCode.MUL
-        and len(cand_op.inputs) == 2
-        and len(cand_op.outputs) == 1
-        and _no_fused_activation(cand_op)
-        and _is_single_internal_use(norm_out, cand_op, cand_pos)
-        and cand_op.index > norm_mul_op.index
-    ):
-      cand_scale = cand_op.inputs[1 - cand_pos]
-      cand_out = cand_op.outputs[0]
-      if (
-          _is_static(cand_scale)
-          and _is_static(cand_out)
-          and cand_scale.quantization is None
-          and cand_out.quantization is None
-          and cand_scale.element_type == x.element_type
-          and cand_out.element_type == x.element_type
-          and ir_utils.shape(cand_out) == x_shape
-      ):
-        s_shape = ir_utils.shape(cand_scale)
-        if (
-            1 <= len(s_shape) <= len(x_shape)
-            and s_shape[-1] == x_shape[-1]
-            and all(dim == 1 for dim in s_shape[:-1])
-        ):
-          scale_mul_op = cand_op
-          scale_tensor = cand_scale
-          final_out = cand_out
-
-  channels = x_shape[-1]
-  if scale_tensor is None:
-    np_dtype = dtypes.numpy_dtype(x.element_type)
-    scale_tensor = ir_utils.add_constant(
-        subgraph,
-        np.ones((channels,), dtype=np_dtype),
-        name=ir_utils.derived_name(final_out, "rms_norm_ones"),
-        element_type=x.element_type,
-    )
-  elif scale_tensor.is_constant and ir_utils.shape(scale_tensor) != (channels,):
-    scale_tensor = ir_utils.add_constant(
-        subgraph,
-        ir_utils.constant_array(scale_tensor).reshape((channels,)),
-        name=ir_utils.derived_name(scale_tensor, "rms_scale_1d"),
-        element_type=x.element_type,
-    )
+  scale_mul_op, scale_tensor, final_out = _match_optional_trailing_scale(
+      norm_out, norm_mul_op, x_shape, x.element_type
+  )
+  scale_tensor = _prepare_rms_scale(
+      subgraph, scale_tensor, final_out, x_shape[-1], x.element_type
+  )
 
   if scale_mul_op is not None:
     for dead in chain:
@@ -2093,8 +2053,157 @@ def _try_rewrite_rms_norm(
     cursor = norm_mul_op.index
     subgraph.remove_op(norm_mul_op)
 
+  _emit_rms_norm_composite(
+      model, subgraph, x, scale_tensor, final_out, eps, cursor
+  )
+  return True
+
+
+def _is_plain_float(
+    tensor: ir.Tensor,
+    element_type: ElementType | None = None,
+    shape: tuple[int, ...] | None = None,
+) -> bool:
+  """Whether `tensor` is a static, unquantized float matching dtype/shape.
+
+  Args:
+    tensor: Tensor to inspect.
+    element_type: Required float element type, or `None` to allow any supported
+      type in `_FLOAT_TABLE_TYPES`.
+    shape: Required tensor shape, or `None` to skip the shape check.
+
+  Returns:
+    `True` if `tensor` satisfies the static, unquantized, dtype, and shape
+    checks.
+  """
+  if not _is_static(tensor) or tensor.quantization is not None:
+    return False
+  if element_type is None:
+    if tensor.element_type not in _FLOAT_TABLE_TYPES:
+      return False
+  elif tensor.element_type != element_type:
+    return False
+  return shape is None or ir_utils.shape(tensor) == shape
+
+
+def _is_plain_op(
+    op: ir.Op | None, code: OpCode, num_inputs: Sequence[int]
+) -> TypeGuard[ir.Op]:
+  """Whether `op` is a one-output `code` op without fused activation."""
+  return (
+      op is not None
+      and op.code == code
+      and len(op.inputs) in num_inputs
+      and len(op.outputs) == 1
+      and _no_fused_activation(op)
+  )
+
+
+def _is_valid_norm_scale(
+    scale: ir.Tensor,
+    x_shape: tuple[int, ...],
+    element_type: ElementType,
+) -> bool:
+  """Whether `scale` is a valid last-axis `odml.rms_norm` scale tensor."""
+  if not _is_plain_float(scale, element_type):
+    return False
+  s_shape = ir_utils.shape(scale)
+  return (
+      1 <= len(s_shape) <= len(x_shape)
+      and s_shape[-1] == x_shape[-1]
+      and all(dim == 1 for dim in s_shape[:-1])
+  )
+
+
+def _match_optional_trailing_scale(
+    norm_out: ir.Tensor,
+    norm_op: ir.Op,
+    x_shape: tuple[int, ...],
+    element_type: ElementType,
+) -> tuple[ir.Op | None, ir.Tensor | None, ir.Tensor]:
+  """Matches an optional trailing `MUL(norm_out, gamma)` scale operator.
+
+  Args:
+    norm_out: Output tensor of the normalization operator.
+    norm_op: Normalization operator producing `norm_out`.
+    x_shape: Expected shape of the normalized tensor.
+    element_type: Expected floating-point element type.
+
+  Returns:
+    `(scale_mul, scale_tensor, final_out)` if a valid trailing scale `MUL`
+    consumes `norm_out`, or `(None, None, norm_out)` when no trailing scale is
+    present.
+  """
+  if len(norm_out.users) == 1 and not norm_out.is_subgraph_output:
+    cand_op, cand_pos = norm_out.users[0]
+    if (
+        _is_plain_op(cand_op, OpCode.MUL, (2,))
+        and _is_single_internal_use(norm_out, cand_op, cand_pos)
+        and cand_op.index > norm_op.index
+    ):
+      cand_scale = cand_op.inputs[1 - cand_pos]
+      cand_out = cand_op.outputs[0]
+      if _is_valid_norm_scale(
+          cand_scale, x_shape, element_type
+      ) and _is_plain_float(cand_out, element_type, x_shape):
+        return cand_op, cand_scale, cand_out
+  return None, None, norm_out
+
+
+def _prepare_rms_scale(
+    subgraph: ir.Subgraph,
+    scale_tensor: ir.Tensor | None,
+    final_out: ir.Tensor,
+    channels: int,
+    element_type: ElementType,
+) -> ir.Tensor:
+  """Returns a 1D (or valid broadcastable dynamic) scale for `odml.rms_norm`.
+
+  Args:
+    subgraph: Subgraph in which any new constant scale tensor is created.
+    scale_tensor: Matched scale tensor, or `None` to synthesize a constant ones
+      tensor of shape `(channels,)`.
+    final_out: Output tensor used to derive names for synthesized constants.
+    channels: Size of the normalized last dimension.
+    element_type: Floating-point element type of the scale tensor.
+
+  Returns:
+    Scale tensor suitable for `odml.rms_norm`.
+  """
+  if scale_tensor is None:
+    np_dtype = dtypes.numpy_dtype(element_type)
+    return ir_utils.add_constant(
+        subgraph,
+        np.ones((channels,), dtype=np_dtype),
+        name=ir_utils.derived_name(final_out, "rms_norm_ones"),
+        element_type=element_type,
+    )
+  if scale_tensor.is_constant and ir_utils.shape(scale_tensor) != (channels,):
+    return ir_utils.add_constant(
+        subgraph,
+        ir_utils.constant_array(scale_tensor).reshape((channels,)),
+        name=ir_utils.derived_name(scale_tensor, "rms_scale_1d"),
+        element_type=element_type,
+    )
+  return scale_tensor
+
+
+def _emit_rms_norm_composite(
+    model: ir.Model,
+    subgraph: ir.Subgraph,
+    x: ir.Tensor,
+    scale_tensor: ir.Tensor,
+    final_out: ir.Tensor,
+    eps: float,
+    cursor: int,
+) -> None:
+  """Appends decomposition subgraph and inserts `odml.rms_norm` at `cursor`."""
   decomp = _add_rms_norm_decomposition(
-      model, x_shape, ir_utils.shape(scale_tensor), x.element_type, eps
+      model,
+      ir_utils.shape(x),
+      ir_utils.shape(scale_tensor),
+      x.element_type,
+      eps,
   )
   subgraph.add_op(
       OpCode.STABLEHLO_COMPOSITE,
@@ -2102,6 +2211,567 @@ def _try_rewrite_rms_norm(
       [final_out],
       index=cursor,
       builtin_options=_rms_norm_options(eps, decomp.index),
+  )
+
+
+def _reduces_last_axis(
+    x_shape: tuple[int, ...],
+    mean_op: ir.Op,
+    element_type: ElementType,
+) -> bool:
+  """Whether `mean_op` reduces `x_shape` over its last axis plus singletons."""
+  if not _is_plain_op(mean_op, OpCode.MEAN, (2,)):
+    return False
+  out = mean_op.outputs[0]
+  axes_tensor = mean_op.inputs[1]
+  if (
+      not _is_plain_float(out, element_type)
+      or not axes_tensor.is_constant
+      or axes_tensor.element_type not in _INT_INDEX_TYPES
+  ):
+    return False
+  rank = len(x_shape)
+  raw_axes = [int(a) for a in ir_utils.constant_array(axes_tensor).reshape(-1)]
+  norm_axes: list[int] = []
+  for a in raw_axes:
+    norm = a if a >= 0 else a + rank
+    if norm < 0 or norm >= rank or norm in norm_axes:
+      return False
+    norm_axes.append(norm)
+  if (rank - 1) not in norm_axes:
+    return False
+  if any(x_shape[a] != 1 for a in norm_axes if a != rank - 1):
+    return False
+  keep_dims = bool(getattr(mean_op.builtin_options, "keepDims", False))
+  if keep_dims:
+    expected = (*x_shape[:-1], 1)
+  else:
+    reduced = set(norm_axes)
+    expected = tuple(dim for i, dim in enumerate(x_shape) if i not in reduced)
+  return ir_utils.shape(out) == expected
+
+
+def _is_reshape_to(
+    op: ir.Op | None,
+    target_shape: tuple[int, ...],
+    element_type: ElementType,
+) -> TypeGuard[ir.Op]:
+  """Whether `op` reshapes to `target_shape` with `element_type`."""
+  return _is_plain_op(op, OpCode.RESHAPE, (1, 2)) and _is_plain_float(
+      op.outputs[0], element_type, target_shape
+  )
+
+
+def _extract_mean_variance_chain(
+    rsqrt_op: ir.Op,
+) -> tuple[ir.Tensor, float, ir.Op, ir.Op] | None:
+  """Matches `MEAN(sq, axes) -> ADD(., eps) -> RSQRT` anchored at `rsqrt_op`.
+
+  Args:
+    rsqrt_op: Candidate `RSQRT` operator at the end of the variance chain.
+
+  Returns:
+    `(sq, eps, var_mean_op, add_op)` on match, or `None` if `rsqrt_op` is not
+    fed by a valid single-use `MEAN -> ADD(eps)` chain with a finite positive
+    scalar `eps`.
+  """
+  if not _is_plain_op(rsqrt_op, OpCode.RSQRT, (1,)):
+    return None
+  var_eps = rsqrt_op.inputs[0]
+  inv = rsqrt_op.outputs[0]
+  if (
+      not _is_plain_float(inv)
+      or inv.is_subgraph_output
+      or not _is_plain_float(var_eps, inv.element_type, ir_utils.shape(inv))
+  ):
+    return None
+  add_op = var_eps.defining_op
+  if (
+      not _is_plain_op(add_op, OpCode.ADD, (2,))
+      or not _is_single_internal_use(var_eps, rsqrt_op, 0)
+  ):
+    return None
+  if add_op.inputs[1].is_constant and not add_op.inputs[0].is_constant:
+    var, eps_tensor, var_pos = add_op.inputs[0], add_op.inputs[1], 0
+  elif add_op.inputs[0].is_constant and not add_op.inputs[1].is_constant:
+    var, eps_tensor, var_pos = add_op.inputs[1], add_op.inputs[0], 1
+  else:
+    return None
+  if eps_tensor.element_type not in _FLOAT_TABLE_TYPES:
+    return None
+  eps_arr = ir_utils.constant_array(eps_tensor)
+  if eps_arr.size != 1:
+    return None
+  eps = float(eps_arr.reshape(-1)[0])
+  if not math.isfinite(eps) or eps <= 0.0:
+    return None
+  inv_shape = ir_utils.shape(inv)
+  var_mean_op = var.defining_op
+  if (
+      not _is_plain_op(var_mean_op, OpCode.MEAN, (2,))
+      or not _is_single_internal_use(var, add_op, var_pos)
+      or not _is_plain_float(var, inv.element_type, inv_shape)
+      or not (var_mean_op.index < add_op.index < rsqrt_op.index)
+  ):
+    return None
+  sq = var_mean_op.inputs[0]
+  if not _is_plain_float(sq, inv.element_type):
+    return None
+  return sq, eps, var_mean_op, add_op
+
+
+def _follow_optional_reshape(
+    tensor: ir.Tensor,
+    target_shape: tuple[int, ...],
+    element_type: ElementType,
+) -> tuple[ir.Tensor, ir.Op | None] | None:
+  """Follows an optional single-use `RESHAPE` to `target_shape`.
+
+  Args:
+    tensor: Source tensor to inspect.
+    target_shape: Desired shape after optional reshaping.
+    element_type: Expected floating-point element type.
+
+  Returns:
+    `(tensor, None)` if `tensor` already has `target_shape`, `(reshaped, op)`
+    if a single-use `RESHAPE` produces `target_shape`, or `None` if neither
+    matches.
+  """
+  if not _is_plain_float(tensor, element_type):
+    return None
+  if ir_utils.shape(tensor) == target_shape:
+    return tensor, None
+  if len(tensor.users) != 1 or tensor.is_subgraph_output:
+    return None
+  r_op, r_pos = tensor.users[0]
+  if (
+      r_pos == 0
+      and _is_single_internal_use(tensor, r_op, 0)
+      and _is_reshape_to(r_op, target_shape, element_type)
+  ):
+    return r_op.outputs[0], r_op
+  return None
+
+
+def _is_table_float_scalar_const(tensor: ir.Tensor, value: float) -> bool:
+  """Whether `tensor` is a supported-dtype 1-element float constant `value`."""
+  return (
+      tensor.element_type in _FLOAT_TABLE_TYPES
+      and _is_scalar_float_const(tensor, value)
+  )
+
+
+def _match_negated_shift(
+    tensor: ir.Tensor,
+    element_type: ElementType,
+) -> tuple[ir.Tensor, ir.Op] | None:
+  """Matches single-use `SUB(0, t)`, `NEG(t)`, or `MUL(-1, t)`.
+
+  Args:
+    tensor: Input tensor `t` expected to be negated.
+    element_type: Expected floating-point element type.
+
+  Returns:
+    `(negated_output, neg_op)` on match, or `None` if `tensor` does not feed a
+    single-use negation op.
+  """
+  if len(tensor.users) != 1 or tensor.is_subgraph_output:
+    return None
+  neg_op, pos = tensor.users[0]
+  if (
+      not _is_single_internal_use(tensor, neg_op, pos)
+      or len(neg_op.outputs) != 1
+      or not _no_fused_activation(neg_op)
+  ):
+    return None
+  out = neg_op.outputs[0]
+  if not _is_plain_float(out, element_type, ir_utils.shape(tensor)):
+    return None
+  if neg_op.code == OpCode.NEG and len(neg_op.inputs) == 1:
+    return out, neg_op
+  if (
+      neg_op.code == OpCode.SUB
+      and len(neg_op.inputs) == 2
+      and pos == 1
+      and _is_table_float_scalar_const(neg_op.inputs[0], 0.0)
+  ):
+    return out, neg_op
+  if (
+      neg_op.code == OpCode.MUL
+      and len(neg_op.inputs) == 2
+      and _is_table_float_scalar_const(neg_op.inputs[1 - pos], -1.0)
+  ):
+    return out, neg_op
+  return None
+
+
+def _match_layer_norm_mean(
+    sq_op: ir.Op,
+) -> tuple[ir.Tensor, ir.Tensor, ir.Tensor, ir.Op, ir.Op | None] | None:
+  """Matches `SQUARED_DIFFERENCE(x, [RESHAPE(]MEAN(x, last_axis)[)])`.
+
+  Args:
+    sq_op: Candidate `SQUARED_DIFFERENCE` operator.
+
+  Returns:
+    `(x, mean_kd, mean_raw, mean_op, mean_reshape)` on match where
+    `mean_reshape` is `None` when `mean_op` already produces `mean_kd` with
+    `keep_dims=True`, or `None` if `sq_op` does not match a last-axis mean.
+  """
+  if not _is_plain_op(sq_op, OpCode.SQUARED_DIFFERENCE, (2,)):
+    return None
+  sq = sq_op.outputs[0]
+  if not _is_plain_float(sq):
+    return None
+  sq_shape = ir_utils.shape(sq)
+  if not sq_shape or any(dim <= 0 for dim in sq_shape):
+    return None
+  var_shape = (*sq_shape[:-1], 1)
+
+  for x_pos in (0, 1):
+    x = sq_op.inputs[x_pos]
+    mean_kd = sq_op.inputs[1 - x_pos]
+    if not _is_plain_float(x, sq.element_type, sq_shape) or not _is_plain_float(
+        mean_kd, sq.element_type, var_shape
+    ):
+      continue
+    def_op = mean_kd.defining_op
+    if def_op is None or def_op.index >= sq_op.index:
+      continue
+    if def_op.code == OpCode.MEAN:
+      if def_op.inputs[0] == x and _reduces_last_axis(
+          sq_shape, def_op, x.element_type
+      ):
+        return x, mean_kd, mean_kd, def_op, None
+    elif _is_reshape_to(def_op, var_shape, x.element_type):
+      mean_raw = def_op.inputs[0]
+      mean_op = mean_raw.defining_op
+      if (
+          mean_op is not None
+          and mean_op.index < def_op.index
+          and mean_op.code == OpCode.MEAN
+          and mean_op.inputs[0] == x
+          and _is_plain_float(mean_raw, x.element_type)
+          and _reduces_last_axis(sq_shape, mean_op, x.element_type)
+      ):
+        return x, mean_kd, mean_raw, mean_op, def_op
+  return None
+
+
+def _match_affine_layer_norm_tail(
+    x: ir.Tensor,
+    mean_kd: ir.Tensor,
+    mean_raw: ir.Tensor,
+    inv_raw: ir.Tensor,
+    x_shape: tuple[int, ...],
+    var_shape: tuple[int, ...],
+) -> tuple[ir.Op, ir.Tensor | None, list[ir.Op]] | None:
+  """Matches affine `x * inv -/+ mean * inv` and fused-gamma LayerNorm tails.
+
+  Args:
+    x: Input activation tensor.
+    mean_kd: Mean tensor in `var_shape` (`keep_dims=True` or reshaped).
+    mean_raw: Direct output tensor of the mean reduction.
+    inv_raw: Direct output tensor of `RSQRT`.
+    x_shape: Shape of `x`.
+    var_shape: Broadcastable reduced shape `(*x_shape[:-1], 1)`.
+
+  Returns:
+    `(combine_op, fused_scale, internal_ops)` on match where `fused_scale` is
+    `None` unless `gamma` was fused into `inv * gamma` before the fork, or
+    `None` if no supported affine tail matches.
+  """
+  element_type = x.element_type
+
+  def _match_two_branch_fork(
+      inv_fork: ir.Tensor,
+      prefix_ops: list[ir.Op],
+      fused_scale: ir.Tensor | None,
+  ) -> tuple[ir.Op, ir.Tensor | None, list[ir.Op]] | None:
+    if inv_fork.is_subgraph_output or len(inv_fork.users) != 2:
+      return None
+    fork_shape = ir_utils.shape(inv_fork)
+    expected_x_mul_shape = x_shape if fused_scale is not None else var_shape
+    u0, u1 = inv_fork.users
+    for (x_user, x_u_pos), (m_user, m_u_pos) in ((u0, u1), (u1, u0)):
+      extra_ops = list(prefix_ops)
+      if x_user.code == OpCode.MUL and (
+          fork_shape == expected_x_mul_shape
+          or (fused_scale is None and math.prod(fork_shape) == 1)
+      ):
+        x_mul, inv_x_pos = x_user, x_u_pos
+      elif (
+          fused_scale is None
+          and x_u_pos == 0
+          and _is_reshape_to(x_user, var_shape, element_type)
+          and not x_user.outputs[0].is_subgraph_output
+          and len(x_user.outputs[0].users) == 1
+      ):
+        inv_x = x_user.outputs[0]
+        x_mul, inv_x_pos = inv_x.users[0]
+        if not _is_single_internal_use(inv_x, x_mul, inv_x_pos):
+          continue
+        extra_ops.append(x_user)
+      else:
+        continue
+      if (
+          not _is_plain_op(x_mul, OpCode.MUL, (2,))
+          or x_mul.inputs[1 - inv_x_pos] != x
+      ):
+        continue
+      x_scaled = x_mul.outputs[0]
+      if (
+          not _is_plain_float(x_scaled, element_type, x_shape)
+          or x_scaled.is_subgraph_output
+          or len(x_scaled.users) != 1
+      ):
+        continue
+      combine_op, xs_pos = x_scaled.users[0]
+      if (
+          not _is_single_internal_use(x_scaled, combine_op, xs_pos)
+          or len(combine_op.inputs) != 2
+          or len(combine_op.outputs) != 1
+          or not _no_fused_activation(combine_op)
+          or not _is_plain_float(combine_op.outputs[0], element_type, x_shape)
+      ):
+        continue
+      extra_ops.append(x_mul)
+
+      if not _is_plain_op(m_user, OpCode.MUL, (2,)):
+        continue
+      mean_ref = m_user.inputs[1 - m_u_pos]
+      valid_means = []
+      if ir_utils.shape(mean_raw) == fork_shape:
+        valid_means.append(mean_raw)
+      if ir_utils.shape(mean_kd) == fork_shape or fused_scale is not None:
+        valid_means.append(mean_kd)
+      if mean_ref not in valid_means:
+        continue
+      m_scaled = m_user.outputs[0]
+      if not _is_plain_float(m_scaled, element_type):
+        continue
+      extra_ops.append(m_user)
+
+      if combine_op.code == OpCode.ADD:
+        neg_match = _match_negated_shift(m_scaled, element_type)
+        if neg_match is None:
+          continue
+        shift_src, neg_op = neg_match
+        extra_ops.append(neg_op)
+        shift_pos = 1 - xs_pos
+      elif combine_op.code == OpCode.SUB and xs_pos == 0:
+        shift_src = m_scaled
+        shift_pos = 1
+      else:
+        continue
+
+      reshaped = _follow_optional_reshape(
+          shift_src, expected_x_mul_shape, element_type
+      )
+      if reshaped is None:
+        continue
+      shift_t, shift_reshape = reshaped
+      if shift_reshape is not None:
+        extra_ops.append(shift_reshape)
+      if combine_op.inputs[shift_pos] == shift_t and _is_single_internal_use(
+          shift_t, combine_op, shift_pos
+      ):
+        return combine_op, fused_scale, extra_ops
+    return None
+
+  if len(inv_raw.users) == 2:
+    res = _match_two_branch_fork(inv_raw, [], None)
+    if res is not None:
+      return res
+
+  inv_kd_match = _follow_optional_reshape(inv_raw, var_shape, element_type)
+  if inv_kd_match is None:
+    return None
+  inv_kd, inv_kd_reshape = inv_kd_match
+  prefix = [inv_kd_reshape] if inv_kd_reshape is not None else []
+  if inv_kd_reshape is not None and len(inv_kd.users) == 2:
+    res = _match_two_branch_fork(inv_kd, prefix, None)
+    if res is not None:
+      return res
+
+  if len(inv_kd.users) == 1 and not inv_kd.is_subgraph_output:
+    s_mul, inv_pos = inv_kd.users[0]
+    if _is_single_internal_use(inv_kd, s_mul, inv_pos) and _is_plain_op(
+        s_mul, OpCode.MUL, (2,)
+    ):
+      gamma = s_mul.inputs[1 - inv_pos]
+      s_out = s_mul.outputs[0]
+      if _is_valid_norm_scale(
+          gamma, x_shape, element_type
+      ) and _is_plain_float(s_out, element_type, x_shape):
+        return _match_two_branch_fork(s_out, [*prefix, s_mul], gamma)
+
+  return None
+
+
+def _try_rewrite_expanded_layer_norm(
+    model: ir.Model,
+    subgraph: ir.Subgraph,
+    rsqrt_op: ir.Op,
+) -> bool:
+  """Folds unfused `SQUARED_DIFFERENCE`-based last-axis `LayerNorm` (`P8`)."""
+  chain = _extract_mean_variance_chain(rsqrt_op)
+  if chain is None:
+    return False
+  sq, eps, var_mean_op, add_op = chain
+  sq_op = sq.defining_op
+  if (
+      sq_op is None
+      or not _is_single_internal_use(sq, var_mean_op, 0)
+      or sq_op.index >= var_mean_op.index
+  ):
+    return False
+  mean_match = _match_layer_norm_mean(sq_op)
+  if mean_match is None:
+    return False
+  x, mean_kd, mean_raw, mean_op, mean_reshape = mean_match
+  x_shape = ir_utils.shape(x)
+  var_shape = (*x_shape[:-1], 1)
+  if not _reduces_last_axis(x_shape, var_mean_op, x.element_type):
+    return False
+
+  inv_raw = rsqrt_op.outputs[0]
+  if inv_raw.element_type != x.element_type:
+    return False
+
+  # Form 1: centered `d = SUB(x, mean_kd)` + `MUL(d, [RESHAPE(]inv_raw[)])`.
+  inv_kd_match = _follow_optional_reshape(inv_raw, var_shape, x.element_type)
+  if (
+      inv_kd_match is not None
+      and len(inv_kd_match[0].users) == 1
+      and not inv_kd_match[0].is_subgraph_output
+  ):
+    inv_kd, inv_reshape = inv_kd_match
+    norm_mul, inv_pos = inv_kd.users[0]
+    if (
+        _is_single_internal_use(inv_kd, norm_mul, inv_pos)
+        and _is_plain_op(norm_mul, OpCode.MUL, (2,))
+        and norm_mul.index > rsqrt_op.index
+    ):
+      d = norm_mul.inputs[1 - inv_pos]
+      norm_out = norm_mul.outputs[0]
+      d_op = d.defining_op
+      if (
+          _is_plain_op(d_op, OpCode.SUB, (2,))
+          and d_op.inputs[0] == x
+          and d_op.inputs[1] == mean_kd
+          and _is_plain_float(d, x.element_type, x_shape)
+          and _is_plain_float(norm_out, x.element_type, x_shape)
+      ):
+        scale_mul, scale_tensor, final_out = _match_optional_trailing_scale(
+            norm_out, norm_mul, x_shape, x.element_type
+        )
+        dead_ops = [sq_op, var_mean_op, add_op, rsqrt_op]
+        if inv_reshape is not None:
+          dead_ops.append(inv_reshape)
+        if scale_mul is not None:
+          dead_ops.append(norm_mul)
+          final_op = scale_mul
+        else:
+          final_op = norm_mul
+        if d_op.index >= final_op.index or any(
+            dead.index >= final_op.index for dead in dead_ops
+        ):
+          return False
+        scale_tensor = _prepare_rms_scale(
+            subgraph, scale_tensor, final_out, x_shape[-1], x.element_type
+        )
+        for dead in dead_ops:
+          subgraph.remove_op(dead)
+        cursor = final_op.index
+        subgraph.remove_op(final_op)
+        _emit_rms_norm_composite(
+            model, subgraph, d, scale_tensor, final_out, eps, cursor
+        )
+        return True
+
+  # Form 2: affine expansion `x * inv - mean * inv` / `x * inv + (-(m * inv))`.
+  tail = _match_affine_layer_norm_tail(
+      x, mean_kd, mean_raw, inv_raw, x_shape, var_shape
+  )
+  if tail is None:
+    return False
+  combine_op, fused_scale, tail_ops = tail
+  norm_out = combine_op.outputs[0]
+  if fused_scale is None:
+    scale_mul, scale_tensor, final_out = _match_optional_trailing_scale(
+        norm_out, combine_op, x_shape, x.element_type
+    )
+  else:
+    scale_mul, scale_tensor, final_out = None, fused_scale, norm_out
+
+  dead_ops = [sq_op, var_mean_op, add_op, rsqrt_op, *tail_ops]
+  if scale_mul is not None:
+    dead_ops.append(combine_op)
+    final_op = scale_mul
+  else:
+    final_op = combine_op
+
+  if any(dead.index >= final_op.index for dead in dead_ops):
+    return False
+  if x.defining_op is not None and x.defining_op.index >= final_op.index:
+    return False
+  if (
+      scale_tensor is not None
+      and scale_tensor.defining_op is not None
+      and scale_tensor.defining_op.index >= final_op.index
+  ):
+    return False
+
+  scale_tensor = _prepare_rms_scale(
+      subgraph, scale_tensor, final_out, x_shape[-1], x.element_type
+  )
+  for dead in dead_ops:
+    subgraph.remove_op(dead)
+
+  # Reuse `mean_kd` when already keepDims=True or when the mean chain remains
+  # live (external user, subgraph output, or aliased as `scale_tensor`).
+  mean_kd_live = (
+      bool(mean_kd.users)
+      or mean_kd.is_subgraph_output
+      or scale_tensor == mean_kd
+  )
+  mean_raw_live = (
+      bool(mean_raw.users)
+      or mean_raw.is_subgraph_output
+      or scale_tensor == mean_raw
+  )
+  reuse_mean = mean_reshape is None or mean_kd_live or mean_raw_live
+  if not reuse_mean:
+    if mean_reshape is not None:
+      subgraph.remove_op(mean_reshape)
+    subgraph.remove_op(mean_op)
+
+  cursor = final_op.index
+  subgraph.remove_op(final_op)
+
+  emit = _OpEmitter(subgraph, cursor)
+  if reuse_mean:
+    mean_t = mean_kd
+  else:
+    axis_const = ir_utils.add_constant(
+        subgraph,
+        np.array([-1], dtype=np.int32),
+        name=ir_utils.derived_name(final_out, "ln_axis"),
+    )
+    mean_t = ir_utils.add_tensor_like(
+        final_out, suffix="ln_mean", shape=var_shape, quantization=None
+    )
+    reducer = schema_fb.ReducerOptionsT()
+    reducer.keepDims = True
+    emit(OpCode.MEAN, [x, axis_const], [mean_t], reducer)
+  centered_t = ir_utils.add_tensor_like(
+      final_out, suffix="ln_centered", shape=x_shape, quantization=None
+  )
+  emit(OpCode.SUB, [x, mean_t], [centered_t], schema_fb.SubOptionsT())
+  comp_cursor = cursor + (1 if reuse_mean else 2)
+  _emit_rms_norm_composite(
+      model, subgraph, centered_t, scale_tensor, final_out, eps, comp_cursor
   )
   return True
 
@@ -2112,7 +2782,7 @@ def _fold_rms_norms(
     options: options_lib.CompilerOptions,
     registry: registry_lib.OpRegistry,
 ) -> bool:
-  """Folds unfused last-axis `RMSNorm` chains into `odml.rms_norm` (`P8`)."""
+  """Folds unfused last-axis `RMSNorm` / `LayerNorm` chains (`P8`)."""
   if (
       _RMS_NORM_REGISTRY_KEY not in registry
       or options.lowering(_RMS_NORM_REGISTRY_KEY) == "decomposition"
@@ -2120,7 +2790,9 @@ def _fold_rms_norms(
     return False
   rewritten = False
   for rsqrt_op in [op for op in subgraph.ops if op.code == OpCode.RSQRT]:
-    if _try_rewrite_rms_norm(model, subgraph, rsqrt_op):
+    if _try_rewrite_rms_norm(
+        model, subgraph, rsqrt_op
+    ) or _try_rewrite_expanded_layer_norm(model, subgraph, rsqrt_op):
       rewritten = True
   return rewritten
 
@@ -2406,19 +3078,6 @@ class _RelShift:
   r_pad: int  # Padded row length.
   pad_left: int
   begin_last: int  # `SLICE` begin on the flattened last axis.
-
-
-def _is_plain_op(
-    op: ir.Op | None, code: OpCode, num_inputs: Sequence[int]
-) -> TypeGuard[ir.Op]:
-  """Whether `op` is a one-output `code` op without fused activation."""
-  return (
-      op is not None
-      and op.code == code
-      and len(op.inputs) in num_inputs
-      and len(op.outputs) == 1
-      and _no_fused_activation(op)
-  )
 
 
 def _is_chain_link(

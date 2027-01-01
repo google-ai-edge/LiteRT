@@ -164,8 +164,8 @@ alternatives are a `LOWERING_CHOICES` entry keyed by the registry key
 Decomposition subgraphs are never compile units. The compiler collects them
 before the transforms and again after them, because a transform may add
 composites with decomposition subgraphs of their own (the pattern pass folds
-unfused RMSNorm into `odml.rms_norm`). After outlining, it removes them with
-`ir.Model.prune_unreachable_subgraphs`, but only
+unfused RMSNorm and expanded LayerNorm chains into `odml.rms_norm`). After
+outlining, it removes them with `ir.Model.prune_unreachable_subgraphs`, but only
 when every subgraph that call would remove is a decomposition subgraph (a unit
 selected by index, or a subgraph left out of the compilation, must survive);
 otherwise they are kept, dead but harmless. `SubgraphReport.subgraph_index`
