@@ -14,6 +14,7 @@
 # ==============================================================================
 
 from collections.abc import Generator
+import copy
 import pathlib
 from typing import Any
 
@@ -666,6 +667,203 @@ class ParamsGeneratorTest(parameterized.TestCase):
       elif quant_params[tensor_name].consumers is not None:
         for consumer in quant_params[tensor_name].consumers:
           self.assertNotIn(_QTransf.DUPLICATE_BUFFER, consumer.transformations)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='unreferenced_first_different_bits',
+          position='first',
+          fc1_num_bits=8,
+          fc2_num_bits=4,
+          expected_duplicated=frozenset({'BatchMatMulV3', 'BatchMatMulV31'}),
+      ),
+      dict(
+          testcase_name='unreferenced_middle_different_bits',
+          position='middle',
+          fc1_num_bits=8,
+          fc2_num_bits=4,
+          expected_duplicated=frozenset({'BatchMatMulV3', 'BatchMatMulV31'}),
+      ),
+      dict(
+          testcase_name='unreferenced_last_different_bits',
+          position='last',
+          fc1_num_bits=8,
+          fc2_num_bits=4,
+          expected_duplicated=frozenset({'BatchMatMulV3', 'BatchMatMulV31'}),
+      ),
+      dict(
+          testcase_name='unreferenced_first_same_bits',
+          position='first',
+          fc1_num_bits=8,
+          fc2_num_bits=8,
+          expected_duplicated=frozenset({'BatchMatMulV3', 'BatchMatMulV31'}),
+      ),
+      dict(
+          testcase_name='unreferenced_first_unquantized',
+          position='first',
+          fc1_num_bits=None,
+          fc2_num_bits=None,
+          expected_duplicated=frozenset(),
+      ),
+  )
+  def test_generate_params_duplicates_buffer_with_unreferenced_shared_tensor(
+      self,
+      position: str,
+      fc1_num_bits: int | None,
+      fc2_num_bits: int | None,
+      expected_duplicated: frozenset[str],
+  ):
+    model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH)
+        / 'tests/models/weight_sharing_fcs.tflite'
+    )
+    model = tfl_flatbuffer_utils.read_model(model_path)
+    # TFLiteConverter can leave dead constant tensors in a subgraph sharing a
+    # buffer with live weights in other subgraphs. Add one in memory without
+    # shifting existing tensor indices.
+    shared_weight = model.subgraphs[0].tensors[1]
+    unused_tensor = copy.deepcopy(shared_weight)
+    unused_tensor.name = b'unused_shared_weight'
+    if position == 'first':
+      unused_subgraph = copy.deepcopy(model.subgraphs[0])
+      unused_subgraph.name = b'unused_subgraph'
+      unused_subgraph.tensors = [unused_tensor]
+      unused_subgraph.inputs = []
+      unused_subgraph.outputs = []
+      unused_subgraph.operators = []
+      model.subgraphs.insert(0, unused_subgraph)
+    elif position == 'middle':
+      model.subgraphs[0].tensors.append(unused_tensor)
+    else:
+      model.subgraphs[1].tensors.append(unused_tensor)
+
+    pg = params_generator.ParamsGenerator(model)
+    recipe = []
+    if fc1_num_bits is not None:
+      recipe.append(
+          self._get_fc_recipe_entry('PartitionedCall:0', fc1_num_bits)
+      )
+    if fc2_num_bits is not None:
+      recipe.append(
+          self._get_fc_recipe_entry('PartitionedCall_1:0', fc2_num_bits)
+      )
+    self._recipe_manager.load_quantization_recipe(recipe)
+
+    quant_params = pg.generate_quantization_parameters(self._recipe_manager)
+
+    self.assertNotIn('unused_shared_weight', quant_params)
+    # Whenever a live peer quantizes the buffer in place, every live tensor must
+    # be duplicated so the unreferenced float32 tensor retains the original
+    # unquantized buffer.
+    for tensor_name, params in quant_params.items():
+      if tensor_name in expected_duplicated:
+        self.assertIsNotNone(params.consumers)
+        for consumer in params.consumers:
+          self.assertEqual(
+              consumer.transformations[0], _QTransf.DUPLICATE_BUFFER
+          )
+          self.assertNotIn(
+              _QTransf.DUPLICATE_BUFFER, consumer.transformations[1:]
+          )
+      elif params.consumers is not None:
+        for consumer in params.consumers:
+          self.assertNotIn(_QTransf.DUPLICATE_BUFFER, consumer.transformations)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='dynamic_range',
+          compute_precision=_ComputePrecision.INTEGER,
+          explicit_dequantize=False,
+      ),
+      dict(
+          testcase_name='weight_only',
+          compute_precision=_ComputePrecision.FLOAT,
+          explicit_dequantize=True,
+      ),
+  )
+  def test_generate_params_duplicates_single_quantized_tensor_with_unused_peer(
+      self,
+      compute_precision: _ComputePrecision,
+      explicit_dequantize: bool,
+  ):
+    model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH)
+        / 'tests/models/weight_sharing_fcs.tflite'
+    )
+    model = tfl_flatbuffer_utils.read_model(model_path)
+    # Keep a single live subgraph and add an unreferenced tensor sharing its
+    # weight buffer so `referenced_tensors` has length 1.
+    del model.subgraphs[1]
+    unused_tensor = copy.deepcopy(model.subgraphs[0].tensors[1])
+    unused_tensor.name = b'unused_shared_weight'
+    model.subgraphs[0].tensors.append(unused_tensor)
+
+    pg = params_generator.ParamsGenerator(model)
+    self._recipe_manager.add_quantization_config(
+        regex='PartitionedCall:0',
+        operation_name=qtyping.TFLOperationName.FULLY_CONNECTED,
+        op_config=qtyping.OpQuantizationConfig(
+            weight_tensor_config=_TensorQuantConfig(
+                num_bits=8, granularity=qtyping.QuantGranularity.CHANNELWISE
+            ),
+            compute_precision=compute_precision,
+            explicit_dequantize=explicit_dequantize,
+        ),
+    )
+
+    quant_params = pg.generate_quantization_parameters(self._recipe_manager)
+
+    self.assertNotIn('unused_shared_weight', quant_params)
+    consumers = quant_params['BatchMatMulV3'].consumers
+    self.assertIsNotNone(consumers)
+    self.assertLen(consumers, 1)
+    self.assertEqual(consumers[0].transformations[0], _QTransf.DUPLICATE_BUFFER)
+
+  def test_mark_tensors_requiring_buffer_duplication_skips_none_consumers(self):
+    model_path = str(
+        pathlib.Path(TEST_DATA_PREFIX_PATH)
+        / 'tests/models/weight_sharing_fcs.tflite'
+    )
+    model = tfl_flatbuffer_utils.read_model(model_path)
+    del model.subgraphs[1]
+    weight_tensor = model.subgraphs[0].tensors[1]
+    no_consumer_tensor = copy.deepcopy(weight_tensor)
+    no_consumer_tensor.name = b'no_consumer_shared_weight'
+    model.subgraphs[0].tensors.append(no_consumer_tensor)
+    unused_tensor = copy.deepcopy(weight_tensor)
+    unused_tensor.name = b'unused_shared_weight'
+    model.subgraphs[0].tensors.append(unused_tensor)
+
+    pg = params_generator.ParamsGenerator(model)
+    pg.model_quant_results['no_consumer_shared_weight'] = (
+        qtyping.TensorTransformationParams(
+            tensor_name='no_consumer_shared_weight',
+            consumers=None,
+        )
+    )
+    pg.model_quant_results['BatchMatMulV3'] = (
+        qtyping.TensorTransformationParams(
+            tensor_name='BatchMatMulV3',
+            consumers=[
+                qtyping.OpToTensorParams(
+                    subgraph_op_id=0,
+                    transformations=[_QTransf.QUANTIZE_TENSOR],
+                    parameters=_PARAMS_8BIT,
+                )
+            ],
+        )
+    )
+
+    pg._mark_tensors_requiring_buffer_duplication([weight_tensor.buffer])
+
+    self.assertIsNone(
+        pg.model_quant_results['no_consumer_shared_weight'].consumers
+    )
+    consumers = pg.model_quant_results['BatchMatMulV3'].consumers
+    self.assertIsNotNone(consumers)
+    self.assertEqual(
+        consumers[0].transformations,
+        [_QTransf.DUPLICATE_BUFFER, _QTransf.QUANTIZE_TENSOR],
+    )
 
   def _get_fc_recipe_entry(self, regex: str, num_bits: int):
     return {
