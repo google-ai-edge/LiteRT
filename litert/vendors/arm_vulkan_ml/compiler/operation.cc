@@ -947,6 +947,20 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
       }
       break;
     }
+    case kLiteRtOpCodeTflRsqrt: {
+      if (in.size() != 1 || input->type != DataType::int16_t ||
+          output->type != input->type || input->shape != output->shape) {
+        return reject("INT16 RSQRT requires matching symmetric tensors");
+      }
+      const float output_scale = output->scale;
+      auto lut = PopulateInt16Table<float>(
+          input->scale, 0, output_scale, 0, [output_scale](float x) {
+            return x <= 0.0f ? 32767 * output_scale : 1.0f / std::sqrt(x);
+          });
+      if (!lut) return reject("INT16 RSQRT lookup table construction failed");
+      p.table16 = std::move(*lut);
+      break;
+    }
     case kLiteRtOpCodeTflLogistic: {
       if (in.size() != 1 || input->shape != output->shape ||
           input->type != output->type)
@@ -1672,6 +1686,7 @@ ResId EmitOperation(Graph& g, const std::vector<ResId>& inputs,
     case kLiteRtOpCodeTflTanh:
     case kLiteRtOpCodeTflLogistic:
     case kLiteRtOpCodeTflHardSwish:
+    case kLiteRtOpCodeTflRsqrt:
       if (p.output_type == DataType::int16_t) {
         auto raw_val =
             g.AddTableOperator(input, Constant(g, p.table16, {513}, constants),
