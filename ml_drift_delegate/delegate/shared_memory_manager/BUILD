@@ -116,6 +116,7 @@ cc_library(
         "@ml_drift//ml_drift/common/kernels:fully_connected",
         "@ml_drift//ml_drift/common/selectors:convolution_selector",
         "@ml_drift//ml_drift/common/task:gpu_tensor",
+        "@ml_drift//ml_drift/common/task:quant_params_conversion",
         "@ml_drift//ml_drift/common/task:tensor_desc",
         "@ml_drift//ml_drift/common/task:weights_conversion",
         "@ml_drift//ml_drift/common/task:weights_layout",
