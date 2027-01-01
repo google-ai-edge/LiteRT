@@ -995,5 +995,64 @@ TEST(PadSupportTest, RejectsConstQuantizedInputEmptyZeroPoint) {
   TfLiteIntArrayFree(empty_zero_point);
 }
 
+TEST(PadSupportTest, RejectsUnquantizedIntegerPadV2ConstantValue) {
+  int32_t i32_val = 7;
+  uint8_t u8_val = 7;
+  std::vector<int32_t> paddings_data = {0, 0, 1, 1, 1, 1, 0, 0};
+  {
+    StubContextBuilder context_builder;
+    const int input = context_builder.AddTensor(kTfLiteInt32, {1, 2, 2, 1});
+    const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {4, 2});
+    const int const_val =
+        context_builder.AddScalarConstTensor(kTfLiteInt32, &i32_val);
+    const int output = context_builder.AddTensor(kTfLiteInt32, {1, 4, 4, 1});
+    context_builder.SetOp(kTfLiteBuiltinPadv2, /*version=*/2,
+                          /*params=*/nullptr,
+                          /*inputs=*/{input, paddings, const_val},
+                          /*outputs=*/{output});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_NE(context, nullptr);
+    SetConstInt32Data(context, paddings, paddings_data);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
+  {
+    StubContextBuilder context_builder;
+    const int input = context_builder.AddTensor(kTfLiteUInt8, {1, 2, 2, 1});
+    const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {4, 2});
+    const int const_val =
+        context_builder.AddScalarConstTensor(kTfLiteUInt8, &u8_val);
+    const int output = context_builder.AddTensor(kTfLiteUInt8, {1, 4, 4, 1});
+    context_builder.SetOp(kTfLiteBuiltinPadv2, /*version=*/2,
+                          /*params=*/nullptr,
+                          /*inputs=*/{input, paddings, const_val},
+                          /*outputs=*/{output});
+    TfLiteContext* context = context_builder.Build();
+    ASSERT_NE(context, nullptr);
+    SetConstInt32Data(context, paddings, paddings_data);
+    EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  }
+}
+
+TEST(PadSupportTest, RejectsPadV2SparseConstantValue) {
+  StubContextBuilder context_builder;
+  const int input = context_builder.AddTensor(kTfLiteFloat32, {1, 2, 2, 1});
+  const int paddings = context_builder.AddConstTensor(kTfLiteInt32, {4, 2});
+  float const_val = 0.0f;
+  const int const_val_tensor =
+      context_builder.AddScalarConstTensor(kTfLiteFloat32, &const_val);
+  const int output = context_builder.AddTensor(kTfLiteFloat32, {1, 4, 4, 1});
+  context_builder.SetOp(kTfLiteBuiltinPadv2, /*version=*/1,
+                        /*params=*/nullptr,
+                        /*inputs=*/{input, paddings, const_val_tensor},
+                        /*outputs=*/{output});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_NE(context, nullptr);
+  std::vector<int32_t> paddings_data = {0, 0, 1, 1, 1, 1, 0, 0};
+  SetConstInt32Data(context, paddings, paddings_data);
+  TfLiteSparsity sparsity = {};
+  context->tensors[const_val_tensor].sparsity = &sparsity;
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+  context->tensors[const_val_tensor].sparsity = nullptr;
+}
 }  // namespace
 }  // namespace litert::ml_drift::ir

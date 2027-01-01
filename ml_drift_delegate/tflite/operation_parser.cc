@@ -14,7 +14,9 @@
 
 #include "ml_drift_delegate/tflite/operation_parser.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "absl/status/status.h"  // from @com_google_absl
@@ -209,23 +211,120 @@ absl::Status CheckAllDimensions<::ml_drift::BHWC>(
   return CheckTensorShape(dimensions);
 }
 
-template <>
-absl::Status PreCheckCopyData(const TfLiteTensor& src, float* dst) {
-  if (src.data.raw_const == nullptr) {
-    return absl::InvalidArgumentError("src has no data.");
+namespace {
+
+absl::Status CheckedNumElements(const TfLiteIntArray* dims,
+                                size_t* num_elements) {
+  if (dims == nullptr) {
+    return absl::InvalidArgumentError("Tensor has no dimensions.");
   }
-  switch (src.type) {
+  if (dims->size < 0) {
+    return absl::InvalidArgumentError("Tensor has negative rank.");
+  }
+  size_t elements = 1;
+  for (int i = 0; i < dims->size; ++i) {
+    if (dims->data[i] < 0) {
+      return absl::InvalidArgumentError("Tensor has negative dimension.");
+    }
+    const size_t dim = static_cast<size_t>(dims->data[i]);
+    if (dim == 0) {
+      elements = 0;
+      continue;
+    }
+    if (elements > std::numeric_limits<size_t>::max() / dim) {
+      return absl::InvalidArgumentError("Tensor element count overflows.");
+    }
+    elements *= dim;
+  }
+  *num_elements = elements;
+  return absl::OkStatus();
+}
+
+absl::Status PreCheckAffineQuantization(const TfLiteTensor& tensor,
+                                        size_t num_elements) {
+  if (tensor.quantization.type != kTfLiteAffineQuantization) {
+    return absl::InvalidArgumentError(
+        "Tensor is missing affine quantization for float32 conversion.");
+  }
+  const auto* quant_params =
+      static_cast<const TfLiteAffineQuantization*>(tensor.quantization.params);
+  if (quant_params == nullptr || quant_params->scale == nullptr ||
+      quant_params->scale->size < 1) {
+    return absl::InvalidArgumentError(
+        "Tensor has invalid affine quantization parameters.");
+  }
+  if (quant_params->scale->size > 1) {
+    if (num_elements == 0 || quant_params->zero_point == nullptr ||
+        quant_params->zero_point->size < 1 || tensor.dims == nullptr ||
+        quant_params->quantized_dimension < 0 ||
+        quant_params->quantized_dimension >= tensor.dims->size ||
+        tensor.dims->data[quant_params->quantized_dimension] !=
+            quant_params->scale->size ||
+        (quant_params->zero_point->size != 1 &&
+         quant_params->zero_point->size != quant_params->scale->size)) {
+      return absl::InvalidArgumentError(
+          "Tensor has invalid per-channel affine quantization parameters.");
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status PreCheckFloat32SourceTensor(const TfLiteTensor& tensor) {
+  if (tensor.data.raw_const == nullptr) {
+    return absl::InvalidArgumentError("Tensor has no data.");
+  }
+  if (tensor.sparsity != nullptr) {
+    return absl::UnimplementedError("ML Drift doesn't support sparsity.");
+  }
+  size_t elements = 0;
+  ABSL_RETURN_IF_ERROR(CheckedNumElements(tensor.dims, &elements));
+  switch (tensor.type) {
     case kTfLiteFloat32:
+      if (tensor.bytes % sizeof(float) != 0 ||
+          tensor.bytes / sizeof(float) != elements) {
+        return absl::InvalidArgumentError(
+            "Float32 tensor has invalid byte size.");
+      }
+      return absl::OkStatus();
     case kTfLiteFloat16:
-    case kTfLiteInt4:
+      if (tensor.bytes / sizeof(uint16_t) < elements) {
+        return absl::InvalidArgumentError(
+            "Float16 tensor has insufficient byte size.");
+      }
+      return absl::OkStatus();
+    case kTfLiteInt4: {
+      const size_t packed_bytes = elements / 2 + elements % 2;
+      if (tensor.bytes < packed_bytes ||
+          tensor.bytes > std::numeric_limits<size_t>::max() / 2) {
+        return absl::InvalidArgumentError(
+            "Int4 tensor has insufficient byte size.");
+      }
+      return PreCheckAffineQuantization(tensor, elements);
+    }
     case kTfLiteInt8:
     case kTfLiteUInt8:
+      if (tensor.bytes < elements) {
+        return absl::InvalidArgumentError(
+            "8-bit integer tensor has insufficient byte size.");
+      }
+      return PreCheckAffineQuantization(tensor, elements);
     case kTfLiteInt32:
-      return absl::OkStatus();
+      if (tensor.bytes / sizeof(int32_t) < elements) {
+        return absl::InvalidArgumentError(
+            "Int32 tensor has insufficient byte size.");
+      }
+      return PreCheckAffineQuantization(tensor, elements);
     default:
       return absl::InvalidArgumentError(
           "Unsupported data type for float32 tensor");
   }
+}
+
+template <>
+absl::Status PreCheckCopyData(const TfLiteTensor& src, float* dst) {
+  return PreCheckFloat32SourceTensor(src);
 }
 
 absl::Status PreCheckAxisFromIndex(const TfLiteTensor& tflite_tensor,

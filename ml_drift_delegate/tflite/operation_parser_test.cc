@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <list>
 
 #include "testing/base/public/gmock.h"
@@ -300,6 +301,175 @@ TEST(OperationParserTest, PreCheckCopyDataFloatSrc) {
     float dst;
     EXPECT_OK(PreCheckCopyData(src, &dst));
   }
+}
+
+TEST(OperationParserTest, PreCheckCopyDataFloatRequiresAffineQuantization) {
+  float dst = 0.0f;
+
+  int32_t i32_val = 7;
+  SimpleConstTensor i32_src(kTfLiteInt32, {1}, absl::MakeSpan(&i32_val, 1));
+  EXPECT_THAT(PreCheckCopyData(i32_src, &dst), Not(IsOk()));
+
+  uint8_t u8_val = 7;
+  SimpleConstTensor u8_src(kTfLiteUInt8, {1}, absl::MakeSpan(&u8_val, 1));
+  EXPECT_THAT(PreCheckCopyData(u8_src, &dst), Not(IsOk()));
+
+  int8_t i8_val = -7;
+  SimpleConstTensor i8_src(kTfLiteInt8, {1}, absl::MakeSpan(&i8_val, 1));
+  EXPECT_THAT(PreCheckCopyData(i8_src, &dst), Not(IsOk()));
+
+  // Affine quantization with null params or missing scale is rejected.
+  u8_src.quantization.type = kTfLiteAffineQuantization;
+  u8_src.quantization.params = nullptr;
+  EXPECT_THAT(PreCheckCopyData(u8_src, &dst), Not(IsOk()));
+
+  TfLiteAffineQuantization quant_params{};
+  u8_src.quantization.params = &quant_params;
+  EXPECT_THAT(PreCheckCopyData(u8_src, &dst), Not(IsOk()));
+
+  // Per-tensor affine quantization does not read quant_params->zero_point in
+  // DequantizeConstantTensor(), so symmetric tensors omitting it are valid.
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.25f;
+  EXPECT_OK(PreCheckCopyData(u8_src, &dst));
+
+  quant_params.zero_point = TfLiteIntArrayCreate(1);
+  quant_params.zero_point->data[0] = 0;
+  EXPECT_OK(PreCheckCopyData(u8_src, &dst));
+
+  i32_src.quantization = {kTfLiteAffineQuantization, &quant_params};
+  EXPECT_OK(PreCheckCopyData(i32_src, &dst));
+
+  // Per-channel quantization requires non-empty zero_point, valid
+  // quantized_dimension, and matching dim size.
+  int8_t pc_data[2] = {1, 2};
+  SimpleConstTensor pc_src(kTfLiteInt8, {1, 2}, absl::MakeSpan(pc_data, 2));
+  TfLiteFloatArrayFree(quant_params.scale);
+  quant_params.scale = TfLiteFloatArrayCreate(2);
+  quant_params.scale->data[0] = 0.5f;
+  quant_params.scale->data[1] = 0.25f;
+  quant_params.quantized_dimension = 1;  // dims[1] == 2
+  pc_src.quantization = {kTfLiteAffineQuantization, &quant_params};
+
+  TfLiteIntArray* saved_zp = quant_params.zero_point;
+  quant_params.zero_point = nullptr;
+  EXPECT_THAT(PreCheckCopyData(pc_src, &dst), Not(IsOk()));
+  quant_params.zero_point = saved_zp;
+
+  quant_params.quantized_dimension = 0;  // dims[0] == 1 != 2
+  EXPECT_THAT(PreCheckCopyData(pc_src, &dst), Not(IsOk()));
+
+  quant_params.quantized_dimension = 1;  // dims[1] == 2
+  TfLiteIntArray* mismatched_zp = TfLiteIntArrayCreate(3);
+  mismatched_zp->data[0] = 0;
+  mismatched_zp->data[1] = 0;
+  mismatched_zp->data[2] = 0;
+  quant_params.zero_point = mismatched_zp;
+  EXPECT_THAT(PreCheckCopyData(pc_src, &dst), Not(IsOk()));
+  TfLiteIntArrayFree(mismatched_zp);
+  quant_params.zero_point = saved_zp;
+
+  quant_params.quantized_dimension = 1;  // dims[1] == 2
+  EXPECT_OK(PreCheckCopyData(pc_src, &dst));
+
+  TfLiteFloatArrayFree(quant_params.scale);
+  TfLiteIntArrayFree(quant_params.zero_point);
+  u8_src.quantization = {kTfLiteNoQuantization, nullptr};
+  i32_src.quantization = {kTfLiteNoQuantization, nullptr};
+  pc_src.quantization = {kTfLiteNoQuantization, nullptr};
+}
+
+TEST(OperationParserTest, PreCheckFloat32SourceTensorEdgeCases) {
+  float dst = 0.0f;
+  float f32_data[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  TfLiteTensor tensor = {};
+  tensor.type = kTfLiteFloat32;
+  tensor.data.f = f32_data;
+  tensor.bytes = sizeof(f32_data);
+
+  // Null dims and negative rank are rejected.
+  tensor.dims = nullptr;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+
+  TfLiteIntArray neg_rank = {-1};
+  tensor.dims = &neg_rank;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+
+  // Even count of negative dims ({-2, -2}, naive product == 4) is rejected.
+  TfLiteIntArrayWrapper neg_dims = {-2, -2};
+  tensor.dims = neg_dims.ptr;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+
+  // Zero dim followed by negative dim ({0, -1}) is rejected.
+  TfLiteIntArrayWrapper zero_neg_dims = {0, -1};
+  tensor.dims = zero_neg_dims.ptr;
+  tensor.bytes = 0;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+
+  // Element count overflow is rejected.
+  TfLiteIntArrayWrapper overflow_dims = {std::numeric_limits<int>::max(),
+                                         std::numeric_limits<int>::max(),
+                                         std::numeric_limits<int>::max()};
+  tensor.dims = overflow_dims.ptr;
+  tensor.bytes = sizeof(f32_data);
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+
+  // Float32 byte-size mismatch (too small or too large) and sparsity rejected.
+  TfLiteIntArrayWrapper dims_4 = {4};
+  tensor.dims = dims_4.ptr;
+  EXPECT_OK(PreCheckCopyData(tensor, &dst));
+  tensor.bytes = sizeof(float) * 2;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+  tensor.bytes = sizeof(float) * 8;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+  tensor.bytes = sizeof(f32_data);
+
+  TfLiteSparsity sparsity = {};
+  tensor.sparsity = &sparsity;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+  tensor.sparsity = nullptr;
+
+  // Packed INT4 requires ceil(elements / 2) bytes.
+  int8_t i4_data[2] = {0, 0};
+  TfLiteIntArrayWrapper odd_dims = {3};
+  TfLiteAffineQuantization quant_params = {};
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.5f;
+  tensor.type = kTfLiteInt4;
+  tensor.data.int8 = i4_data;
+  tensor.dims = odd_dims.ptr;
+  tensor.quantization = {kTfLiteAffineQuantization, &quant_params};
+  tensor.bytes = 1;  // Too small for 3 int4 elements.
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+  tensor.bytes = 2;
+  EXPECT_OK(PreCheckCopyData(tensor, &dst));
+
+  // Zero-element per-channel quantized tensor ({0, 2}) is rejected because
+  // PerChannelDequantize unconditionally indexes element 0.
+  int8_t i8_dummy = 0;
+  TfLiteIntArrayWrapper empty_pc_dims = {0, 2};
+  TfLiteFloatArrayFree(quant_params.scale);
+  quant_params.scale = TfLiteFloatArrayCreate(2);
+  quant_params.scale->data[0] = 0.5f;
+  quant_params.scale->data[1] = 0.25f;
+  quant_params.zero_point = TfLiteIntArrayCreate(2);
+  quant_params.zero_point->data[0] = 0;
+  quant_params.zero_point->data[1] = 0;
+  quant_params.quantized_dimension = 1;
+  tensor.type = kTfLiteInt8;
+  tensor.data.int8 = &i8_dummy;
+  tensor.dims = empty_pc_dims.ptr;
+  tensor.bytes = 0;
+  EXPECT_THAT(PreCheckCopyData(tensor, &dst), Not(IsOk()));
+
+  // Zero-element per-tensor quantized tensor remains valid.
+  TfLiteFloatArrayFree(quant_params.scale);
+  quant_params.scale = TfLiteFloatArrayCreate(1);
+  quant_params.scale->data[0] = 0.5f;
+  EXPECT_OK(PreCheckCopyData(tensor, &dst));
+
+  TfLiteFloatArrayFree(quant_params.scale);
+  TfLiteIntArrayFree(quant_params.zero_point);
 }
 
 TEST(OperationParserTest, PreCheckTensorToTensorWrongShape) {
