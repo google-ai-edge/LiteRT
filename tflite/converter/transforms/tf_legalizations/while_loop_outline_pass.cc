@@ -30,6 +30,7 @@ limitations under the License.
 #include "mlir/IR/Region.h"  // from @llvm-project
 #include "mlir/IR/SymbolTable.h"  // from @llvm-project
 #include "mlir/IR/TypeUtilities.h"  // from @llvm-project
+#include "mlir/Interfaces/SideEffectInterfaces.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "mlir/Transforms/RegionUtils.h"  // from @llvm-project
 #include "tflite/converter/ir/tfl_ops.h"
@@ -187,24 +188,33 @@ void WhileOutlinePass::OutlineWhile(WhileOp while_op) {
 
   llvm::SmallVector<Region*, 2> regions{&while_op.getCond(),
                                         &while_op.getBody()};
+  llvm::SetVector<Operation*> sunk_constants;
   for (const auto& it : llvm::enumerate(regions)) {
     llvm::SetVector<Value> region_extern_values;
     getUsedValuesDefinedAbove(*it.value(), region_extern_values);
 
     // Sink down constants (including quantized constant) into the functions.
     for (auto extern_value : region_extern_values) {
+      Operation* def_op = extern_value.getDefiningOp();
       if (!matchPattern(extern_value, m_Constant()) &&
-          !llvm::dyn_cast_or_null<TFL::QConstOp>(
-              extern_value.getDefiningOp())) {
+          !llvm::dyn_cast_or_null<TFL::QConstOp>(def_op)) {
         extern_values.insert(extern_value);
         continue;
       }
       // Add constant at start of region.
       auto const_builder =
           OpBuilder(&it.value()->front(), it.value()->front().begin());
-      auto const_value = const_builder.clone(*extern_value.getDefiningOp());
+      auto const_value = const_builder.clone(*def_op);
       replaceAllUsesInRegionWith(extern_value, const_value->getResult(0),
                                  *it.value());
+      sunk_constants.insert(def_op);
+    }
+  }
+  // Erase original constants that became dead after cloning into the loop
+  // regions, since WhileOutlinePass runs after the final canonicalizer pass.
+  for (Operation* op : sunk_constants) {
+    if (isOpTriviallyDead(op)) {
+      op->erase();
     }
   }
 
@@ -268,8 +278,15 @@ std::string WhileOutlinePass::GetName(Operation* op, StringRef suffix) {
 }
 
 void WhileOutlinePass::runOnOperation() {
+  // Collect while ops before outlining because OutlineWhile may erase dead
+  // constants that appear after a while op (e.g., in graph regions or
+  // unreachable blocks), which would invalidate walk()'s early-inc iterator.
+  SmallVector<mlir::TFL::WhileOp> while_ops;
   getOperation().walk(
-      [&](mlir::TFL::WhileOp while_op) { OutlineWhile(while_op); });
+      [&](mlir::TFL::WhileOp while_op) { while_ops.push_back(while_op); });
+  for (mlir::TFL::WhileOp while_op : while_ops) {
+    OutlineWhile(while_op);
+  }
 }
 
 }  // namespace TFL
