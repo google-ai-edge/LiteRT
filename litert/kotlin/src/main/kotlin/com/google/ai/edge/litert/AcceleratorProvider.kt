@@ -154,6 +154,9 @@ constructor(
   private val context: Context,
   private val npuCompatibilityChecker: NpuCompatibilityChecker = NpuCompatibilityChecker.Default,
 ) : NpuAcceleratorProvider {
+  internal val providerContext: Context
+    get() = context
+
   override fun isDeviceSupported(): Boolean {
     return npuCompatibilityChecker.isDeviceSupported()
   }

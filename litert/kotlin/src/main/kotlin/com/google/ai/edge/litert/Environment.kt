@@ -110,6 +110,7 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
       return createWithOptions(
         options = options,
         compilerCacheDir = if (enableCompilerCache) context.cacheDir?.absolutePath else null,
+        context = context,
       )
     }
 
@@ -150,6 +151,7 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
         options = options,
         npuAcceleratorProvider = npuAcceleratorProvider,
         compilerCacheDir = if (enableCompilerCache) context.cacheDir?.absolutePath else null,
+        context = context,
       )
     }
 
@@ -185,7 +187,13 @@ class Environment private constructor(handle: Long) : JniHandle(handle) {
       options: Map<Option, String>,
       npuAcceleratorProvider: NpuAcceleratorProvider? = null,
       compilerCacheDir: String? = null,
+      context: Context? = null,
     ): Environment {
+      // Lazily activate Android 17+ isolated ODC on Google Tensor devices (works in both primary
+      // and secondary :ml processes when `context` or `BuiltinNpuAcceleratorProvider` is supplied;
+      // context-less creates fall back to IsolatedOdcProvider's cached main-process context).
+      IsolatedOdcInitializer.tryInitialize(context, npuAcceleratorProvider)
+
       val effectiveOptions =
         if (
           npuAcceleratorProvider != null &&
