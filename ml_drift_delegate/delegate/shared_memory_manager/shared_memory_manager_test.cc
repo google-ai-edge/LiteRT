@@ -24,11 +24,12 @@
 #include <string>
 #include <vector>
 
-#include "testing/base/public/gmock.h"
-#include "testing/base/public/gunit.h"
+#include <gmock/gmock.h>  // copybara:comment_replace(gmock) #include "testing/base/public/gmock.h"
+#include <gtest/gtest.h>  // copybara:comment_replace(gunit) #include "testing/base/public/gunit.h"
 #include "fp16.h"  // from @FP16
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
 #include "absl/status/status.h"  // from @com_google_absl
+#include "absl/status/status_matchers.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "ml_drift/common/data_type.h"  // from @ml_drift
@@ -145,6 +146,75 @@ std::vector<uint8_t> CopyTensorData(const GpuSpatialTensor& tensor) {
   const TensorDescriptor desc = tensor.GetDescriptor();
   const absl::Span<const uint8_t> data = desc.GetData();
   return std::vector<uint8_t>(data.begin(), data.end());
+}
+
+TEST(SharedMemoryManagerHostTest, BlockwiseInt4ParamShapesMatchSharedTensors) {
+  constexpr int kChannels = 9;
+  constexpr int kBlockSize = 32;
+  for (int blocks : {1, 2}) {
+    for (bool has_zero_point : {false, true}) {
+      const int width = kBlockSize * blocks;
+      std::vector<uint8_t> weights(kChannels * width / 2, 0x12);
+      std::vector<float> scales(kChannels * blocks, 0.5f);
+      int32_t zero_point = 1;
+      IntArrayGuard w_dims{kChannels, width};
+      IntArrayGuard s_dims{kChannels, blocks};
+      IntArrayGuard zp_dims{1};
+      TfLiteBlockwiseQuantization quant = {
+          .scale = 1,
+          .zero_point = has_zero_point ? 2 : -1,
+          .blocksize = kBlockSize};
+      TfLiteTensor tensors[] = {
+          MakeConstTensor(kTfLiteInt4, w_dims.array, weights.data(),
+                          weights.size()),
+          MakeConstTensor(kTfLiteFloat32, s_dims.array, scales.data(),
+                          scales.size() * sizeof(float)),
+          MakeConstTensor(kTfLiteInt32, zp_dims.array, &zero_point,
+                          sizeof(zero_point)),
+      };
+      tensors[0].quantization = {kTfLiteBlockwiseQuantization, &quant};
+      TfLiteContext context = {};
+      context.tensors = tensors;
+      context.tensors_size = 3;
+      ValueIdToSharedTensorMap weights_map, params_map;
+      auto create_fn = [](TensorDescriptor& td, size_t,
+                          ::litert::ml_drift::ReleaseDataCallback,
+                          std::unique_ptr<GpuSpatialTensor>& out) {
+        out = std::make_unique<FakeGpuSpatialTensor>(td);
+        return absl::OkStatus();
+      };
+      const GpuInfo gpu_info = MakeDefaultGpuInfo();
+      const CreateGpuModelInfo create_info = MakeCreateInfo();
+      ::litert::ml_drift::SharedTfliteTensor shared_info;
+      shared_info.tflite_tensor_id = 0;
+      shared_info.global_id = 42;
+
+      // Exercise both initial registration and reuse by another signature.
+      for (int signature = 0; signature < 2; ++signature) {
+        auto g = BuildBatchedFcGraph(OHWI(kChannels, 1, 1, width),
+                                     OperationType::kFullyConnectedInt4);
+        g.weights->tensor.type = DataType::kInt4;
+        SharedMemoryManager manager(
+            gpu_info, create_info,
+            std::make_unique<GraphFloat32Adapter>(g.graph), create_fn, &context,
+            weights_map, params_map,
+            /*has_prepacked_tflite_tensors=*/false,
+            /*serialization_cache=*/nullptr,
+            /*madvise_original_tensors=*/false);
+        absl::flat_hash_map<ValueId, SharedMemoryManager::GlobalId> ext;
+        ASSERT_OK(manager.RegisterExternalConstantTensors(g.weights->id,
+                                                          shared_info, ext));
+        const auto inputs = g.graph.FindInputs(g.fc_node->id);
+        ASSERT_THAT(inputs, SizeIs(has_zero_point ? 4 : 3));
+        for (int i = 2; i < inputs.size(); ++i) {
+          auto param = manager.GetExternalConstantTensor(ext.at(inputs[i]->id));
+          ASSERT_OK(param);
+          EXPECT_EQ(inputs[i]->tensor.shape,
+                    (*param)->GetDescriptor().GetBHWCShape());
+        }
+      }
+    }
+  }
 }
 
 TEST(SharedMemoryManagerHostTest,

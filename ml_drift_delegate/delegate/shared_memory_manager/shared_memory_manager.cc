@@ -81,6 +81,14 @@ namespace {
 using ::litert::ml_drift::ReleaseDataCallback;
 using ::litert::ml_drift::UnownedDataTensorDescriptor;
 
+BHWC BlockwiseScaleShape(int num_channels, int num_blocks) {
+  // A single block is uploaded as a linear tensor by
+  // ScaleOrZeroPointToTensorDesc.
+  return num_blocks == 1
+             ? BHWC(1, 1, 1, num_channels)
+             : BHWC(1, 1, DivideRoundUp(num_channels, 4), 4 * num_blocks);
+}
+
 void UnpackInt4IntoInt8(const int8_t* src, const size_t src_size,
                         ml_drift::Tensor<OHWI, DataType::kInt8>* dst) {
   constexpr int uint4_bits = 4;
@@ -1073,8 +1081,7 @@ absl::Status SharedMemoryManager::CreateBlockwiseQuantizationParams(
     zero_point_data = zero_points.data();
   }
 
-  const BHWC bhwc_scale_shape =
-      BHWC(1, 1, DivideRoundUp(num_channels, 4), 4 * num_blocks);
+  const BHWC bhwc_scale_shape = BlockwiseScaleShape(num_channels, num_blocks);
   shared_tensor->scale_global_tensor_id = ++next_const_tensor_id_;
   const uint32_t scale_global_id =
       shared_tensor->scale_global_tensor_id.value();
@@ -1715,8 +1722,7 @@ absl::StatusOr<ValueId> SharedMemoryManager::AddScaleNodeWithData(
   }
 
   const OHWI shape = OHWI(num_channels, 1, 1, num_blocks);
-  const BHWC bhwc_shape =
-      BHWC(1, 1, DivideRoundUp(num_channels, 4), 4 * num_blocks);
+  const BHWC bhwc_shape = BlockwiseScaleShape(num_channels, num_blocks);
   ABSL_ASSIGN_OR_RETURN(
       ValueId local_value_id,
       AddInputNode(global_tensor_id, bhwc_shape, consumer_op_id, data_type));
@@ -1934,9 +1940,9 @@ absl::Status SharedMemoryManager::RetrieveTensorWithScaleAndZeroPoint(
       TfLiteBlockwiseQuantization* quant_params =
           static_cast<TfLiteBlockwiseQuantization*>(
               tflite_tensor.quantization.params);
-      BHWC bhwc_shape =
-          BHWC(1, 1, DivideRoundUp(tflite_tensor.dims->data[0], 4),
-               4 * tflite_tensor.dims->data[1] / quant_params->blocksize);
+      const BHWC bhwc_shape = BlockwiseScaleShape(
+          tflite_tensor.dims->data[0],
+          tflite_tensor.dims->data[1] / quant_params->blocksize);
 
       ABSL_ASSIGN_OR_RETURN(
           ValueId scale_value_id,
