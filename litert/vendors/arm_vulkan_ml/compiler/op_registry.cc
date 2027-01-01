@@ -224,7 +224,10 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
     add({OP(Div)},
         {{f32, f32, R::kPortable, "Static broadcasting; NONE/RELU/RELU6"},
          {i32, i32, R::kTyped,
-          "Static broadcasting; INT32 integer division; NONE activation"}});
+          "Static broadcasting; INT32 integer division; NONE activation"},
+         {i16, i16, R::kGeneral,
+          "Static broadcasting; symmetric INT16 quantization; "
+          "PRO-INT + EXT-INT16"}});
     add({OP(Pow)}, {{f32, f32, R::kPortable, "Static broadcasting"}});
     add({OP(Sin), OP(Cos), OP(Neg), OP(Square), OP(Sqrt), OP(Rsqrt), OP(Exp),
          OP(Log), OP(Floor), OP(Ceil)},

@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/numeric/bits.h"  // from @com_google_absl
+#include "fixedpoint/fixedpoint.h"
 #include "tosa-for-spirv-codegen/tosa/Graph.hpp"  // from @tosa_for_spirv_codegen
 #include "tosa-for-spirv-codegen/tosa/OperatorEnum.hpp"  // from @tosa_for_spirv_codegen
 #include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
@@ -656,8 +658,9 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
   const bool scalar_sub_lhs =
       input && input->shape.empty() &&
       input->type == DataType::int8_t&& p.code == kLiteRtOpCodeTflSub;
-  if (!input || !output || (input->shape.empty() && !scalar_sub_lhs) ||
-      output->shape.empty())
+  const bool div = p.code == kLiteRtOpCodeTflDiv;
+  if (!input || !output || (input->shape.empty() && !scalar_sub_lhs && !div) ||
+      (output->shape.empty() && !div))
     return reject(
         "Requires static dense FP32 or per-tensor affine INT8/INT16 data "
         "tensors");
@@ -1128,6 +1131,7 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
       }
       break;
     }
+    case kLiteRtOpCodeTflDiv:
     case kLiteRtOpCodeTflSquaredDifference:
     case kLiteRtOpCodeTflSub:
     case kLiteRtOpCodeTflAdd: {
@@ -1152,6 +1156,29 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
         return reject("Binary arithmetic output shape mismatch");
       p.inputs.push_back(*rhs);
       p.runtime_inputs.push_back(1);
+      if (div) {
+        if (rank > 4) return reject("INT16 DIV requires rank at most four");
+        const double scale = input->scale / (rhs->scale * output->scale);
+        if (scale < std::numeric_limits<float>::min() ||
+            scale > std::numeric_limits<float>::max() / 32768.0)
+          return reject("INT16 DIV scale is outside the supported range");
+        if (auto weights = in[1].WeightsData<int16_t>();
+            weights &&
+            std::find(weights->begin(), weights->end(), 0) != weights->end())
+          return reject("INT16 DIV has a zero constant divisor");
+        uint32_t fused;
+        if (LiteRtGetDivFusedActivationOption(op.Get(), &fused) !=
+            kLiteRtStatusOk)
+          return reject("Missing DIV activation");
+        const auto activation = ActivationCode(fused);
+        const auto range =
+            activation ? ActivationRangeInt16(*activation, output->scale, 0)
+                       : std::nullopt;
+        if (!range) return reject("Unsupported INT16 DIV activation");
+        p.activation = *range;
+        if (p.output.shape.empty()) p.output.shape = {1};
+        break;
+      }
       const double twice_max = 2 * std::max(input->scale, rhs->scale);
       if (p.code == kLiteRtOpCodeTflSquaredDifference) {
         // Widen the centered inputs for precision while keeping the square
@@ -1379,7 +1406,7 @@ std::optional<OperationPlan> AnalyzeOperation(const Op& op, std::string& reason,
   std::optional<OperationPlan> plan =
       AnalyzeOperationImpl(op, reason, softmax_lut, int16_norm_mode);
   if (plan) {
-    plan->requires_float_fallback =
+    plan->requires_float_fallback |=
         OpUsesFloatTypes(op) || NormRequiresProFp(*plan);
   }
   return plan;
@@ -1625,6 +1652,124 @@ ResId EmitOperation(Graph& g, const std::vector<ResId>& inputs,
   if (q.floating || p.output.floating)
     return EmitFloatOperation(g, inputs, p, constants);
   switch (p.code) {
+    case kLiteRtOpCodeTflDiv: {
+      const auto rank = p.output.shape.size();
+      const auto wide = TosaTensor(DataType::int32_t, p.output.shape);
+      auto scalar = [&](int32_t value) {
+        return BroadcastScalar(g, value, rank, constants);
+      };
+      auto a_shape = p.inputs[0].shape;
+      auto b_shape = p.inputs[1].shape;
+      a_shape.insert(a_shape.begin(), rank - a_shape.size(), 1);
+      b_shape.insert(b_shape.begin(), rank - b_shape.size(), 1);
+      const TosaTensor a_type(DataType::int32_t, a_shape);
+      const TosaTensor b_type(DataType::int32_t, b_shape);
+      auto a = g.AddCastOperator(
+          Reshape(g, inputs[0], DataType::int16_t, a_shape), a_type);
+      auto b = g.AddCastOperator(
+          Reshape(g, inputs[1], DataType::int16_t, b_shape), b_type);
+      const auto zero = scalar(0);
+      const auto one = scalar(1);
+      const auto bits = scalar(31);
+      const auto shift31 = g.AddTensorConstant(Attribute(int8_t{31}));
+
+      // Normalize the divisor sign before counting the numerator's sign bits.
+      auto b_sign =
+          g.AddArithmeticRightShiftOperator(b, bits, Attribute(false), b_type);
+      a = g.AddSubOperator(g.AddBitwiseXorOperator(a, b_sign, wide), b_sign,
+                           wide);
+      b = g.AddAbsOperator(b, b_type);
+      auto a_sign =
+          g.AddArithmeticRightShiftOperator(a, bits, Attribute(false), wide);
+      auto headroom = g.AddSubOperator(
+          g.AddClzOperator(g.AddBitwiseXorOperator(a, a_sign, wide), wide), one,
+          wide);
+      auto normalized = g.AddLogicalLeftShiftOperator(a, headroom, wide);
+
+      // Match the CPU reference's normalized reciprocal. Entry zero preserves
+      // the existing accelerator behavior for runtime zero divisors.
+      static const std::vector<uint8_t> kReciprocals = [] {
+        using Q31 = gemmlowp::FixedPoint<int32_t, 0>;
+        std::vector<uint8_t> table(32769 * sizeof(int32_t));
+        for (uint32_t divisor = 1; divisor <= 32768; ++divisor) {
+          const uint32_t fraction =
+              (divisor << absl::countl_zero(divisor)) - (uint32_t{1} << 31);
+          const int32_t value =
+              gemmlowp::one_over_one_plus_x_for_x_in_0_1(Q31::FromRaw(fraction))
+                  .raw();
+          std::memcpy(table.data() + divisor * sizeof(value), &value,
+                      sizeof(value));
+        }
+        return table;
+      }();
+      const uint32_t count = std::accumulate(b_shape.begin(), b_shape.end(),
+                                             uint32_t{1}, std::multiplies<>());
+      const auto table =
+          AddGraphConstant(g, TosaTensor(DataType::int32_t, {1, 32769, 1}),
+                           kReciprocals, constants);
+      auto index = Reshape(g, b, DataType::int32_t, {1, count});
+      auto recip = Reshape(
+          g,
+          g.AddGatherOperator(table, index,
+                              TosaTensor(DataType::int32_t, {1, count, 1})),
+          DataType::int32_t, b_shape);
+
+      const double scale = q.scale / (p.inputs[1].scale * p.output.scale);
+      int exponent;
+      // Match LiteRT DIV's double-rounding CPU multiplier.
+      int64_t multiplier =
+          std::llround(std::frexp(scale, &exponent) * (1LL << 31));
+      if (multiplier == (1LL << 31)) {
+        multiplier >>= 1;
+        ++exponent;
+      }
+      if (exponent < -31) {
+        multiplier = 0;
+        exponent = 0;
+      }
+      auto quotient = g.AddMulOperator(normalized, recip, shift31, wide);
+      auto scaled =
+          g.AddMulOperator(quotient, scalar(multiplier), shift31, wide);
+      auto divisor_shift = g.AddSubOperator(
+          scalar(31 - exponent), g.AddClzOperator(b, b_type), b_type);
+      auto right_shift = g.AddAddOperator(headroom, divisor_shift, wide);
+      // A negative right shift is already outside the INT16 output range.
+      auto shift =
+          g.AddMaximumOperator(right_shift, zero, Attribute(uint32_t{1}), wide);
+      // INT16 divisors have at most 15 integer bits above one. A normalized
+      // INT16 numerator has at most 31 sign bits before shifting.
+      if (exponent < 15)
+        shift = g.AddMinimumOperator(shift, bits, Attribute(uint32_t{1}), wide);
+      // TOSA's rounding shift rounds ties up. Bias negative lanes by one code
+      // to match the CPU's away-from-zero ties when the shift is nonzero.
+      auto sign = g.AddArithmeticRightShiftOperator(scaled, bits,
+                                                    Attribute(false), wide);
+      auto biased = g.AddAddOperator(scaled, sign, wide);
+      auto rounded = g.AddArithmeticRightShiftOperator(biased, shift,
+                                                       Attribute(true), wide);
+      const TosaTensor bool_type(DataType::bool_t, p.output.shape);
+      rounded = g.AddSelectOperator(g.AddEqualOperator(shift, zero, bool_type),
+                                    scaled, rounded, wide);
+      if (exponent < 15)
+        rounded = g.AddSelectOperator(
+            g.AddGreaterOperator(right_shift, bits, bool_type), zero, rounded,
+            wide);
+      const auto unit_multiplier =
+          BroadcastScalar(g, int16_t{16384}, 1, constants);
+      const auto unit_shift = BroadcastScalar(g, int8_t{14}, 1, constants);
+      auto result = g.AddRescaleOperator(
+          rounded, unit_multiplier, unit_shift,
+          g.AddTensorConstant(Attribute(int32_t{0})),
+          g.AddTensorConstant(Attribute(int16_t{0})), Attribute(false),
+          Attribute(int32_t{1}), Attribute(false), Attribute(false),
+          Attribute(false), out);
+      if (p.activation.minimum == INT16_MIN &&
+          p.activation.maximum == INT16_MAX)
+        return result;
+      return g.AddClampOperator(result, Attribute(p.activation.minimum),
+                                Attribute(p.activation.maximum),
+                                Attribute(int32_t{1}), out);
+    }
     case kLiteRtOpCodeTflReshape:
       return Reshape(g, input, p.output_type, p.output.shape);
     case kLiteRtOpCodeTflSlice:

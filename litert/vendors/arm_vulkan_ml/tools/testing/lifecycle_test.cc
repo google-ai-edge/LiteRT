@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +34,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "litert/cc/litert_api_types.h"
+#include "litert/cc/litert_buffer_ref.h"
 #include "litert/cc/litert_common.h"
 #include "litert/cc/litert_compiled_model.h"
 #include "litert/cc/litert_environment.h"
@@ -36,7 +42,10 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/litert_options.h"
+#include "litert/cc/litert_tensor_buffer.h"
+#include "litert/cc/litert_tensor_buffer_types.h"
 #include "litert/cc/options/litert_arm_vulkan_ml_options.h"
+#include "litert/cc/options/litert_cpu_options.h"
 #include "tflite/schema/schema_generated.h"
 
 namespace litert::arm_vulkan_ml {
@@ -233,6 +242,114 @@ TEST(LifecycleTest, QuantizedSoftmaxExecutesThroughTheJitCompiler) {
       EXPECT_LE(std::abs(static_cast<int>((*actual)[i]) - expected), 1);
     }
   }
+}
+
+TEST(LifecycleTest, Int16DivBroadcastMatchesCpuReference) {
+  if (!std::getenv("LITERT_ARM_VULKAN_ML_RUN_INTEGRATION_TESTS")) {
+    GTEST_SKIP()
+        << "Set LITERT_ARM_VULKAN_ML_RUN_INTEGRATION_TESTS to enable this test";
+  }
+  const char* compiler = std::getenv("ARM_TEST_COMPILER");
+  const char* dispatch = std::getenv("ARM_TEST_DISPATCH");
+  ASSERT_NE(compiler, nullptr);
+  ASSERT_NE(dispatch, nullptr);
+  std::vector<EnvironmentOptions::Option> environment_options{
+      {EnvironmentOptions::Tag::kCompilerPluginLibraryDir,
+       std::filesystem::absolute(compiler).parent_path().string()},
+      {EnvironmentOptions::Tag::kDispatchLibraryDir,
+       std::filesystem::absolute(dispatch).parent_path().string()}};
+  auto environment =
+      Environment::Create(EnvironmentOptions(environment_options));
+  ASSERT_TRUE(environment) << environment.Error().Message();
+
+  tflite::ModelT object;
+  object.version = 3;
+  object.buffers.push_back(std::make_unique<tflite::BufferT>());
+  auto graph = std::make_unique<tflite::SubGraphT>();
+  for (int i = 0; i < 3; ++i) {
+    auto tensor = std::make_unique<tflite::TensorT>();
+    tensor->name = "tensor_" + std::to_string(i);
+    tensor->shape = i == 1 ? std::vector<int32_t>{1, 1, 8}
+                           : std::vector<int32_t>{1, 2, 1, 8};
+    tensor->type = tflite::TensorType_INT16;
+    tensor->quantization = std::make_unique<tflite::QuantizationParametersT>();
+    constexpr float kScales[] = {0.109375f, 0.5f, 0.25f};
+    tensor->quantization->scale = {kScales[i]};
+    tensor->quantization->zero_point = {0};
+    graph->tensors.push_back(std::move(tensor));
+  }
+  auto opcode = std::make_unique<tflite::OperatorCodeT>();
+  opcode->builtin_code = tflite::BuiltinOperator_DIV;
+  object.operator_codes.push_back(std::move(opcode));
+  auto op = std::make_unique<tflite::OperatorT>();
+  op->inputs = {0, 1};
+  op->outputs = {2};
+  op->builtin_options.Set(tflite::DivOptionsT{});
+  graph->operators.push_back(std::move(op));
+  graph->inputs = {0, 1};
+  graph->outputs = {2};
+  object.subgraphs.push_back(std::move(graph));
+  flatbuffers::FlatBufferBuilder builder;
+  tflite::FinishModelBuffer(builder, tflite::Model::Pack(builder, &object));
+  const BufferRef<uint8_t> model_bytes(builder.GetBufferPointer(),
+                                       builder.GetSize());
+
+  const std::vector<int16_t> lhs{260, -5, 7,  -7,  28,  -31, 0,  67,
+                                 -9,  9,  15, -15, -61, 77,  19, -83};
+  const std::vector<int16_t> rhs{1, 4, -4, -4, 3, -7, 5, 9};
+  auto run = [&](HwAccelerators accelerator) -> Expected<std::vector<int16_t>> {
+    LITERT_ASSIGN_OR_RETURN(auto options, Options::Create());
+    LITERT_RETURN_IF_ERROR(options.SetHardwareAccelerators(accelerator));
+    if (accelerator == HwAccelerators::kNpu) {
+      LITERT_ASSIGN_OR_RETURN(auto& arm,
+                              options.GetOptions<ArmVulkanMLOptions>());
+      LITERT_RETURN_IF_ERROR(arm.SetEnableJustInTime(true));
+      LITERT_RETURN_IF_ERROR(arm.SetFloatFallback(false));
+    } else {
+      LITERT_ASSIGN_OR_RETURN(auto& cpu, options.GetOptions<CpuOptions>());
+      LITERT_RETURN_IF_ERROR(cpu.SetKernelMode(kLiteRtCpuKernelModeReference));
+    }
+    LITERT_ASSIGN_OR_RETURN(
+        auto model, CompiledModel::Create(*environment, model_bytes, options));
+    if (accelerator == HwAccelerators::kNpu) {
+      LITERT_ASSIGN_OR_RETURN(bool accelerated, model.IsFullyAccelerated());
+      EXPECT_TRUE(accelerated);
+    }
+    auto create_buffer = [&](bool is_input,
+                             size_t index) -> Expected<TensorBuffer> {
+      constexpr size_t kSignature = 0;
+      LITERT_ASSIGN_OR_RETURN(
+          auto type, is_input ? model.GetInputTensorType(kSignature, index)
+                              : model.GetOutputTensorType(kSignature, index));
+      LITERT_ASSIGN_OR_RETURN(auto requirements,
+                              is_input
+                                  ? model.GetInputBufferRequirements(index)
+                                  : model.GetOutputBufferRequirements(index));
+      LITERT_ASSIGN_OR_RETURN(auto size, requirements.BufferSize());
+      return TensorBuffer::CreateManaged(
+          *environment, TensorBufferType::kHostMemory, type, size);
+    };
+    std::vector<TensorBuffer> inputs, outputs;
+    for (size_t i = 0; i < 2; ++i) {
+      LITERT_ASSIGN_OR_RETURN(auto buffer, create_buffer(true, i));
+      inputs.push_back(std::move(buffer));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto output, create_buffer(false, 0));
+    outputs.push_back(std::move(output));
+    LITERT_RETURN_IF_ERROR(inputs[0].Write<int16_t>(absl::MakeConstSpan(lhs)));
+    LITERT_RETURN_IF_ERROR(inputs[1].Write<int16_t>(absl::MakeConstSpan(rhs)));
+    LITERT_RETURN_IF_ERROR(model.Run(inputs, outputs));
+    std::vector<int16_t> result(lhs.size());
+    LITERT_RETURN_IF_ERROR(outputs[0].Read<int16_t>(absl::MakeSpan(result)));
+    return result;
+  };
+  auto expected = run(HwAccelerators::kCpu);
+  ASSERT_TRUE(expected) << expected.Error().Message();
+  auto actual = run(HwAccelerators::kNpu);
+  ASSERT_TRUE(actual) << actual.Error().Message();
+  // The CPU fixed-point kernel returns 227 for 260 * 0.875 / 1.
+  EXPECT_EQ(expected->front(), 227);
+  EXPECT_EQ(*actual, *expected);
 }
 
 TEST(LifecycleTest, ScalarAndComplexBufferLayoutsReachTheDispatchApi) {

@@ -130,7 +130,9 @@ cc_library(
         "//litert/cc:litert_model_types",
         "//litert/cc/internal:litert_extended_model",
         "//litert/core/model",
+        "@com_google_absl//absl/numeric:bits",
         "@flatbuffers",
+        "@gemmlowp//:fixedpoint",
         "@tosa_for_spirv_codegen",
     ],
 )
