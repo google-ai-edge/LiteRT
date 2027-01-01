@@ -71,14 +71,16 @@ void LiteRtDestroyLogger(LiteRtLogger logger);
 // A sink logger will store the logs instead of outputting them. This allows the
 // C++ public API to silence logs generated at the C boundary and control
 // when/if to output them.
+//
+// Logging to a sink logger and reading or clearing its logs are thread safe.
 LiteRtStatus LiteRtCreateSinkLogger(LiteRtLogger* logger);
 
 // Returns the number of log calls that were done to the sink logger.
 LiteRtStatus LiteRtGetSinkLoggerSize(LiteRtLogger logger, size_t* size);
 
 // Returns the idx_th log in the sink logger.
-// The returned string pointer is owned by the sink logger. It becomes invalid
-// when the LiteRtLogger is destroyed.
+// The returned string pointer is a copy of the log that belongs to the calling
+// thread. It becomes invalid when the same thread calls this function again.
 LiteRtStatus LiteRtGetSinkLoggerMessage(LiteRtLogger logger, size_t idx,
                                         const char** message);
 

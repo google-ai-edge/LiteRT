@@ -14,8 +14,12 @@
 
 #include "litert/c/internal/litert_logging.h"
 
+#include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <memory>
+#include <thread>  // NOLINT(build/c++11): the library is used from any thread.
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -155,6 +159,63 @@ TEST_F(LiteRtSinkLoggerTest, NullStringFormatDoesNotCrash) {
   const char* message = nullptr;
   LITERT_EXPECT_OK(LiteRtGetSinkLoggerMessage(sink_logger_, 1, &message));
   EXPECT_THAT(message, HasSubstr("Vendor: (null)"));
+}
+
+// Run with --config=tsan or --config=asan to see the data races that this
+// guards against.
+TEST_F(LiteRtSinkLoggerTest, ConcurrentLogReadAndClearAreSafe) {
+  constexpr int kNumThreads = 4;
+  constexpr int kNumIterations = 2000;
+  std::atomic<size_t> num_chars = 0;
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back([this, t, &num_chars] {
+      for (int i = 0; i < kNumIterations; ++i) {
+        LiteRtLoggerLog(sink_logger_, LITERT_INFO,
+                        "A message that is too long to be stored inline: %d %d",
+                        t, i);
+        size_t size = 0;
+        LiteRtGetSinkLoggerSize(sink_logger_, &size);
+        const char* message = nullptr;
+        if (size > 0 && LiteRtGetSinkLoggerMessage(sink_logger_, size - 1,
+                                                   &message) ==
+                            kLiteRtStatusOk) {
+          num_chars += strlen(message);
+        }
+        if (i % 8 == t) {
+          LiteRtClearSinkLogger(sink_logger_);
+        }
+      }
+    });
+  }
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+  EXPECT_THAT(num_chars.load(), Ge(1));
+}
+
+TEST(LiteRtLoggerTest, ConcurrentDefaultLoggerSwitchAndLogAreSafe) {
+  constexpr int kNumIterations = 2000;
+  LiteRtLogger original_logger = LiteRtGetDefaultLogger();
+  std::thread switching_thread([] {
+    for (int i = 0; i < kNumIterations; ++i) {
+      LiteRtUseSinkLogger();
+      LiteRtClearSinkLogger(LiteRtGetDefaultLogger());
+      LiteRtUseStandardLogger();
+    }
+  });
+  std::thread logging_thread([] {
+    for (int i = 0; i < kNumIterations; ++i) {
+      // The standard logger drops debug logs. The sink logger stores them.
+      LiteRtLoggerLog(LiteRtGetDefaultLogger(), LITERT_DEBUG, "Message %d", i);
+    }
+  });
+  switching_thread.join();
+  logging_thread.join();
+  LiteRtUseSinkLogger();
+  LITERT_EXPECT_OK(LiteRtClearSinkLogger(LiteRtGetDefaultLogger()));
+  LITERT_EXPECT_OK(LiteRtSetDefaultLogger(original_logger));
 }
 
 }  // namespace
