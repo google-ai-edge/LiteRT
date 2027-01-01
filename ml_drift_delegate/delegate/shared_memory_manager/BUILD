@@ -125,6 +125,7 @@ cc_library(
 cc_test(
     name = "shared_memory_manager_test",
     srcs = ["shared_memory_manager_test.cc"],
+    local_defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS"],
     deps = [
         ":gf32_graph_adapter",
         ":shared_memory_manager",
@@ -135,6 +136,7 @@ cc_test(
         "@FP16",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
