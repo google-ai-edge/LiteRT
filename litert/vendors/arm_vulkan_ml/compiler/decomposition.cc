@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/vendors/arm_vulkan_ml/compiler/decomposition.h"
 
@@ -1512,6 +1516,12 @@ ResId EmitSpatialOrIndexingDecomposition(tfsc::tosa::Graph& g,
         Attribute(static_cast<int32_t>(rank - 1)), output);
   }
   if (code == kLiteRtOpCodeTflGatherNd) {
+    // A full ordered gather changes only the tensor shape.
+    if (p.indices.size() == p.intermediate_shape[1] &&
+        std::adjacent_find(p.indices.begin(), p.indices.end(),
+                           std::greater_equal<>()) == p.indices.end()) {
+      return reshape(inputs[0], type, shape);
+    }
     auto source = reshape(inputs[0], type, p.intermediate_shape);
     const Shape selected{1, static_cast<uint32_t>(p.indices.size()),
                          p.intermediate_shape[2]};

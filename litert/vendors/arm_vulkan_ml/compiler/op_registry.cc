@@ -441,6 +441,9 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
         {{i8, i8, R::kDecomposed,
           "Constant in-range INT32 indices; preserved quantization; bounded "
           "materialization"},
+         {i16, i16, R::kDecomposed,
+          "Constant in-range INT32 indices; preserved quantization; bounded "
+          "materialization"},
          {f32, f32, R::kDecomposed,
           "Constant in-range INT32 indices; bounded materialization"},
          {i32, i32, R::kDecomposed,
