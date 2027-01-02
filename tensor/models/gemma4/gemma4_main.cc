@@ -128,7 +128,8 @@ absl::Status RunMobileTasks(const std::string& path) {
         "--mobile_tasks requires unmodified GGUF weights, standard memory "
         "mode and no benchmark output");
   }
-  if (flags.benchmark || flags.raw || !flags.sampling.IsPureGreedy() ||
+  if (flags.benchmark || flags.raw || !flags.token_ids.empty() ||
+      !flags.sampling.IsPureGreedy() ||
       flags.prefill_tokens != 0 || flags.warmup || !flags.synthetic.empty() ||
       flags.model_dir.empty() || flags.gguf_path.empty() ||
       !flags.performance_report.empty() || !flags.weight_cache_path.empty() ||

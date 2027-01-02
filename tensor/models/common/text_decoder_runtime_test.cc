@@ -78,6 +78,7 @@ limitations under the License.
 #endif
 
 ABSL_DECLARE_FLAG(bool, benchmark);
+ABSL_DECLARE_FLAG(bool, benchmark_natural_prompt);
 ABSL_DECLARE_FLAG(bool, benchmark_pair_sample);
 ABSL_DECLARE_FLAG(bool, benchmark_pair_worker);
 ABSL_DECLARE_FLAG(int, benchmark_runs);
@@ -86,6 +87,7 @@ ABSL_DECLARE_FLAG(int, max_new_tokens);
 ABSL_DECLARE_FLAG(std::string, performance_report);
 ABSL_DECLARE_FLAG(std::string, prompt);
 ABSL_DECLARE_FLAG(std::string, synthetic);
+ABSL_DECLARE_FLAG(std::vector<std::string>, token_ids);
 ABSL_DECLARE_FLAG(bool, warmup);
 
 namespace litert::tensor::models::common::runtime_internal {
@@ -1279,6 +1281,60 @@ TEST(PerformanceReportTest, HostRowIoIsOptInAndExcludesWarmup) {
   EXPECT_THAT(json, HasSubstr(R"("rows":10)"));
   EXPECT_THAT(json, HasSubstr(R"("per_layer":{"calls":0)"));
   EXPECT_THAT(json, Not(HasSubstr("token")));
+}
+
+absl::StatusOr<std::string> RunTokenIdsCli(
+    const std::vector<std::string>& token_ids, bool benchmark = false) {
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_synthetic, "tiny");
+  absl::SetFlag(&FLAGS_token_ids, token_ids);
+  absl::SetFlag(&FLAGS_benchmark, benchmark);
+  absl::SetFlag(&FLAGS_benchmark_natural_prompt, benchmark);
+  absl::SetFlag(&FLAGS_max_new_tokens, 1);
+  FakeDeferredControl ctrl;
+  std::ostringstream fake_out;
+  std::streambuf* orig_out = std::cout.rdbuf(fake_out.rdbuf());
+  absl::Cleanup restore_out = [&] { std::cout.rdbuf(orig_out); };
+  LRT_TENSOR_RETURN_IF_ERROR(RunTextDecoderCli<TextDecoderRuntime<
+                                 FakePipelinedTraits>>(
+      [&ctrl](const TextDecoderCliFlags&)
+          -> absl::StatusOr<
+              std::unique_ptr<RuntimeBackend<FakePipelinedConfig>>> {
+        return std::make_unique<FakeDeferredBackend>(&ctrl);
+      },
+      [](absl::string_view) { return FakePipelinedConfig{}; }));
+  return fake_out.str();
+}
+
+TEST(TextDecoderCliTest, TokenIdsReplaceThePromptAndPrintNoText) {
+  ASSERT_OK_AND_ASSIGN(const std::string output, RunTokenIdsCli({"3", "1"}));
+  EXPECT_THAT(output, HasSubstr("Token ids: 3 1\n"));
+  EXPECT_THAT(output, HasSubstr("Generated (1 tokens): "));
+  EXPECT_THAT(output, Not(HasSubstr("---")));
+}
+
+TEST(TextDecoderCliTest, BenchmarkRunsTokenIdsAndPrintsNoText) {
+  ASSERT_OK_AND_ASSIGN(const std::string output,
+                       RunTokenIdsCli({"3", "1"}, /*benchmark=*/true));
+  // The built-in prompt would have 64 tokens.
+  EXPECT_THAT(output, HasSubstr(R"("prefill_tokens":2,)"));
+  EXPECT_THAT(output, HasSubstr("Generated ("));
+  EXPECT_THAT(output, Not(HasSubstr("[GENERATED TEXT]")));
+}
+
+TEST(TextDecoderCliTest, RejectsInvalidTokenIds) {
+  for (const char* bad : {"x", "-1", "", "1000000"}) {
+    EXPECT_EQ(RunTokenIdsCli({"1", bad}).status().code(),
+              absl::StatusCode::kInvalidArgument)
+        << bad;
+  }
+}
+
+TEST(TextDecoderCliTest, LoadsATokenizerOnlyWithoutTokenIds) {
+  TextDecoderCliFlags flags;
+  EXPECT_TRUE(flags.ToRuntimeOptions().load_tokenizer);
+  flags.token_ids = {1};
+  EXPECT_FALSE(flags.ToRuntimeOptions().load_tokenizer);
 }
 
 TEST(PerformanceReportTest, PairWorkerValidatesFlagsAndRunsStdioLoop) {
