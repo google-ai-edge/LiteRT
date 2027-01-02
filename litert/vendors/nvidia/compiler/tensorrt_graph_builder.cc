@@ -63,7 +63,9 @@
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/concat_last_axis_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
+#include "litert/vendors/nvidia/compiler/diffusion_conv_weights.h"
 #include "litert/vendors/nvidia/compiler/diffusion_lowering.h"
+#include "litert/vendors/nvidia/compiler/diffusion_tensor_ops.h"
 #include "litert/vendors/nvidia/compiler/element_scatter.h"
 #include "litert/vendors/nvidia/compiler/factorized_mlp_form.h"
 #include "litert/vendors/nvidia/compiler/float_fused_attention.h"
@@ -6189,6 +6191,11 @@ Expected<bool> IsGatherSupported(const Op& op) {
          data.Weights().Bytes().size() <= kMaxGatherTableBytes;
 }
 
+// Whether the builder can read the filter of CONV_2D `op`, and its bias when
+// it has one, as the weights of a convolution layer (diffusion_conv_weights.h,
+// ClassifyConvFilter and IsConvBiasReadable).
+bool AreConv2dWeightsReadable(const Op& op);
+
 Expected<bool> IsConv2dSupported(const Op& op) {
   if (op.Inputs().size() < 2 || op.Inputs().size() > 3 ||
       op.Outputs().size() != 1) {
@@ -6198,7 +6205,7 @@ Expected<bool> IsConv2dSupported(const Op& op) {
                           IsStaticFloatTensor(op.Inputs()[0]));
   LITERT_ASSIGN_OR_RETURN(bool output_supported,
                           IsStaticFloatTensor(op.Outputs()[0]));
-  if (!input_supported || !output_supported || !op.Inputs()[1].HasWeights()) {
+  if (!input_supported || !output_supported || !AreConv2dWeightsReadable(op)) {
     return false;
   }
   if (op.Inputs().size() == 3 && !op.Inputs()[2].HasWeights()) {
@@ -21855,33 +21862,16 @@ class TensorRtGraphBuilder {
     const int out_channels = filter_dims[0];
     const int kernel_h = filter_dims[1];
     const int kernel_w = filter_dims[2];
-    LITERT_ASSIGN_OR_RETURN(auto kernel_weights,
-                            MakeConv2dWeightsOihw(op.Inputs()[1]));
+    LITERT_ASSIGN_OR_RETURN(auto kernel_weights, MakeConv2dKernelWeights(op));
     nvinfer1::Weights bias_weights{};
     if (op.Inputs().size() == 3) {
       LITERT_ASSIGN_OR_RETURN(bias_weights, MakeWeights(op.Inputs()[2]));
     }
-    if (UseDiffusionFp16Conv(std::getenv(kPartitionPolicyEnv),
-                             CurrentDiffusionActivations(),
-                             std::getenv(kDiffusionFp16ConvEnv)) &&
-        kernel_weights.type == nvinfer1::DataType::kFLOAT &&
-        (bias_weights.values == nullptr ||
-         bias_weights.type == nvinfer1::DataType::kFLOAT)) {
-      const auto to_fp16 = [&](nvinfer1::Weights* weights) {
-        if (weights->values == nullptr || weights->count <= 0) {
-          return;
-        }
-        const size_t count = static_cast<size_t>(weights->count);
-        owned_weights_.emplace_back(count * sizeof(uint16_t));
-        auto& storage = owned_weights_.back();
-        ConvertFloat32ToFp16Bits(static_cast<const float*>(weights->values),
-                                 count,
-                                 reinterpret_cast<uint16_t*>(storage.data()));
-        weights->type = nvinfer1::DataType::kHALF;
-        weights->values = storage.data();
-      };
-      to_fp16(&kernel_weights);
-      to_fp16(&bias_weights);
+    if (DiffusionPolicyRequested()) {
+      // One type for the kernel and the bias, whatever each is stored in:
+      // FLOAT16 where convolutions compute in it (UseDiffusionFp16Conv), else
+      // FLOAT32.
+      UnifyDiffusionConvWeightTypes(&kernel_weights, &bias_weights);
     }
 
     // TensorRT wants the input of a convolution in the type of its filter.
@@ -31561,7 +31551,20 @@ class TensorRtGraphBuilder {
         }
         return LowerEmbeddingLookup(op);
       case kLiteRtOpCodeTflDepthwiseConv2d:
+        if (IsDiffusionDepthwiseConv2d(op)) {
+          return LowerDiffusionDepthwiseConv2d(op);
+        }
         return LowerDepthwiseConv2d(op);
+      case kLiteRtOpCodeTflTransposeConv:
+        return LowerDiffusionTransposeConv(op);
+      case kLiteRtOpCodeTflFloor:
+      case kLiteRtOpCodeTflCeil:
+      case kLiteRtOpCodeTflLeakyRelu:
+      case kLiteRtOpCodeTflPad:
+      case kLiteRtOpCodeTflStridedSlice:
+      case kLiteRtOpCodeTflReverseV2:
+      case kLiteRtOpCodeTflAveragePool2d:
+        return LowerDiffusionTensorOp(op);
       case kLiteRtOpCodeTflSum:
         return LowerSum(op);
       case kLiteRtOpCodeTflMean:
@@ -31881,6 +31884,12 @@ class TensorRtGraphBuilder {
   // megakernel's lowering, as members of this builder.
 #include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.inc"
 
+  // The tensor ops and the convolutions of the diffusion partition policy
+  // (diffusion_tensor_ops.h, diffusion_conv_weights.h), as members of this
+  // builder.
+#include "litert/vendors/nvidia/compiler/diffusion_conv_lowering.inc"
+#include "litert/vendors/nvidia/compiler/diffusion_tensor_ops_lowering.inc"
+
   // The lowerings of the odml.rotated_linear composite and of the forms of
   // the "moe" custom op of moe_ext_op.h, as members of this builder.
 #include "litert/vendors/nvidia/compiler/blockwise_int8_fc_lowering.inc"
@@ -31897,6 +31906,10 @@ class TensorRtGraphBuilder {
 
 bool IsFactorizedMlpProduct(const Op& op) {
   return TensorRtGraphBuilder::IsFactorizedMlpProductOp(op);
+}
+
+bool AreConv2dWeightsReadable(const Op& op) {
+  return TensorRtGraphBuilder::HasConv2dWeightSources(op);
 }
 
 }  // namespace
@@ -32045,6 +32058,22 @@ bool IsTensorRtOpSupported(const Op& op) {
       break;
     case kLiteRtOpCodeTflDepthwiseConv2d:
       result = IsDepthwiseConv2dSupported(op);
+      if (result.HasValue() && !result.Value()) {
+        result = TensorRtGraphBuilder::IsDiffusionDepthwiseConv2d(op);
+      }
+      break;
+    case kLiteRtOpCodeTflTransposeConv:
+      result =
+          TensorRtGraphBuilder::DiffusionTransposeConvPlanOf(op).has_value();
+      break;
+    case kLiteRtOpCodeTflFloor:
+    case kLiteRtOpCodeTflCeil:
+    case kLiteRtOpCodeTflLeakyRelu:
+    case kLiteRtOpCodeTflPad:
+    case kLiteRtOpCodeTflStridedSlice:
+    case kLiteRtOpCodeTflReverseV2:
+    case kLiteRtOpCodeTflAveragePool2d:
+      result = TensorRtGraphBuilder::IsDiffusionTensorOpSupported(op);
       break;
     case kLiteRtOpCodeTflSum:
       result = IsSumSupported(op);

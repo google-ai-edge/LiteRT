@@ -2398,6 +2398,8 @@ cc_library(
     tags = ["manual"],
     textual_hdrs = [
         "blockwise_int8_fc_lowering.inc",
+        "diffusion_conv_lowering.inc",
+        "diffusion_tensor_ops_lowering.inc",
         "float_prefill_attention_lowering.inc",
         "hc_inject_norm_lowering.inc",
         "lut_moe_plugin_lowering.inc",
@@ -2417,7 +2419,9 @@ cc_library(
         ":cache_update_plugin",
         ":concat_last_axis_plugin",
         ":decode_attention_plugin",
+        ":diffusion_conv_weights",
         ":diffusion_lowering",
+        ":diffusion_tensor_ops",
         ":dsa_plugin",
         ":element_scatter",
         ":factorized_mlp_form",
