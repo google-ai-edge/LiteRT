@@ -2630,10 +2630,12 @@ absl::StatusOr<std::string> SynthesizeSentencePieceModelFromGguf(
   trainer_spec->set_vocab_size(static_cast<int32_t>(n_tokens));
   trainer_spec->set_byte_fallback(byte_fallback);
   trainer_spec->set_unk_id(unk_id);
-  trainer_spec->set_unk_piece(piece_views[unk_id]);
+  // Protobuf before 22 has no `string_view` setters; the CMake build uses 3.21.
+  const std::string unk_piece(piece_views[unk_id]);
+  trainer_spec->set_unk_piece(unk_piece);
   // Emit the literal `<unk>` token on decode to match Hugging Face's
   // `TokenIdsToText({unk_id}, skip_special_tokens=false)`.
-  trainer_spec->set_unk_surface(piece_views[unk_id]);
+  trainer_spec->set_unk_surface(unk_piece);
 
   auto set_special_meta = [&](const char* key, auto set_id, auto set_piece) {
     if (const auto id = GetKvInt(header_view, key);

@@ -34,17 +34,21 @@ limitations under the License.
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "tensor/examples/utils/initialization.h"
-#include "tensor/models/common/ml_drift_runtime_backend.h"
 #include "tensor/models/common/text_decoder_cli.h"
-#include "tensor/models/common/transformer_ops_ml_drift.h"  // IWYU pragma: keep
 #include "tensor/models/common/weight_hooks.h"
 #include "tensor/models/common/xnnpack_runtime_backend.h"
-#include "tensor/models/common/ynnpack_runtime_backend.h"
 #include "tensor/models/gemma4/gemma4_config.h"
 #include "tensor/models/gemma4/gemma4_forward_pass.h"
 #include "tensor/models/gemma4/gemma4_runtime.h"
 #include "tensor/models/gemma4/mobile_quality.h"
 #include "tensor/utils/macros.h"
+
+// The CMake build has only the XNNPACK backend.
+#if !defined(LITERT_TENSOR_XNNPACK_ONLY)
+#include "tensor/models/common/ml_drift_runtime_backend.h"
+#include "tensor/models/common/transformer_ops_ml_drift.h"  // IWYU pragma: keep
+#include "tensor/models/common/ynnpack_runtime_backend.h"
+#endif  // !defined(LITERT_TENSOR_XNNPACK_ONLY)
 
 ABSL_FLAG(std::string, mobile_tasks, "",
           "Evaluate the 24-row TSV from prepare_mobile_tasks instead of "
@@ -100,6 +104,7 @@ absl::StatusOr<std::unique_ptr<RuntimeBackend>> MakeBackend(
             .num_threads = flags.num_threads,
             .weight_cache_path = flags.weight_cache_path});
   }
+#if !defined(LITERT_TENSOR_XNNPACK_ONLY)
   if (flags.backend == "ynnpack") {
     return std::make_unique<common::YnnpackRuntimeBackend<Gemma4ModelTraits>>(
         common::YnnpackBackendOptions{.num_threads = flags.num_threads});
@@ -116,6 +121,10 @@ absl::StatusOr<std::unique_ptr<RuntimeBackend>> MakeBackend(
   return absl::InvalidArgumentError(
       absl::StrCat("unknown --backend ", flags.backend,
                    "; use xnnpack, ynnpack, ml_drift, or ml_drift_fp16"));
+#else
+  return absl::InvalidArgumentError(absl::StrCat(
+      "--backend ", flags.backend, " is not in this build; use xnnpack"));
+#endif  // !defined(LITERT_TENSOR_XNNPACK_ONLY)
 }
 
 absl::Status RunMobileTasks(const std::string& path) {
@@ -128,7 +137,8 @@ absl::Status RunMobileTasks(const std::string& path) {
         "--mobile_tasks requires unmodified GGUF weights, standard memory "
         "mode and no benchmark output");
   }
-  if (flags.benchmark || flags.raw || !flags.sampling.IsPureGreedy() ||
+  if (flags.benchmark || flags.raw || !flags.token_ids.empty() ||
+      !flags.sampling.IsPureGreedy() ||
       flags.prefill_tokens != 0 || flags.warmup || !flags.synthetic.empty() ||
       flags.model_dir.empty() || flags.gguf_path.empty() ||
       !flags.performance_report.empty() || !flags.weight_cache_path.empty() ||
