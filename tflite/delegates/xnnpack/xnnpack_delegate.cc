@@ -6143,7 +6143,7 @@ class Subgraph {
 
     const int32_t* shape_data =
         reinterpret_cast<const int32_t*>(shape_tensor.data.data);
-    for (int i = 0; i < NumDimensions(&shape_tensor); i++) {
+    for (int i = 0; i < SizeOfDimension(&shape_tensor, 0); i++) {
       const int32_t dim = shape_data[i];
       if (dim <= 0) {
         TF_LITE_MAYBE_KERNEL_LOG(

@@ -204,5 +204,26 @@ TEST(ReverseSequenceOpTest, Int16BatchDimIsGreater) {
                                 8,  3,  10, 5,  12, 19, 2, 21, 4, 23, 6}));
 }
 
+// Every element of seq_lengths is validated, not just the first one.
+TEST(ReverseSequenceOpTest, SeqLengthTooLarge) {
+  ReverseSequenceOpModel<float> model({TensorType_FLOAT32, {4, 3, 2}},
+                                      {TensorType_INT32, {4}}, 1, 0);
+  model.PopulateTensor<float>(model.input(),
+                              {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,
+                               13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
+  model.PopulateTensor<int32_t>(model.seq_lengths(), {3, 2, 3, 1000000});
+  ASSERT_EQ(model.Invoke(), kTfLiteError);
+}
+
+TEST(ReverseSequenceOpTest, SeqLengthNegative) {
+  ReverseSequenceOpModel<float> model({TensorType_FLOAT32, {4, 3, 2}},
+                                      {TensorType_INT32, {4}}, 1, 0);
+  model.PopulateTensor<float>(model.input(),
+                              {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,
+                               13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24});
+  model.PopulateTensor<int32_t>(model.seq_lengths(), {3, 2, 3, -1});
+  ASSERT_EQ(model.Invoke(), kTfLiteError);
+}
+
 }  // namespace
 }  // namespace tflite
