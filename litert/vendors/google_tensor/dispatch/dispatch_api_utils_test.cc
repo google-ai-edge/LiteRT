@@ -246,12 +246,17 @@ TEST_F(DispatchApiUtilsFixtureTest, AnnotateCoherencyEdgesSuccess) {
   LITERT_ASSERT_OK(graph->AddEdge(2));
   LITERT_ASSERT_OK(graph->ConnectGraphOutput(0, 2));
 
-  // Note: SouthBound does not expose an API to read back edge annotations,
-  // but we verify that the annotation pipeline executes successfully
-  // end-to-end.
   LITERT_ASSERT_OK(AnnotateCoherencyEdges(custom_context, "test_func",
                                           /*num_inputs=*/2, /*num_outputs=*/1,
                                           graph));
+
+  bool is_coherent = false;
+  LITERT_ASSERT_OK(graph->IsInputCoherent(0, is_coherent));
+  EXPECT_TRUE(is_coherent);
+  LITERT_ASSERT_OK(graph->IsInputCoherent(1, is_coherent));
+  EXPECT_FALSE(is_coherent);
+  LITERT_ASSERT_OK(graph->IsOutputCoherent(0, is_coherent));
+  EXPECT_TRUE(is_coherent);
 
   LITERT_ASSERT_OK(LiteRtDispatchGraphDestroy(graph));
   LITERT_ASSERT_OK(LiteRtDispatchDeviceContextDestroy(custom_context));

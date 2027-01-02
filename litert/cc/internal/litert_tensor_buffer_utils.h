@@ -101,6 +101,8 @@ inline std::string BufferTypeToString(LiteRtTensorBufferType buffer_type) {
       return "VulkanImageBufferFp16";
     case kLiteRtTensorBufferTypeVulkanBufferPacked:
       return "VulkanBufferPacked";
+    case kLiteRtTensorBufferTypeGoogleTensorBuffer:
+      return "GoogleTensorBuffer";
     default:
       if (IsUserCustomBuffer(buffer_type)) {
         return "CustomBuffer";
