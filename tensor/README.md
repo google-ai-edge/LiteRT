@@ -22,6 +22,10 @@ pre-processing and compositing — is authored with the Tensor API, compiled to
 WebAssembly and tracks an object at ~30 fps on WebGPU) and the Gemma 3 /
 Gemma 4 examples in this directory.
 
+**Adding your own model?** Follow [`ADDING_A_MODEL.md`](ADDING_A_MODEL.md). The
+complete models in [`models/`](models) (Gemma 4, LFM2, Qwen3 and Qwen3.5) are
+the best starting point.
+
 The library lives in the
 [LiteRT repository](https://github.com/google-ai-edge/LiteRT/tree/main/tensor)
 under `tensor/`; headers are included as `tensor/...` and Bazel targets are
@@ -283,6 +287,8 @@ cc_binary(
 ### Bazel, inside the LiteRT repository
 
 The Tensor API is part of the LiteRT Bazel workspace; nothing extra to set up.
+The first build on Linux downloads a compiler toolchain that takes about 9 GB of
+disk.
 
 ```bash
 git clone https://github.com/google-ai-edge/LiteRT.git && cd LiteRT
@@ -705,13 +711,19 @@ tensor/
 │   └── ml_drift/                     MlDriftModelRunner (OpenCL), MlDriftWebGpuModelRunner, CompiledMlDriftModelRunner, MlDriftModelStage
 ├── internal/                         graph IR, GraphProbe, shape inference, mixin registry
 ├── utils/                            status macros (LRT_TENSOR_RETURN_IF_ERROR, ...), matchers
+├── models/
+│   ├── common/                       shared decoder runtime, transformer blocks, weight loading, CLI
+│   └── gemma4/, lfm2/, qwen3/, qwen3_5/  complete models built on common/
 ├── examples/                         see above
+├── ADDING_A_MODEL.md                 how to add a model and check it
 ├── tensor_api.md                     API reference
 └── CMakeLists.txt                    CMake targets (core + TFLite backend)
 ```
 
 ## Further reading
 
+*   [`ADDING_A_MODEL.md`](ADDING_A_MODEL.md) — add a Hugging Face model and
+    compare it with the original.
 *   [`tensor_api.md`](tensor_api.md) — API reference: tensors, buffers, the op
     list, LiteRT and ML Drift runners.
 *   [`backends/testing/README.md`](backends/testing/README.md) — the numerical
