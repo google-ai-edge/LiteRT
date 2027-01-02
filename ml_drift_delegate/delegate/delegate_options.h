@@ -219,6 +219,9 @@ struct MlDriftDelegateOptions {
   // Wait type options on synchronous execution mode, i.e when
   // IsAsyncExecutionMode() returns false. It's meaningful only when delegate
   // calls DelegateKernelLitert::HandleOutputs(), e.g. OpenCL and WebGPU.
+  // Metal also checks for kGpuDelegateWaitTypeActive on asynchronous execution
+  // mode, to decide whether to prepare command buffers, see
+  // num_steps_of_command_buffer_preparations.
   GpuDelegateWaitType wait_type = kGpuDelegateWaitTypePassive;
 
   // OpenCL and WebGPU only.
@@ -239,16 +242,26 @@ struct MlDriftDelegateOptions {
   // cache has only the compiled shader programs or not.
   bool cache_compiled_programs_only = false;
 
-  // WebGPU and Vulkan only.
+  // WebGPU, Vulkan and Metal only.
   //
   // Number of steps to prepare command buffers in advance.
-  // 0 (default value) = No command buffer preparation in advance. It must be 0
-  //     when any GPU resource bindings are changed during inference.
+  // 0 (default value) = No command buffer preparation in advance. On WebGPU and
+  //     Vulkan, it must be 0 when any GPU resource bindings are changed during
+  //     inference.
   // 1 = Prepare one step ahead assuming that all the gpu resource bindings are
   //     the same as the previous step.
   // 2 = Prepare two steps ahead. It can be used when gpu resource bindings are
   //     the same as the previous previous step, e.g. LLM inferences which swaps
   //     input and output KV caches.
+  // On Metal, the bindings can change: a prepared command buffer is used only
+  // if its graph runs again with the same bindings within this number of
+  // dispatches (at most 4) of the delegate. It should be 0 if the bindings
+  // rarely repeat, because every dispatch then encodes its graph twice. Metal
+  // prepares command buffers only on macOS, with kGpuDelegateWaitTypeActive
+  // (also checked in asynchronous execution mode), without
+  // use_metal_argument_buffers, and on a command queue that the Metal delegate
+  // created. An environment that was created with GPU handles, such as a Metal
+  // device or command queue, does not use such a queue.
   int num_steps_of_command_buffer_preparations = 0;
 
   // WebGPU only.

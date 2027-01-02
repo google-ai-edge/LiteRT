@@ -427,11 +427,13 @@ objc_library(
         "@ml_drift//ml_drift/common:gpu_model_builder",
         "@ml_drift//ml_drift/common:model",
         "@ml_drift//ml_drift/common:util",
+        "@ml_drift//ml_drift/common/task:buffer_desc",
         "@ml_drift//ml_drift/common/task:gpu_tensor",
         "@ml_drift//ml_drift/common/task:profiling_info",
         "@ml_drift//ml_drift/common/task:tensor_desc",
         "@ml_drift//ml_drift/metal:buffer",
         "@ml_drift//ml_drift/metal:converter",
+        "@ml_drift//ml_drift/metal:gpu_object",
         "@ml_drift//ml_drift/metal:inference_context",
         "@ml_drift//ml_drift/metal:memory_manager",
         "@ml_drift//ml_drift/metal:metal_device",
@@ -1505,6 +1507,7 @@ objc_library(
         ":delegate_kernel_litert",
         ":delegate_metal_headers",
         ":delegate_utils",
+        ":gpu_backend_metal",
         ":gpu_backend_metal_litert",
         ":precision",
         "@com_google_absl//absl/base:core_headers",
@@ -2007,6 +2010,44 @@ macos_unit_test(
     name = "gpu_backend_metal_residency_test_macos",
     minimum_os_version = "12.0",
     deps = [":gpu_backend_metal_residency_test_lib"],
+)
+
+objc_library(
+    name = "gpu_backend_metal_test_lib",
+    testonly = 1,
+    srcs = ["gpu_backend_metal_test.mm"],
+    deps = [
+        ":delegate_options",
+        ":gpu_backend",
+        ":gpu_backend_metal",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        # Dependency placeholder: apple_frameworks Foundation,
+        # Dependency placeholder: apple_frameworks Metal,
+        # Dependency placeholder: apple_frameworks XCTest,
+        "@ml_drift//ml_drift/common:data_type",
+        "@ml_drift//ml_drift/common:gpu_model",
+        "@ml_drift//ml_drift/common:gpu_model_builder",
+        "@ml_drift//ml_drift/common:model",
+        "@ml_drift//ml_drift/common:model_hints",
+        "@ml_drift//ml_drift/common:precision",
+        "@ml_drift//ml_drift/common:shape",
+        "@ml_drift//ml_drift/common/task:gpu_object_desc",
+        "@ml_drift//ml_drift/common/task:tensor_desc",
+        "@ml_drift//ml_drift/metal:gpu_object",
+        "@ml_drift//ml_drift/metal:metal_device",
+        "@ml_drift//ml_drift/metal:metal_spatial_tensor",
+    ],
+)
+
+macos_unit_test(
+    name = "gpu_backend_metal_test_macos",
+    # Metal API validation turns the misuse of a command buffer, e.g. committing
+    # it twice, into a test failure.
+    env = {"MTL_DEBUG_LAYER": "1"},
+    minimum_os_version = "12.0",
+    deps = [":gpu_backend_metal_test_lib"],
 )
 
 # For MLD Android package.
