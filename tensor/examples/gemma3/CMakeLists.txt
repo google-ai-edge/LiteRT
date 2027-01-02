@@ -133,8 +133,8 @@ function(_litert_gemma3_prepare_sentencepiece)
     target_include_directories(litert_sentencepiece_processor
         PUBLIC
             "${_spm_src}"
-        PRIVATE
             "${CMAKE_CURRENT_BINARY_DIR}"
+        PRIVATE
             "${litert_sentencepiece_SOURCE_DIR}/third_party/darts_clone"
     )
 
@@ -159,12 +159,12 @@ function(_litert_gemma3_prepare_sentencepiece)
         PUBLIC
             absl::status
             absl::strings
+            protobuf::libprotobuf
         PRIVATE
             absl::check
             absl::flags
             absl::flags_parse
             absl::log
-            protobuf::libprotobuf
             Threads::Threads
     )
     set(_litert_gemma3_sentencepiece_available TRUE PARENT_SCOPE)

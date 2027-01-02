@@ -27,15 +27,19 @@ limitations under the License.
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
 #include "tensor/examples/utils/initialization.h"
-#include "tensor/models/common/ml_drift_runtime_backend.h"
 #include "tensor/models/common/text_decoder_cli.h"
 #include "tensor/models/common/xnnpack_runtime_backend.h"
-#include "tensor/models/common/ynnpack_runtime_backend.h"
 #include "tensor/models/qwen3_5/qwen3_5_config.h"
 #include "tensor/models/qwen3_5/qwen3_5_forward_pass.h"
-#include "tensor/models/qwen3_5/qwen3_5_ops_ml_drift.h"  // IWYU pragma: keep
 #include "tensor/models/qwen3_5/qwen3_5_runtime.h"
 #include "tensor/utils/macros.h"
+
+// The CMake build has only the XNNPACK backend.
+#if !defined(LITERT_TENSOR_XNNPACK_ONLY)
+#include "tensor/models/common/ml_drift_runtime_backend.h"
+#include "tensor/models/common/ynnpack_runtime_backend.h"
+#include "tensor/models/qwen3_5/qwen3_5_ops_ml_drift.h"  // IWYU pragma: keep
+#endif  // !defined(LITERT_TENSOR_XNNPACK_ONLY)
 
 namespace litert::tensor::models::qwen3_5 {
 namespace {
@@ -107,6 +111,7 @@ absl::StatusOr<std::unique_ptr<RuntimeBackend>> MakeBackend(
             .weight_cache_path = flags.weight_cache_path,
             .low_memory = flags.low_memory});
   }
+#if !defined(LITERT_TENSOR_XNNPACK_ONLY)
   if (flags.backend == "ynnpack") {
     return std::make_unique<common::YnnpackRuntimeBackend<Qwen3_5ModelTraits>>(
         common::YnnpackBackendOptions{.num_threads = flags.num_threads});
@@ -123,6 +128,10 @@ absl::StatusOr<std::unique_ptr<RuntimeBackend>> MakeBackend(
   return absl::InvalidArgumentError(
       absl::StrCat("unknown --backend ", flags.backend,
                    "; use xnnpack, ynnpack, ml_drift, or ml_drift_fp16"));
+#else
+  return absl::InvalidArgumentError(absl::StrCat(
+      "--backend ", flags.backend, " is not in this build; use xnnpack"));
+#endif  // !defined(LITERT_TENSOR_XNNPACK_ONLY)
 }
 
 }  // namespace

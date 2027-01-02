@@ -135,3 +135,10 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/gemma3/CMakeLists.txt")
     add_subdirectory(examples/gemma3)
 endif()
+
+option(LITERT_TENSOR_BUILD_MODELS
+    "Add the Tensor API models on the CPU (qwen3_main and others)" OFF)
+if(LITERT_TENSOR_BUILD_MODELS)
+    # Needs litert_sentencepiece_processor from examples/gemma3.
+    add_subdirectory(models)
+endif()

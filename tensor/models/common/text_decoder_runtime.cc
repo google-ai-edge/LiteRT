@@ -391,10 +391,9 @@ absl::StatusOr<LoadedTokenizer> LoadTokenizer(const RuntimeOptions& options,
   (void)options;
   (void)prefer_sentencepiece;
   return absl::UnimplementedError(
-      "Standalone tokenizer loading requires building with "
-      "LITERT_TENSOR_ENABLE_TOKENIZERS_CPP (set "
-      "RuntimeOptions::load_tokenizer = false when using an external "
-      "tokenizer)");
+      "This build has no tokenizer (LITERT_TENSOR_ENABLE_TOKENIZERS_CPP is "
+      "off). Tokenize the prompt elsewhere and pass --token_ids on the command "
+      "line, or set RuntimeOptions::load_tokenizer = false in code");
 #else
   if (prefer_sentencepiece && HasSentencePieceModel(options)) {
     LRT_TENSOR_ASSIGN_OR_RETURN(

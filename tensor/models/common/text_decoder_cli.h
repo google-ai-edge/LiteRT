@@ -16,13 +16,14 @@ limitations under the License.
 #ifndef THIRD_PARTY_ODML_LITERT_TENSOR_MODELS_COMMON_TEXT_DECODER_CLI_H_
 #define THIRD_PARTY_ODML_LITERT_TENSOR_MODELS_COMMON_TEXT_DECODER_CLI_H_
 
-// Shared text-in / text-out CLI for a `TextDecoderRuntime<ModelTraits>`.
+// Shared text-in / text-out CLI for a `TextDecoderRuntime<ModelTraits>`. With
+// `--token_ids`, it takes and prints token IDs and loads no tokenizer.
 //
 // Owns the flags every model CLI needs (checkpoint location, prompt, decode
 // length, quantization, benchmark protocol and the aliases of the shared
 // LiteRT benchmark / audit harness) and the two flows:
-//   * `--benchmark`: structured protocol, prints `[GENERATED TEXT]`, the
-//     summary, the JSONL `RunRecord` and the harness report;
+//   * `--benchmark`: structured protocol, prints `[GENERATED TEXT]` (or the
+//     generated token IDs), the summary, the JSONL `RunRecord` and the harness report;
 //   * default: greedy/sampled generation with separate prefill / decode
 //     timings.
 //
@@ -65,6 +66,9 @@ struct TextDecoderCliFlags {
   std::string synthetic;
   std::string prompt;
   bool raw = false;
+  // Prompt as token IDs; when non-empty, replaces `prompt` and no tokenizer is
+  // loaded.
+  std::vector<int> token_ids;
   std::string backend;
   int num_threads = 8;
   std::string weight_cache_path;
@@ -96,6 +100,7 @@ struct TextDecoderCliFlags {
         .release_prefill_pass_after_run = low_memory,
         .weight_quantization = weight_quantization,
         .quantize_tied_head = int8_head,
+        .load_tokenizer = token_ids.empty(),
         .enable_performance_reporting = !performance_report.empty()};
   }
 };
