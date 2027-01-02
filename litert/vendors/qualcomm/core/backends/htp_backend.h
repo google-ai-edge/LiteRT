@@ -55,7 +55,8 @@ class HtpBackend : public QnnBackend {
     return backend_version;
   }
 
-  explicit HtpBackend(const QNN_INTERFACE_VER_TYPE* qnn_api);
+  explicit HtpBackend(const QNN_INTERFACE_VER_TYPE* qnn_api,
+                      SdkVersion sdk_version);
 
   // Declared here, defined in .cc so the unique_ptr to the incomplete
   // HtpPerfControl (pimpl) is destroyed where its type is complete.
@@ -100,6 +101,8 @@ class HtpBackend : public QnnBackend {
   bool CreateDeviceConfigs(
       const Options& options,
       std::vector<const QnnDevice_Config_t*>& device_configs);
+
+  const SdkVersion sdk_version_{};
 
   // The qnn_device_platform_info_ is referenced by device configurations
   // managed in the lists below. It must be destructed after the configs to
