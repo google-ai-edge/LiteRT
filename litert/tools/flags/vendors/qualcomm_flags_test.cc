@@ -838,6 +838,7 @@ TEST(QualcommOptionsFromFlagsTest, DefaultValue) {
   EXPECT_EQ(options.Value().GetLpaiPrepareConfig(), "");
   EXPECT_EQ(options.Value().GetQnnLibDir(), "");
   EXPECT_EQ(options.Value().GetDspSkelDir(), "");
+  EXPECT_EQ(options.Value().GetCustomOpOverrideOps(), "");
 }
 
 TEST(QualcommOptionsFromFlagsTest, TensorDumpDir) {
@@ -876,6 +877,17 @@ TEST(QualcommOptionsFromFlagsTest, CustomLpaiPrepareConfig) {
             "/tmp/lpai_prepare.json");
 
   absl::SetFlag(&FLAGS_qualcomm_lpai_prepare_config, "");
+}
+
+TEST(QualcommOptionsFromFlagsTest, CustomOpOverrideOps) {
+  absl::SetFlag(&FLAGS_qualcomm_custom_op_override_ops, "Softmax,Conv2d");
+
+  Expected<QualcommOptions> options = QualcommOptions::Create();
+  ASSERT_TRUE(options.HasValue());
+  ASSERT_TRUE(UpdateQualcommOptionsFromFlags(options.Value()).HasValue());
+  EXPECT_EQ(options.Value().GetCustomOpOverrideOps(), "Softmax,Conv2d");
+
+  absl::SetFlag(&FLAGS_qualcomm_custom_op_override_ops, "");
 }
 
 TEST(QualcommOptionsFromFlagsTest, HtpDeviceId) {

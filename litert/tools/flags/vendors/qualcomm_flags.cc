@@ -949,6 +949,12 @@ ABSL_FLAG(
     "libQnnTestPackage.so;dispatch_package_path:"
     "libQnnTestPackage.so;target:HTP;\"");
 
+ABSL_FLAG(std::string, qualcomm_custom_op_override_ops, "",
+          "Comma-separated TFLite op names to redirect through the custom op "
+          "package instead of the built-in Qualcomm compiler builder (e.g. "
+          "'Softmax,Conv2d,Concatenation'). Requires "
+          "--qualcomm_custom_op_package to be set.");
+
 namespace litert::qualcomm {
 
 bool AbslParseFlag(absl::string_view text,
@@ -1146,6 +1152,12 @@ Expected<void> UpdateQualcommOptionsFromFlags(QualcommOptions& opts) {
   const auto custom_op_package =
       absl::GetFlag(FLAGS_qualcomm_custom_op_package);
   LITERT_RETURN_IF_ERROR(opts.SetCustomOpPackage(custom_op_package));
+
+  const std::string override_ops =
+      absl::GetFlag(FLAGS_qualcomm_custom_op_override_ops);
+  if (!override_ops.empty()) {
+    LITERT_RETURN_IF_ERROR(opts.SetCustomOpOverrideOps(override_ops));
+  }
 
   const auto lpai_target = absl::GetFlag(FLAGS_qualcomm_lpai_target);
   opts.SetLpaiTarget(lpai_target);

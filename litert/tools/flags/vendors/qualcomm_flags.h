@@ -51,6 +51,7 @@ std::string AbslUnparseFlag(QualcommOptions::Backend options);
 
 ABSL_DECLARE_FLAG(litert::qualcomm::QualcommOptions::CustomOpPackage,
                   qualcomm_custom_op_package);
+ABSL_DECLARE_FLAG(std::string, qualcomm_custom_op_override_ops);
 
 namespace litert::qualcomm {
 
