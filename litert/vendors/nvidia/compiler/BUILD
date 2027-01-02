@@ -3000,6 +3000,46 @@ cc_test(
     ],
 )
 
+# What LiteRtCompilerPluginPartition selects, in a binary that starts without
+# libtensorrt_rtx.so and without a GPU (it provides TensorRT's entry points as
+# tfl_round_lowering_host_test does): of graphs built in the test, and of the
+# .tflite files named in LITERT_NVIDIA_PARTITION_REPORT_MODELS, for which it
+# prints the selected ops, the islands and the ops left on the CPU.
+cc_test(
+    name = "diffusion_partition_report_host_test",
+    srcs = ["diffusion_partition_report_host_test.cc"],
+    linkopts = select({
+        "//litert:windows": ["/INCLUDE:LiteRtCompilerPluginQueryInterface"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":compiler_plugin_without_tensorrt_stub",
+        "//litert/c:litert_common",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/cc/internal:litert_c_types_printing",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/core/model:buffer_manager",
+        "//litert/core/model:model_load",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/nvidia:windows_compat",
+        "//tflite/schema:schema_fbs",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+    ],
+)
+
 litert_dynamic_lib(
     name = "compiler_plugin",
     srcs = ["compiler_plugin.cc"],
