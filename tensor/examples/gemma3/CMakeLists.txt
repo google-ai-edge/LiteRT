@@ -24,8 +24,8 @@ function(_litert_gemma3_prepare_sentencepiece)
 
     FetchContent_Declare(
         litert_sentencepiece
-        URL https://github.com/google/sentencepiece/archive/refs/tags/v0.2.0.tar.gz
-        URL_HASH SHA256=9970f0a0afee1648890293321665e5b2efa04eaec9f1671fcf8048f456f5bb86
+        URL https://github.com/google/sentencepiece/archive/refs/tags/v0.2.1.tar.gz
+        URL_HASH SHA256=c1a59e9259c9653ad0ade653dadff074cd31f0a6ff2a11316f67bee4189a8f1b
     )
 
     FetchContent_GetProperties(litert_sentencepiece)
@@ -34,7 +34,7 @@ function(_litert_gemma3_prepare_sentencepiece)
     endif()
 
     set(_spm_src "${litert_sentencepiece_SOURCE_DIR}/src")
-    file(WRITE "${_spm_src}/config.h" "")
+    file(WRITE "${_spm_src}/config.h" "#define INSTALL_DATADIR \"\"\n")
 
     file(GLOB _spm_patch_files
         "${_spm_src}/*.cc"
