@@ -21,6 +21,12 @@ if(POLICY CMP0169)
   cmake_policy(SET CMP0169 OLD)
 endif()
 
+# Some dependencies declare a minimum CMake version below 3.5, which CMake 4
+# rejects.
+if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+endif()
+
 project(LiteRT VERSION 1.4.0 LANGUAGES CXX C)
 
 set(CMAKE_WARN_DEPRECATED OFF CACHE BOOL
