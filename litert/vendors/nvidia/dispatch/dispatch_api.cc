@@ -4799,12 +4799,13 @@ class LiteRtDispatchDeviceContextT {
 
   void RegisterInvocationArenaInfo(const void* ctx, int64_t device_memory_bytes,
                                    bool is_small_engine,
-                                   bool uses_process_arena) {
+                                   bool uses_process_arena,
+                                   bool share_process_arena = false) {
     std::lock_guard<std::mutex> lock(lut_cache_mutex_);
     invocation_arena_infos_[ctx] = InvocationArenaInfo{
         device_memory_bytes > 0 ? static_cast<uint64_t>(device_memory_bytes)
                                 : 0u,
-        is_small_engine, uses_process_arena};
+        is_small_engine, uses_process_arena, share_process_arena};
     UpdatePendingArenaLedgerLocked();
   }
 
@@ -4819,7 +4820,11 @@ class LiteRtDispatchDeviceContextT {
   void UpdatePendingArenaLedgerLocked() {
     uint64_t private_want = 0;
     uint64_t shared_want = 0;
+    bool has_shared_arena_plan = false;
     for (const auto& [ctx, info] : invocation_arena_infos_) {
+      if (info.share_process_arena) {
+        has_shared_arena_plan = true;
+      }
       if (info.uses_process_arena) {
         shared_want = std::max(shared_want, info.arena_bytes);
       } else {
@@ -4827,7 +4832,8 @@ class LiteRtDispatchDeviceContextT {
       }
     }
     PendingArenaProcessLedger().UpdateOwner(
-        this, private_want, static_cast<uint64_t>(arena_size_), shared_want);
+        this, private_want, static_cast<uint64_t>(arena_size_), shared_want,
+        has_shared_arena_plan);
   }
 
   void UpdateLutMoeWholeGraphCapture(bool capture) {
@@ -5047,6 +5053,7 @@ class LiteRtDispatchDeviceContextT {
     uint64_t arena_bytes = 0;
     bool is_small_engine = false;
     bool uses_process_arena = false;
+    bool share_process_arena = false;
   };
 
   struct BoundLutLayer {
@@ -8024,8 +8031,7 @@ class LiteRtDispatchInvocationContextT {
     }
     profile_metrics.cpu_output_setup_ms = output_setup_timer.ElapsedMs();
 
-    litert::nvidia::SetMoeForeignPendingDeviceBytes(
-        PendingArenaProcessLedger().PendingExcluding(device_context_));
+    PublishMoeForeignPending();
     LITERT_RETURN_IF_ERROR(BindSharedActivationArena());
     if (memory_profile) {
       memory_profiler_.Log("invoke_outputs_and_arena_ready",
@@ -8064,8 +8070,7 @@ class LiteRtDispatchInvocationContextT {
       LITERT_ASSIGN_OR_RETURN(
           auto arena, ProcessActivationArena::Get().Acquire(
                           static_cast<size_t>(device_memory_bytes_), stream_));
-      litert::nvidia::SetMoeForeignPendingDeviceBytes(
-          PendingArenaProcessLedger().PendingExcluding(device_context_));
+      PublishMoeForeignPending();
       if (std::get<0>(arena) != bound_arena_ptr_ ||
           std::get<1>(arena) != bound_arena_version_) {
         execution_context_->setDeviceMemoryV2(
@@ -8940,8 +8945,7 @@ class LiteRtDispatchInvocationContextT {
                             ? cudaStreamCaptureModeRelaxed
                             : cudaStreamCaptureModeThreadLocal;
     }
-    litert::nvidia::SetMoeForeignPendingDeviceBytes(
-        PendingArenaProcessLedger().PendingExcluding(device_context_));
+    PublishMoeForeignPending();
     if (graph_mode != litert::nvidia::StepGraphMode::kNone) {
       // TensorRT-RTX owns whole-graph CUDA-graph capture/replay through the
       // runtime config; this collapses per-kernel launch overhead, which
@@ -9045,10 +9049,22 @@ class LiteRtDispatchInvocationContextT {
     }
     device_context_->RegisterInvocationArenaInfo(
         this, device_memory_bytes_, is_small_engine_for_borrow_,
-        UsesProcessArena());
+        UsesProcessArena(), bytecode_.ShareProcessArena());
     memory_profiler_.Log("context_initialize_end",
                          bytecode_.function_name.c_str());
     return {};
+  }
+
+  // Publishes foreign pending activation-arena bytes and whether any
+  // share-process-arena plan exists in the process. Contexts whose own plan
+  // carries ShareProcessArena() (diffusion-policy aux engines without MoE)
+  // skip publishing so they cannot overwrite an LLM context's view.
+  void PublishMoeForeignPending() const {
+    if (bytecode_.ShareProcessArena()) return;
+    const auto snapshot =
+        PendingArenaProcessLedger().SnapshotExcluding(device_context_);
+    litert::nvidia::SetMoeForeignPendingDeviceBytes(
+        snapshot.pending_bytes, snapshot.has_shared_arena_plans);
   }
 
   // Whether an MTP drafter's context was made in this process.

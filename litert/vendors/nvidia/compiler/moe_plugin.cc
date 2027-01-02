@@ -159,6 +159,7 @@ constexpr size_t kScaleChunkBytes = 1u << 20;
 std::atomic<bool> g_loading_enabled{false};
 std::atomic<bool> g_fail_device_alloc_for_test{false};
 std::atomic<uint64_t> g_foreign_pending_device_bytes{0};
+std::atomic<bool> g_foreign_pending_shared_arena_plans{false};
 std::atomic<int64_t> g_device_free_bytes_for_test{-1};
 std::atomic<int32_t> g_promote_override_for_test{-1};
 std::atomic<bool> g_final_free_override_enabled{false};
@@ -503,20 +504,22 @@ bool MoeHostAllocFallbackEnabled() {
   return from_env;
 }
 
-// Whether placement and first-run promotion subtract other models' unallocated
-// activation-arena bytes reported via SetMoeForeignPendingDeviceBytes().
-// LITERT_NVIDIA_MOE_FOREIGN_PENDING=0 disables the subtraction.
-bool MoeForeignPendingEnabled() {
-  static const bool from_env = [] {
-    const char* value = std::getenv("LITERT_NVIDIA_MOE_FOREIGN_PENDING");
-    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
-  }();
+// Mode for subtracting other models' unallocated activation-arena bytes
+// reported via SetMoeForeignPendingDeviceBytes() (auto / 0 / 1).
+MoeForeignPendingMode MoeForeignPendingModeConfig() {
+  static const MoeForeignPendingMode from_env = ParseMoeForeignPendingMode(
+      std::getenv("LITERT_NVIDIA_MOE_FOREIGN_PENDING"));
   return from_env;
 }
 
-uint64_t ActiveMoeForeignPendingDeviceBytes() {
-  if (!MoeForeignPendingEnabled()) return 0;
-  return g_foreign_pending_device_bytes.load(std::memory_order_relaxed);
+uint64_t ActiveMoeForeignPendingDeviceBytes(bool manual_reserve) {
+  const bool shared_arena_plans =
+      g_foreign_pending_shared_arena_plans.load(std::memory_order_acquire);
+  const uint64_t pending =
+      g_foreign_pending_device_bytes.load(std::memory_order_relaxed);
+  return MoeForeignPendingToSubtract(MoeForeignPendingModeConfig(),
+                                     shared_arena_plans, manual_reserve,
+                                     pending);
 }
 
 // The page-locked host bytes the arenas may take in all; 0: unlimited.
@@ -631,10 +634,11 @@ cudaError_t QueryDeviceMemInfo(size_t* free_bytes, size_t* total_bytes) {
 }
 
 // Queries free and total device bytes for placement decisions, subtracting
-// other models' unallocated activation-arena bytes unless free bytes are
-// injected for tests or LITERT_NVIDIA_MOE_FOREIGN_PENDING=0.
+// other models' unallocated activation-arena bytes per
+// MoeForeignPendingToSubtract unless free bytes are injected for tests.
 cudaError_t QueryPlacementDeviceMemInfo(
-    size_t* free_bytes, size_t* total_bytes, uint64_t* raw_free_out = nullptr,
+    size_t* free_bytes, size_t* total_bytes, bool manual_reserve,
+    uint64_t* raw_free_out = nullptr,
     uint64_t* foreign_pending_out = nullptr) {
   size_t raw_free = 0;
   size_t total = 0;
@@ -643,7 +647,7 @@ cudaError_t QueryPlacementDeviceMemInfo(
   const bool injected =
       g_device_free_bytes_for_test.load(std::memory_order_relaxed) >= 0;
   const uint64_t pending =
-      injected ? 0u : ActiveMoeForeignPendingDeviceBytes();
+      injected ? 0u : ActiveMoeForeignPendingDeviceBytes(manual_reserve);
   const uint64_t adjusted =
       MoeFreeAfterPending(static_cast<uint64_t>(raw_free), pending);
   *free_bytes = static_cast<size_t>(adjusted);
@@ -2359,6 +2363,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       g_device_free_bytes_for_test.load(std::memory_order_relaxed) >= 0;
   if (!valid_indices.empty() &&
       QueryPlacementDeviceMemInfo(&initial_free, &initial_total,
+                                  /*manual_reserve=*/manual_mode,
                                   &initial_raw_free,
                                   &initial_foreign_pending) != cudaSuccess) {
     cudaGetLastError();
@@ -2518,7 +2523,9 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     if (force == MoePlacementForce::kNone && on_device && !injected_free) {
       size_t cur_free = 0;
       size_t cur_total = 0;
-      if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
+      if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total,
+                                      /*manual_reserve=*/explicit_reserve) !=
+          cudaSuccess) {
         cudaGetLastError();
         load.error = "cudaMemGetInfo failed";
         continue;
@@ -2573,7 +2580,9 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       }
       size_t cur_free = 0;
       size_t cur_total = 0;
-      if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
+      if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total,
+                                      /*manual_reserve=*/explicit_reserve) !=
+          cudaSuccess) {
         static_cast<void>(cudaGetLastError());
         return false;
       }
@@ -2652,7 +2661,9 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
         }
         size_t cur_free = 0;
         size_t cur_total = 0;
-        if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
+        if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total,
+                                        /*manual_reserve=*/explicit_reserve) !=
+            cudaSuccess) {
           static_cast<void>(cudaGetLastError());
           return false;
         }
@@ -2759,7 +2770,9 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     if (offload && !any_device_fallback) return true;
     size_t cur_free = 0;
     size_t cur_total = 0;
-    if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
+    if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total,
+                                    /*manual_reserve=*/explicit_reserve) !=
+        cudaSuccess) {
       static_cast<void>(cudaGetLastError());
       return false;
     }
@@ -3004,7 +3017,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     std::lock_guard<std::mutex> lock(fallback_mutex);
     size_t free_now = 0;
     size_t total_now = 0;
-    if (QueryPlacementDeviceMemInfo(&free_now, &total_now) != cudaSuccess) {
+    if (QueryDeviceMemInfo(&free_now, &total_now) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());
       return false;
     }
@@ -3344,7 +3357,8 @@ void ReplanBatchAtFirstRun(Registry* registry,
     if (!check_free) return true;
     size_t now_free = 0;
     size_t now_total = 0;
-    if (QueryPlacementDeviceMemInfo(&now_free, &now_total) != cudaSuccess) {
+    if (QueryPlacementDeviceMemInfo(&now_free, &now_total,
+                                    /*manual_reserve=*/false) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());
       return false;
     }
@@ -3589,7 +3603,9 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
   uint64_t cur_raw_free = 0;
   uint64_t cur_foreign_pending = 0;
   const bool mem_ok =
-      QueryPlacementDeviceMemInfo(&cur_free_sz, &cur_total_sz, &cur_raw_free,
+      QueryPlacementDeviceMemInfo(&cur_free_sz, &cur_total_sz,
+                                  /*manual_reserve=*/batch.manual_mode,
+                                  &cur_raw_free,
                                   &cur_foreign_pending) == cudaSuccess;
   if (!mem_ok) {
     static_cast<void>(cudaGetLastError());
@@ -3745,7 +3761,8 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
           if (guard_promotions) {
             size_t now_free = 0;
             size_t now_total = 0;
-            if (QueryPlacementDeviceMemInfo(&now_free, &now_total) !=
+            if (QueryPlacementDeviceMemInfo(&now_free, &now_total,
+                                            /*manual_reserve=*/false) !=
                 cudaSuccess) {
               static_cast<void>(cudaGetLastError());
               fits = false;
@@ -5483,8 +5500,11 @@ uint64_t MoePostArenaHintForBuild() noexcept {
   return g_post_arena_hint_for_build;
 }
 
-void SetMoeForeignPendingDeviceBytes(uint64_t bytes) noexcept {
+void SetMoeForeignPendingDeviceBytes(uint64_t bytes,
+                                     bool has_shared_arena_plans) noexcept {
   g_foreign_pending_device_bytes.store(bytes, std::memory_order_relaxed);
+  g_foreign_pending_shared_arena_plans.store(has_shared_arena_plans,
+                                             std::memory_order_release);
 }
 
 uint64_t MoeForeignPendingDeviceBytes() noexcept {

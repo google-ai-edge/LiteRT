@@ -267,11 +267,15 @@ uint64_t MoePostArenaHintForBuild() noexcept;
 void SetMoePostArenaDeviceBytesForBuild(uint64_t bytes) noexcept;
 
 // Sets or reads the device bytes that other models' engines in the process
-// have registered as lazy activation arenas and have not yet allocated.
-// Placement and first-run promotion subtract this value from free device
-// memory unless LITERT_NVIDIA_MOE_FOREIGN_PENDING=0 or free bytes are
-// injected for tests.
-void SetMoeForeignPendingDeviceBytes(uint64_t bytes) noexcept;
+// have registered as lazy activation arenas and have not yet allocated, and
+// whether the process holds any engine whose plan carries the
+// share-process-arena flag. Placement and first-run promotion subtract this
+// value according to LITERT_NVIDIA_MOE_FOREIGN_PENDING (auto by default: only
+// when `has_shared_arena_plans` is true; 0: off; any other value: on),
+// skipping subtraction when an explicit manual device reserve is active or
+// free bytes are injected for tests.
+void SetMoeForeignPendingDeviceBytes(
+    uint64_t bytes, bool has_shared_arena_plans = false) noexcept;
 uint64_t MoeForeignPendingDeviceBytes() noexcept;
 
 // Overrides cudaMemGetInfo free bytes seen by placement and first-run

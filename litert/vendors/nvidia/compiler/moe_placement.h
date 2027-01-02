@@ -55,6 +55,40 @@ inline constexpr uint64_t MoeFreeAfterPending(uint64_t free_bytes,
   return free_bytes > pending_bytes ? free_bytes - pending_bytes : 0;
 }
 
+// Mode of LITERT_NVIDIA_MOE_FOREIGN_PENDING:
+//   kAuto (unset / "" / "auto"): subtract only when the process holds at least
+//     one engine whose plan carries the share-process-arena flag.
+//   kOff ("0"): never subtract.
+//   kOn ("1" or any other non-empty value): subtract unless manual reserve is
+//     active.
+enum class MoeForeignPendingMode { kAuto, kOff, kOn };
+
+inline MoeForeignPendingMode ParseMoeForeignPendingMode(const char* value) {
+  if (value == nullptr || value[0] == '\0' || std::strcmp(value, "auto") == 0) {
+    return MoeForeignPendingMode::kAuto;
+  }
+  if (std::strcmp(value, "0") == 0) {
+    return MoeForeignPendingMode::kOff;
+  }
+  return MoeForeignPendingMode::kOn;
+}
+
+// Bytes of foreign pending device memory to subtract from free device memory.
+// Returns 0 when disabled (kOff), when an explicit manual device reserve is
+// active, or in kAuto mode when no engine in the process carries a
+// share-process-arena plan.
+inline constexpr uint64_t MoeForeignPendingToSubtract(
+    MoeForeignPendingMode mode, bool shared_arena_plans, bool manual_reserve,
+    uint64_t pending_bytes) {
+  if (mode == MoeForeignPendingMode::kOff || manual_reserve) {
+    return 0;
+  }
+  if (mode == MoeForeignPendingMode::kAuto && !shared_arena_plans) {
+    return 0;
+  }
+  return pending_bytes;
+}
+
 // Converts a MiB reserve value to bytes: negative values clamp to 0 and huge
 // values saturate to UINT64_MAX instead of wrapping on shift.
 inline constexpr uint64_t MoePlacementMbToBytes(int64_t megabytes) {

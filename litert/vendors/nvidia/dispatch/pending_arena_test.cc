@@ -172,16 +172,17 @@ TEST(PendingArenaLedgerTest, ConcurrentUpdatesErasesAndQueriesAreThreadSafe) {
       for (int iter = 0; iter < 500; ++iter) {
         const uint64_t want = static_cast<uint64_t>(iter + 1) * kMiB;
         const uint64_t have = static_cast<uint64_t>(iter / 2) * kMiB;
-        ledger.UpdateOwner(&owners[i], want, have, want);
+        ledger.UpdateOwner(&owners[i], want, have, want, (iter % 2) == 0);
         if (iter % 10 == 0) {
           ledger.SetSharedHave(have);
         }
-        static_cast<void>(ledger.PendingExcluding(&owners[i]));
+        static_cast<void>(ledger.SnapshotExcluding(&owners[i]));
         if (iter % 25 == 0) {
           ledger.Erase(&owners[i]);
         }
       }
-      ledger.UpdateOwner(&owners[i], 100 * kMiB, 40 * kMiB, 200 * kMiB);
+      ledger.UpdateOwner(&owners[i], 100 * kMiB, 40 * kMiB, 200 * kMiB,
+                         /*has_shared_arena_plan=*/i == 1);
     });
   }
   for (std::thread& t : threads) {
@@ -191,8 +192,61 @@ TEST(PendingArenaLedgerTest, ConcurrentUpdatesErasesAndQueriesAreThreadSafe) {
 
   // Each of the 7 foreign owners has 60 MiB private pending, plus shared
   // process arena pending = max(200) - 50 = 150 MiB.
-  EXPECT_EQ(ledger.PendingExcluding(&owners[0]),
-            (7 * 60 + 150) * kMiB);
+  const auto snap = ledger.SnapshotExcluding(&owners[0]);
+  EXPECT_EQ(snap.pending_bytes, (7 * 60 + 150) * kMiB);
+  EXPECT_TRUE(snap.has_shared_arena_plans);
+}
+
+TEST(PendingArenaLedgerTest, TracksSharedArenaPlanOwnersIndependentlyAndErases) {
+  PendingArenaLedger ledger;
+  int slot_llm = 0;
+  int vision = 0;
+  int audio = 0;
+  int main_llm = 0;
+
+  EXPECT_FALSE(ledger.HasSharedArenaPlans());
+
+  // Null owner is ignored.
+  ledger.SetHasSharedArenaPlan(nullptr, true);
+  EXPECT_FALSE(ledger.HasSharedArenaPlans());
+
+  // A slot engine uses the shared process arena at runtime without carrying
+  // the share-process-arena plan flag: HasSharedArenaPlans() stays false.
+  ledger.UpdateOwner(&slot_llm, 0, 0, 475 * kMiB,
+                     /*has_shared_arena_plan=*/false);
+  EXPECT_FALSE(ledger.HasSharedArenaPlans());
+  EXPECT_EQ(ledger.PendingExcluding(&main_llm), 475 * kMiB);
+  {
+    const auto snap = ledger.SnapshotExcluding(&main_llm);
+    EXPECT_EQ(snap.pending_bytes, 475 * kMiB);
+    EXPECT_FALSE(snap.has_shared_arena_plans);
+  }
+
+  // Registering a diffusion-policy aux engine (even with 0 arena bytes) flips
+  // HasSharedArenaPlans() to true.
+  ledger.UpdateOwner(&vision, 0, 0, 0, /*has_shared_arena_plan=*/true);
+  EXPECT_TRUE(ledger.HasSharedArenaPlans());
+  ledger.UpdateOwner(&audio, 0, 0, 300 * kMiB,
+                     /*has_shared_arena_plan=*/true);
+  EXPECT_TRUE(ledger.HasSharedArenaPlans());
+
+  // Clearing vision's plan flag keeps HasSharedArenaPlans() true while audio
+  // still holds one.
+  ledger.UpdateOwner(&vision, 0, 0, 0, /*has_shared_arena_plan=*/false);
+  EXPECT_TRUE(ledger.HasSharedArenaPlans());
+
+  // Erasing audio clears the last share-process-arena owner cleanly.
+  ledger.Erase(&audio);
+  EXPECT_FALSE(ledger.HasSharedArenaPlans());
+
+  // Direct SetHasSharedArenaPlan toggles cleanly and is cleared by Erase.
+  ledger.SetHasSharedArenaPlan(&vision, true);
+  EXPECT_TRUE(ledger.HasSharedArenaPlans());
+  ledger.SetHasSharedArenaPlan(&vision, false);
+  EXPECT_FALSE(ledger.HasSharedArenaPlans());
+  ledger.SetHasSharedArenaPlan(&vision, true);
+  ledger.Erase(&vision);
+  EXPECT_FALSE(ledger.HasSharedArenaPlans());
 }
 
 }  // namespace

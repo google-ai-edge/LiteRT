@@ -3038,5 +3038,82 @@ TEST(MoePlacementTest, ForeignPendingGuardsAllDeviceCompletion) {
   EXPECT_EQ(with_pending.on_device, (std::vector<uint8_t>{0, 0}));
 }
 
+TEST(MoePlacementTest, ForeignPendingModeParsing) {
+  EXPECT_EQ(ParseMoeForeignPendingMode(nullptr), MoeForeignPendingMode::kAuto);
+  EXPECT_EQ(ParseMoeForeignPendingMode(""), MoeForeignPendingMode::kAuto);
+  EXPECT_EQ(ParseMoeForeignPendingMode("auto"), MoeForeignPendingMode::kAuto);
+  EXPECT_EQ(ParseMoeForeignPendingMode("0"), MoeForeignPendingMode::kOff);
+  EXPECT_EQ(ParseMoeForeignPendingMode("1"), MoeForeignPendingMode::kOn);
+  EXPECT_EQ(ParseMoeForeignPendingMode("true"), MoeForeignPendingMode::kOn);
+  EXPECT_EQ(ParseMoeForeignPendingMode("on"), MoeForeignPendingMode::kOn);
+  EXPECT_EQ(ParseMoeForeignPendingMode("AUTO"), MoeForeignPendingMode::kOn);
+  EXPECT_EQ(ParseMoeForeignPendingMode("00"), MoeForeignPendingMode::kOn);
+}
+
+TEST(MoePlacementTest, ForeignPendingModeAutoRequiresSharedArenaPlans) {
+  constexpr uint64_t kPending = 450 * kMiB;
+  // LLM-only processes (including MTP drafters and multi-slot decode) hold no
+  // share-process-arena plans, so auto mode subtracts 0.
+  EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kAuto,
+                                        /*shared_arena_plans=*/false,
+                                        /*manual_reserve=*/false, kPending),
+            0u);
+  EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kAuto,
+                                        /*shared_arena_plans=*/false,
+                                        /*manual_reserve=*/false, kMaxU64),
+            0u);
+
+  // Omni processes with diffusion-policy aux engines carry share-process-arena
+  // plans, so auto mode subtracts pending bytes.
+  EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kAuto,
+                                        /*shared_arena_plans=*/true,
+                                        /*manual_reserve=*/false, kPending),
+            kPending);
+  EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kAuto,
+                                        /*shared_arena_plans=*/true,
+                                        /*manual_reserve=*/false, 0u),
+            0u);
+  EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kAuto,
+                                        /*shared_arena_plans=*/true,
+                                        /*manual_reserve=*/false, kMaxU64),
+            kMaxU64);
+}
+
+TEST(MoePlacementTest, ForeignPendingModeOffAndManualReserveAlwaysZero) {
+  constexpr uint64_t kPending = 512 * kMiB;
+  for (bool shared : {false, true}) {
+    for (bool manual : {false, true}) {
+      EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kOff, shared,
+                                            manual, kPending),
+                0u);
+    }
+    for (MoeForeignPendingMode mode :
+         {MoeForeignPendingMode::kAuto, MoeForeignPendingMode::kOff,
+          MoeForeignPendingMode::kOn}) {
+      EXPECT_EQ(MoeForeignPendingToSubtract(mode, shared,
+                                            /*manual_reserve=*/true, kPending),
+                0u);
+    }
+  }
+}
+
+TEST(MoePlacementTest, ForeignPendingModeOnEngagesWithoutSharedArenaPlans) {
+  constexpr uint64_t kPending = 300 * kMiB;
+  EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kOn,
+                                        /*shared_arena_plans=*/false,
+                                        /*manual_reserve=*/false, kPending),
+            kPending);
+  EXPECT_EQ(MoeForeignPendingToSubtract(MoeForeignPendingMode::kOn,
+                                        /*shared_arena_plans=*/true,
+                                        /*manual_reserve=*/false, kPending),
+            kPending);
+  EXPECT_EQ(MoeFreeAfterPending(1000 * kMiB,
+                                MoeForeignPendingToSubtract(
+                                    MoeForeignPendingMode::kOn,
+                                    /*shared_arena_plans=*/false,
+                                    /*manual_reserve=*/false, kPending)),
+            700 * kMiB);
+}
+
 }  // namespace
 }  // namespace litert::nvidia
