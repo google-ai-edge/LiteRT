@@ -131,10 +131,13 @@ std::unique_ptr<::ml_drift::GPUOperation> CreateFusedQkvNormRoPE(
         "  float sum_sq = simd_sum(dot(val0, val0) + dot(val1, val1));\n";
   } else {
     std::string reduction_code;
-    for (int offset = half_slices / 2; offset > 0; offset >>= 1) {
-      absl::StrAppend(&reduction_code, "  if (tid < ", offset,
-                      ") { shared_sum[tid] += shared_sum[tid + ", offset,
+    for (int rem = half_slices; rem > 1;) {
+      int half = rem / 2;
+      int ceil_half = (rem + 1) / 2;
+      absl::StrAppend(&reduction_code, "  if (tid < ", half,
+                      ") { shared_sum[tid] += shared_sum[tid + ", ceil_half,
                       "]; }\n  ucl::SyncThreads<WorkGroup, Local>();\n");
+      rem = ceil_half;
     }
     sum_sq_code =
         absl::StrCat(R"(  int tid = ucl::GetLocalId<2>();
