@@ -9,7 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <optional>
-#include <thread>
+#include <thread>  // NOLINT(build/c++11)
 #include <vector>
 
 #include "DSP/QnnDspBackend.h"  // from @qairt
@@ -25,6 +25,9 @@
 #include "QnnProperty.h"  // from @qairt
 #include <gtest/gtest.h>
 #include "absl/base/no_destructor.h"  // from @com_google_absl
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/time/time.h"  // from @com_google_absl
 #include "litert/vendors/qualcomm/core/backends/backend_utils.h"
 #include "litert/vendors/qualcomm/core/common.h"
 #include "litert/vendors/qualcomm/core/schema/soc_table.h"
@@ -66,7 +69,7 @@ Qnn_ErrorHandle_t MockSetPowerConfig(
       captured_configs->emplace_back(*power_configs[i]);
     }
   }
-  set_power_config_call_count.fetch_add(1);
+  set_power_config_call_count.fetch_add(1, std::memory_order_acq_rel);
   return QNN_SUCCESS;
 }
 
@@ -162,7 +165,7 @@ class DspBackendPerfParamTest : public testing::TestWithParam<DspPerfParams> {
  public:
   void SetUp() override {
     captured_configs->clear();
-    set_power_config_call_count.store(0);
+    set_power_config_call_count.store(0, std::memory_order_release);
     handle_ = CreateDLHandle(DspBackend::GetLibraryName());
     if (!handle_) GTEST_SKIP();
 
@@ -422,10 +425,12 @@ TEST_P(DspBackendPerfParamTest, ManualSameModeSkipsRevote) {
   DspBackend backend(&qnn_api_copy_);
 
   ASSERT_TRUE(backend.Init(options, std::nullopt));
-  const int calls_after_init = set_power_config_call_count.load();
+  const int calls_after_init =
+      set_power_config_call_count.load(std::memory_order_acquire);
 
   EXPECT_TRUE(backend.SetPerformanceMode(options));
-  EXPECT_EQ(set_power_config_call_count.load(), calls_after_init);
+  EXPECT_EQ(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_init);
 }
 
 TEST_P(DspBackendPerfParamTest, AutoSchedulesVotePerInference) {
@@ -437,14 +442,17 @@ TEST_P(DspBackendPerfParamTest, AutoSchedulesVotePerInference) {
 
   ASSERT_TRUE(backend.Init(options, std::nullopt));
 
-  const int calls_after_init = set_power_config_call_count.load();
+  const int calls_after_init =
+      set_power_config_call_count.load(std::memory_order_acquire);
   EXPECT_TRUE(backend.SetPerformanceMode(options));
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  EXPECT_EQ(set_power_config_call_count.load(), calls_after_init);
+  EXPECT_EQ(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_init);
 
   backend.ScheduleUpVote();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  EXPECT_EQ(set_power_config_call_count.load(), calls_after_init + 1);
+  EXPECT_EQ(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_init + 1);
   EXPECT_TRUE(LastVoteIsUpVoteTo(params.expected_target_voltage));
 }
 
@@ -452,7 +460,7 @@ class DspBackendPerfTest : public testing::Test {
  public:
   void SetUp() override {
     captured_configs->clear();
-    set_power_config_call_count.store(0);
+    set_power_config_call_count.store(0, std::memory_order_release);
     handle_ = CreateDLHandle(DspBackend::GetLibraryName());
     if (!handle_) GTEST_SKIP();
 
@@ -479,11 +487,13 @@ TEST_F(DspBackendPerfTest, ManualModeChangeRevotes) {
   DspBackend backend(&qnn_api_copy_);
 
   ASSERT_TRUE(backend.Init(options, std::nullopt));
-  const int calls_after_init = set_power_config_call_count.load();
+  const int calls_after_init =
+      set_power_config_call_count.load(std::memory_order_acquire);
 
   options.SetDspPerformanceMode(DspPerformanceMode::kBurst);
   EXPECT_TRUE(backend.SetPerformanceMode(options));
-  EXPECT_GT(set_power_config_call_count.load(), calls_after_init);
+  EXPECT_GT(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_init);
   EXPECT_TRUE(LastVoteIsUpVoteTo(DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER));
 }
 
@@ -494,11 +504,13 @@ TEST_F(DspBackendPerfTest, DefaultModeSchedulesDownvote) {
   DspBackend backend(&qnn_api_copy_);
 
   ASSERT_TRUE(backend.Init(options, std::nullopt));
-  const int calls_after_init = set_power_config_call_count.load();
+  const int calls_after_init =
+      set_power_config_call_count.load(std::memory_order_acquire);
 
   Options default_options;  // kDefault
   EXPECT_TRUE(backend.SetPerformanceMode(default_options));
-  EXPECT_GT(set_power_config_call_count.load(), calls_after_init);
+  EXPECT_GT(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_init);
   EXPECT_TRUE(LastVoteIsDownVote());
 }
 
@@ -511,13 +523,15 @@ TEST_F(DspBackendPerfTest, AutoDefaultModeSchedulesDownvote) {
   ASSERT_TRUE(backend.Init(options, std::nullopt));
   backend.ScheduleUpVote();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  const int calls_after_upvote = set_power_config_call_count.load();
+  const int calls_after_upvote =
+      set_power_config_call_count.load(std::memory_order_acquire);
 
   Options default_options;
   default_options.SetDspPerfCtrlMode(DspPerfCtrlMode::kAuto);
   EXPECT_TRUE(backend.SetPerformanceMode(default_options));
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
-  EXPECT_GT(set_power_config_call_count.load(), calls_after_upvote);
+  EXPECT_GT(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_upvote);
   EXPECT_TRUE(LastVoteIsDownVote());
 }
 
@@ -532,11 +546,13 @@ TEST_F(DspBackendPerfTest, ManualBurstDefaultBurstRevotes) {
   Options default_options;
   default_options.SetDspPerfCtrlMode(DspPerfCtrlMode::kManual);
   EXPECT_TRUE(backend.SetPerformanceMode(default_options));
-  const int calls_after_downvote = set_power_config_call_count.load();
+  const int calls_after_downvote =
+      set_power_config_call_count.load(std::memory_order_acquire);
   EXPECT_TRUE(LastVoteIsDownVote());
 
   EXPECT_TRUE(backend.SetPerformanceMode(options));
-  EXPECT_GT(set_power_config_call_count.load(), calls_after_downvote);
+  EXPECT_GT(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_downvote);
   EXPECT_TRUE(LastVoteIsUpVoteTo(DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER));
 }
 
@@ -547,18 +563,214 @@ TEST_F(DspBackendPerfTest, AutoSchedulesUpAndDownVotes) {
   DspBackend backend(&qnn_api_copy_);
 
   ASSERT_TRUE(backend.Init(options, std::nullopt));
-  const int calls_after_init = set_power_config_call_count.load();
+  const int calls_after_init =
+      set_power_config_call_count.load(std::memory_order_acquire);
 
   backend.ScheduleUpVote();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  const int calls_after_upvote = set_power_config_call_count.load();
+  const int calls_after_upvote =
+      set_power_config_call_count.load(std::memory_order_acquire);
   EXPECT_GT(calls_after_upvote, calls_after_init);
   EXPECT_TRUE(LastVoteIsUpVoteTo(DCVS_VOLTAGE_VCORNER_SVS));
 
   backend.ScheduleDownVote();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  EXPECT_GT(set_power_config_call_count.load(), calls_after_upvote);
+  EXPECT_GT(set_power_config_call_count.load(std::memory_order_acquire),
+            calls_after_upvote);
   EXPECT_TRUE(LastVoteIsDownVote());
+}
+
+// Thread-safe fake DSP infrastructure for host-runnable concurrency tests
+// (independent of dynamic libQnnDsp.so availability).
+struct FakeDspPerfState {
+  bool HasUpVote() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex) {
+    return upvote_calls >= 1;
+  }
+
+  absl::Mutex mutex;
+  int create_calls ABSL_GUARDED_BY(mutex) = 0;
+  int destroy_calls ABSL_GUARDED_BY(mutex) = 0;
+  int upvote_calls ABSL_GUARDED_BY(mutex) = 0;
+  int downvote_calls ABSL_GUARDED_BY(mutex) = 0;
+  bool last_is_downvote ABSL_GUARDED_BY(mutex) = false;
+  QnnDspPerfInfrastructure_VoltageCorner_t last_target_corner
+      ABSL_GUARDED_BY(mutex) = DCVS_VOLTAGE_CORNER_DISABLE;
+  struct _QnnDevice_Infrastructure_t infra{};
+};
+
+FakeDspPerfState*& ActiveFakeDspPerfState() {
+  static FakeDspPerfState* state = nullptr;
+  return state;
+}
+
+Qnn_ErrorHandle_t FakeDspCreatePowerConfigId(uint32_t* power_config_id) {
+  auto* state = ActiveFakeDspPerfState();
+  absl::MutexLock lock(state->mutex);
+  ++state->create_calls;
+  *power_config_id = 77;
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t FakeDspDestroyPowerConfigId(uint32_t) {
+  auto* state = ActiveFakeDspPerfState();
+  absl::MutexLock lock(state->mutex);
+  ++state->destroy_calls;
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t FakeDspSetPowerConfig(
+    uint32_t, const QnnDspPerfInfrastructure_PowerConfig_t** power_configs) {
+  auto* state = ActiveFakeDspPerfState();
+  absl::MutexLock lock(state->mutex);
+  bool saw_power_mode = false;
+  bool is_downvote = false;
+  if (power_configs != nullptr) {
+    for (size_t i = 0; power_configs[i] != nullptr; ++i) {
+      constexpr auto kVoltageCornerConfig =
+          QNN_DSP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_VOLTAGE_CORNER;
+      const auto cfg = power_configs[i]->config;
+      if (cfg == kVoltageCornerConfig) {
+        // Index 2 is the target corner in DspPerfControl::SetPowerConfigs.
+        if (i == 2) {
+          state->last_target_corner =
+              power_configs[i]->dcvsVoltageCornerTargetConfig;
+        }
+      } else if (
+          cfg ==
+          QNN_DSP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_POWER_MODE) {
+        saw_power_mode = true;
+        is_downvote = power_configs[i]->dcvsPowerModeConfig ==
+                      QNN_DSP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE;
+      }
+    }
+  }
+  if (saw_power_mode) {
+    state->last_is_downvote = is_downvote;
+    if (is_downvote) {
+      ++state->downvote_calls;
+    } else {
+      ++state->upvote_calls;
+    }
+  }
+  return QNN_SUCCESS;
+}
+
+Qnn_ErrorHandle_t FakeDspGetInfrastructure(
+    const QnnDevice_Infrastructure_t* infra) {
+  *const_cast<QnnDevice_Infrastructure_t*>(infra) =
+      &ActiveFakeDspPerfState()->infra;
+  return QNN_SUCCESS;
+}
+
+struct ScopedFakeDspPerfState {
+  explicit ScopedFakeDspPerfState(QNN_INTERFACE_VER_TYPE& api) {
+    state.infra.createPowerConfigId = FakeDspCreatePowerConfigId;
+    state.infra.destroyPowerConfigId = FakeDspDestroyPowerConfigId;
+    state.infra.setPowerConfig = FakeDspSetPowerConfig;
+    ActiveFakeDspPerfState() = &state;
+
+    api.backendCreate = MockBackendCreate;
+    api.backendFree = MockBackendFree;
+    api.deviceGetInfrastructure = FakeDspGetInfrastructure;
+  }
+
+  ~ScopedFakeDspPerfState() { ActiveFakeDspPerfState() = nullptr; }
+
+  FakeDspPerfState state;
+};
+
+TEST(DspBackendConcurrencyTest,
+     AutoToManualCancelsPendingDownvoteAndAppliesManualUpVote) {
+  QNN_INTERFACE_VER_TYPE api{};
+  ScopedFakeDspPerfState fake(api);
+
+  Options auto_burst;
+  auto_burst.SetLogLevel(LogLevel::kOff);
+  auto_burst.SetDspPerformanceMode(DspPerformanceMode::kBurst);
+  auto_burst.SetDspPerfCtrlMode(DspPerfCtrlMode::kAuto);
+
+  DspBackend backend(&api);
+  ASSERT_TRUE(backend.Init(auto_burst, std::nullopt));
+
+  backend.ScheduleUpVote();
+  {
+    absl::MutexLock lock(fake.state.mutex);
+    ASSERT_TRUE(fake.state.mutex.AwaitWithTimeout(
+        absl::Condition(&fake.state, &FakeDspPerfState::HasUpVote),
+        absl::Seconds(2)));
+  }
+
+  backend.ScheduleDownVote();  // Debounced 300ms in burst mode.
+
+  Options manual_burst = auto_burst;
+  manual_burst.SetDspPerfCtrlMode(DspPerfCtrlMode::kManual);
+  EXPECT_TRUE(backend.SetPerformanceMode(manual_burst));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  absl::MutexLock lock(fake.state.mutex);
+  EXPECT_EQ(fake.state.downvote_calls, 0);
+  EXPECT_GE(fake.state.upvote_calls, 2);
+  EXPECT_FALSE(fake.state.last_is_downvote);
+  EXPECT_EQ(fake.state.last_target_corner,
+            DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER);
+}
+
+TEST(DspBackendConcurrencyTest, ConcurrentSetPerformanceModeAndVotingThread) {
+  QNN_INTERFACE_VER_TYPE api{};
+  ScopedFakeDspPerfState fake(api);
+
+  {
+    Options init_options;
+    init_options.SetLogLevel(LogLevel::kOff);
+    init_options.SetDspPerformanceMode(DspPerformanceMode::kPowerSaver);
+    init_options.SetDspPerfCtrlMode(DspPerfCtrlMode::kAuto);
+
+    DspBackend backend(&api);
+    ASSERT_TRUE(backend.Init(init_options, std::nullopt));
+
+    std::atomic<bool> stop{false};
+    std::thread voter([&]() {
+      while (!stop.load(std::memory_order_acquire)) {
+        backend.ScheduleUpVote();
+        backend.ScheduleDownVote();
+        std::this_thread::yield();
+      }
+    });
+
+    std::thread reconfigurer([&]() {
+      const DspPerformanceMode modes[] = {
+          DspPerformanceMode::kPowerSaver,
+          DspPerformanceMode::kBalanced,
+          DspPerformanceMode::kBurst,
+          DspPerformanceMode::kDefault,
+      };
+      for (int i = 0; i < 40; ++i) {
+        Options opt;
+        opt.SetDspPerformanceMode(modes[i % 4]);
+        opt.SetDspPerfCtrlMode((i % 2 == 0) ? DspPerfCtrlMode::kAuto
+                                            : DspPerfCtrlMode::kManual);
+        EXPECT_TRUE(backend.SetPerformanceMode(opt));
+      }
+    });
+
+    reconfigurer.join();
+    stop.store(true, std::memory_order_release);
+    voter.join();
+
+    Options final_manual_burst;
+    final_manual_burst.SetDspPerformanceMode(DspPerformanceMode::kBurst);
+    final_manual_burst.SetDspPerfCtrlMode(DspPerfCtrlMode::kManual);
+    ASSERT_TRUE(backend.SetPerformanceMode(final_manual_burst));
+
+    absl::MutexLock lock(fake.state.mutex);
+    EXPECT_FALSE(fake.state.last_is_downvote);
+    EXPECT_EQ(fake.state.last_target_corner,
+              DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER);
+  }
+
+  absl::MutexLock lock(fake.state.mutex);
+  EXPECT_EQ(fake.state.destroy_calls, 1);
+  EXPECT_TRUE(fake.state.last_is_downvote);
 }
 
 }  // namespace

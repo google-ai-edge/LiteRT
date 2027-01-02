@@ -47,9 +47,9 @@ TEST(VotingThreadTest, UpvoteCancelsPendingDownvote) {
   std::atomic<int> up_count{0}, down_count{0};
   VotingThread vt([&](VotingThread::VoteType v) {
     if (v == VotingThread::VoteType::kUpVote)
-      up_count.fetch_add(1);
+      up_count.fetch_add(1, std::memory_order_relaxed);
     else
-      down_count.fetch_add(1);
+      down_count.fetch_add(1, std::memory_order_relaxed);
   });
 
   vt.Enqueue(VotingThread::VoteType::kUpVote);
@@ -60,20 +60,22 @@ TEST(VotingThreadTest, UpvoteCancelsPendingDownvote) {
   vt.Enqueue(VotingThread::VoteType::kUpVote);
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-  EXPECT_EQ(up_count.load(), 2);
-  EXPECT_EQ(down_count.load(), 0);
+  EXPECT_EQ(up_count.load(std::memory_order_relaxed), 2);
+  EXPECT_EQ(down_count.load(std::memory_order_relaxed), 0);
 }
 
 TEST(VotingThreadTest, DebounceDownvoteFiresAfterTimeout) {
   std::atomic<int> down_count{0};
   VotingThread vt([&](VotingThread::VoteType v) {
-    if (v == VotingThread::VoteType::kDownVote) down_count.fetch_add(1);
+    if (v == VotingThread::VoteType::kDownVote) {
+      down_count.fetch_add(1, std::memory_order_relaxed);
+    }
   });
 
   vt.Enqueue(VotingThread::VoteType::kDownVote, /*debounce=*/true);
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
-  EXPECT_EQ(down_count.load(), 1);
+  EXPECT_EQ(down_count.load(std::memory_order_relaxed), 1);
 }
 
 TEST(VotingThreadTest, DestructWithPendingVoteJoinsCleanly) {
@@ -82,6 +84,28 @@ TEST(VotingThreadTest, DestructWithPendingVoteJoinsCleanly) {
     vt.Enqueue(VotingThread::VoteType::kDownVote, /*debounce=*/true);
   }
   SUCCEED();
+}
+
+TEST(VotingThreadTest, CancelPendingDropsDebouncedDownvote) {
+  std::atomic<int> up_count{0};
+  std::atomic<int> down_count{0};
+  VotingThread vt([&](VotingThread::VoteType v) {
+    if (v == VotingThread::VoteType::kUpVote) {
+      up_count.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      down_count.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+
+  vt.Enqueue(VotingThread::VoteType::kUpVote);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  vt.Enqueue(VotingThread::VoteType::kDownVote, /*debounce=*/true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  vt.CancelPending();
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+  EXPECT_EQ(up_count.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(down_count.load(std::memory_order_relaxed), 0);
 }
 
 }  // namespace

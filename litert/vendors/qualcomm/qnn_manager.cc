@@ -43,6 +43,7 @@
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_split.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -132,7 +133,119 @@ Expected<absl::Span<const QnnSystemInterface_t*>> LoadSystemProvidersFromLib(
   return absl::MakeSpan(interface_providers, num_providers);
 }
 
+template <typename ModeT, typename CtrlModeT>
+void MergeBackendPerformanceOptions(ModeT& mode, CtrlModeT& ctrl_mode,
+                                    ModeT requested_mode,
+                                    CtrlModeT requested_ctrl_mode) {
+  const int current_tier = GetPerformanceModeTier(mode);
+  const int requested_tier = GetPerformanceModeTier(requested_mode);
+  if (requested_tier > current_tier) {
+    mode = requested_mode;
+    ctrl_mode = requested_ctrl_mode;
+    return;
+  }
+  if (requested_mode == mode && mode != ModeT::kDefault &&
+      ctrl_mode == CtrlModeT::kAuto &&
+      requested_ctrl_mode == CtrlModeT::kManual) {
+    ctrl_mode = CtrlModeT::kManual;
+  }
+}
+
 }  // namespace
+
+int GetPerformanceModeTier(::qnn::HtpPerformanceMode mode) {
+  switch (mode) {
+    case ::qnn::HtpPerformanceMode::kDefault:
+      return 0;
+    case ::qnn::HtpPerformanceMode::kExtremePowerSaver:
+      return 1;
+    case ::qnn::HtpPerformanceMode::kLowPowerSaver:
+      return 2;
+    case ::qnn::HtpPerformanceMode::kPowerSaver:
+      return 3;
+    case ::qnn::HtpPerformanceMode::kHighPowerSaver:
+      return 4;
+    case ::qnn::HtpPerformanceMode::kLowBalanced:
+      return 5;
+    case ::qnn::HtpPerformanceMode::kBalanced:
+      return 6;
+    case ::qnn::HtpPerformanceMode::kHighPerformance:
+      return 7;
+    case ::qnn::HtpPerformanceMode::kSustainedHighPerformance:
+      return 8;
+    case ::qnn::HtpPerformanceMode::kBurst:
+      return 9;
+    default:
+      return 0;
+  }
+}
+
+int GetPerformanceModeTier(::qnn::DspPerformanceMode mode) {
+  switch (mode) {
+    case ::qnn::DspPerformanceMode::kDefault:
+      return 0;
+    case ::qnn::DspPerformanceMode::kLowPowerSaver:
+      return 2;
+    case ::qnn::DspPerformanceMode::kPowerSaver:
+      return 3;
+    case ::qnn::DspPerformanceMode::kHighPowerSaver:
+      return 4;
+    case ::qnn::DspPerformanceMode::kLowBalanced:
+      return 5;
+    case ::qnn::DspPerformanceMode::kBalanced:
+      return 6;
+    case ::qnn::DspPerformanceMode::kHighPerformance:
+      return 7;
+    case ::qnn::DspPerformanceMode::kSustainedHighPerformance:
+      return 8;
+    case ::qnn::DspPerformanceMode::kBurst:
+      return 9;
+    default:
+      return 0;
+  }
+}
+
+RuntimePerformanceOptions MergeRuntimePerformanceOptions(
+    const RuntimePerformanceOptions& current,
+    const RuntimePerformanceOptions& requested) {
+  RuntimePerformanceOptions merged = current;
+  MergeBackendPerformanceOptions(
+      merged.htp_performance_mode, merged.htp_perf_ctrl_mode,
+      requested.htp_performance_mode, requested.htp_perf_ctrl_mode);
+  MergeBackendPerformanceOptions(
+      merged.dsp_performance_mode, merged.dsp_perf_ctrl_mode,
+      requested.dsp_performance_mode, requested.dsp_perf_ctrl_mode);
+  return merged;
+}
+
+RuntimePerformanceOptions ExtractRuntimePerformanceOptions(
+    const ::qnn::Options& options) {
+  RuntimePerformanceOptions perf_options;
+  perf_options.htp_performance_mode = options.GetHtpPerformanceMode();
+  perf_options.htp_perf_ctrl_mode = options.GetHtpPerfCtrlMode();
+  perf_options.dsp_performance_mode = options.GetDspPerformanceMode();
+  perf_options.dsp_perf_ctrl_mode = options.GetDspPerfCtrlMode();
+  return perf_options;
+}
+
+void ApplyRuntimePerformanceOptions(
+    const RuntimePerformanceOptions& perf_options, ::qnn::Options& options) {
+  options.SetHtpPerformanceMode(perf_options.htp_performance_mode);
+  options.SetHtpPerfCtrlMode(perf_options.htp_perf_ctrl_mode);
+  options.SetDspPerformanceMode(perf_options.dsp_performance_mode);
+  options.SetDspPerfCtrlMode(perf_options.dsp_perf_ctrl_mode);
+}
+
+RuntimePerformanceOptions QnnManager::GetRuntimePerformanceOptions() const {
+  absl::MutexLock lock(runtime_perf_options_mutex_);
+  return runtime_perf_options_;
+}
+
+void QnnManager::SetRuntimePerformanceOptions(
+    const RuntimePerformanceOptions& runtime_perf_options) {
+  absl::MutexLock lock(runtime_perf_options_mutex_);
+  runtime_perf_options_ = runtime_perf_options;
+}
 
 LiteRtStatus QnnManager::LoadSharedLibHelper(absl::string_view path,
                                              bool needs_global_symbols,
@@ -499,6 +612,10 @@ LiteRtStatus QnnManager::Init(std::optional<std::string> shared_library_dir,
                               const ::qnn::Options& options) {
   shared_library_dir_ = shared_library_dir;
   options_ = options;
+  {
+    absl::MutexLock lock(runtime_perf_options_mutex_);
+    runtime_perf_options_ = ExtractRuntimePerformanceOptions(options_);
+  }
   auto backend_type = options_.GetBackendType();
 
   // Determine ADSP library directory:
@@ -687,10 +804,11 @@ Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
 
   auto* qnn_configs = const_cast<const QnnContext_Config_t**>(configs.data());
   Qnn_ContextHandle_t context_handle;
+  const RuntimePerformanceOptions perf_options = GetRuntimePerformanceOptions();
   const bool vote_during_load =
       options_.GetBackendType() == ::qnn::BackendType::kHtpBackend &&
-      options_.GetHtpPerfCtrlMode() == ::qnn::HtpPerfCtrlMode::kAuto &&
-      options_.GetHtpPerformanceMode() != ::qnn::HtpPerformanceMode::kDefault;
+      perf_options.htp_perf_ctrl_mode == ::qnn::HtpPerfCtrlMode::kAuto &&
+      perf_options.htp_performance_mode != ::qnn::HtpPerformanceMode::kDefault;
   if (vote_during_load) {
     qnn_backend.UpVote();
   }

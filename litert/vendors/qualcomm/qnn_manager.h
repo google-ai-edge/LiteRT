@@ -32,7 +32,9 @@
 #include "QnnTypes.h"  // from @qairt
 #include "System/QnnSystemContext.h"  // from @qairt
 #include "System/QnnSystemInterface.h"  // from @qairt
+#include "absl/base/thread_annotations.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"  // from @com_google_absl
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -72,6 +74,48 @@ namespace internal {
 std::string Dump(const QnnManager& qnn);
 
 }  // namespace internal
+
+struct RuntimePerformanceOptions {
+  ::qnn::HtpPerformanceMode htp_performance_mode =
+      ::qnn::HtpPerformanceMode::kDefault;
+  ::qnn::HtpPerfCtrlMode htp_perf_ctrl_mode = ::qnn::HtpPerfCtrlMode::kManual;
+  ::qnn::DspPerformanceMode dsp_performance_mode =
+      ::qnn::DspPerformanceMode::kDefault;
+  ::qnn::DspPerfCtrlMode dsp_perf_ctrl_mode = ::qnn::DspPerfCtrlMode::kManual;
+
+  friend constexpr bool operator==(
+      const RuntimePerformanceOptions& lhs,
+      const RuntimePerformanceOptions& rhs) noexcept {
+    return lhs.htp_performance_mode == rhs.htp_performance_mode &&
+           lhs.htp_perf_ctrl_mode == rhs.htp_perf_ctrl_mode &&
+           lhs.dsp_performance_mode == rhs.dsp_performance_mode &&
+           lhs.dsp_perf_ctrl_mode == rhs.dsp_perf_ctrl_mode;
+  }
+  friend constexpr bool operator!=(
+      const RuntimePerformanceOptions& lhs,
+      const RuntimePerformanceOptions& rhs) noexcept {
+    return !(lhs == rhs);
+  }
+};
+
+// Returns explicit performance tier rank (0 = kDefault, 9 = kBurst).
+// Raw enum values are not monotonic by performance (e.g. kBalanced > kBurst).
+int GetPerformanceModeTier(::qnn::HtpPerformanceMode mode);
+int GetPerformanceModeTier(::qnn::DspPerformanceMode mode);
+
+// Merges `requested` into `current` without downgrading an active higher
+// performance tier. Only updates `perf_ctrl_mode` when upgrading that
+// backend's mode or keeping the same non-default mode while upgrading
+// `kAuto` -> `kManual`.
+RuntimePerformanceOptions MergeRuntimePerformanceOptions(
+    const RuntimePerformanceOptions& current,
+    const RuntimePerformanceOptions& requested);
+
+RuntimePerformanceOptions ExtractRuntimePerformanceOptions(
+    const ::qnn::Options& options);
+
+void ApplyRuntimePerformanceOptions(
+    const RuntimePerformanceOptions& perf_options, ::qnn::Options& options);
 
 class QnnManager {
   friend std::string internal::Dump(const QnnManager& qnn);
@@ -127,6 +171,11 @@ class QnnManager {
 
   const ::qnn::Options& GetOptions() const { return options_; }
 
+  RuntimePerformanceOptions GetRuntimePerformanceOptions() const;
+
+  void SetRuntimePerformanceOptions(
+      const RuntimePerformanceOptions& runtime_perf_options);
+
   ::qnn::SdkVersion GetSdkVersion() const { return sdk_version_; }
 
  private:
@@ -177,6 +226,9 @@ class QnnManager {
   const QnnSystemInterface_t* system_interface_ = nullptr;
 
   ::qnn::Options options_;
+  mutable absl::Mutex runtime_perf_options_mutex_;
+  RuntimePerformanceOptions runtime_perf_options_
+      ABSL_GUARDED_BY(runtime_perf_options_mutex_);
   std::optional<std::string> shared_library_dir_;
   ::qnn::SdkVersion sdk_version_{};
 };

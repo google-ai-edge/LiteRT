@@ -27,6 +27,7 @@
 #include <ios>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -94,28 +95,18 @@ std::filesystem::path GetTensorDumpFolder(const ::qnn::Options& options) {
   return std::filesystem::path(std::string(dump_dir));
 }
 
-bool IsPerformanceModeSet(const ::qnn::Options& options,
-                          ::qnn::BackendType backend_type) {
+bool IsAutoPerfCtrlMode(
+    const litert::qnn::RuntimePerformanceOptions& perf_options,
+    ::qnn::BackendType backend_type) {
   switch (backend_type) {
     case ::qnn::BackendType::kHtpBackend:
-      return options.GetHtpPerformanceMode() !=
-             ::qnn::HtpPerformanceMode::kDefault;
+      return perf_options.htp_performance_mode !=
+                 ::qnn::HtpPerformanceMode::kDefault &&
+             perf_options.htp_perf_ctrl_mode == ::qnn::HtpPerfCtrlMode::kAuto;
     case ::qnn::BackendType::kDspBackend:
-      return options.GetDspPerformanceMode() !=
-             ::qnn::DspPerformanceMode::kDefault;
-    default:
-      return false;
-  }
-}
-
-bool IsAutoPerfCtrlMode(const ::qnn::Options& options,
-                        ::qnn::BackendType backend_type) {
-  if (!IsPerformanceModeSet(options, backend_type)) return false;
-  switch (backend_type) {
-    case ::qnn::BackendType::kHtpBackend:
-      return options.GetHtpPerfCtrlMode() == ::qnn::HtpPerfCtrlMode::kAuto;
-    case ::qnn::BackendType::kDspBackend:
-      return options.GetDspPerfCtrlMode() == ::qnn::DspPerfCtrlMode::kAuto;
+      return perf_options.dsp_performance_mode !=
+                 ::qnn::DspPerformanceMode::kDefault &&
+             perf_options.dsp_perf_ctrl_mode == ::qnn::DspPerfCtrlMode::kAuto;
     default:
       return false;
   }
@@ -204,9 +195,12 @@ LiteRtDispatchInvocationContextT::LiteRtDispatchInvocationContextT(
 }
 
 LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
-  const ::qnn::Options& options =
-      run_options_.has_value() ? *run_options_ : qnn_manager_.GetOptions();
-  if (IsAutoPerfCtrlMode(options, qnn_manager_.GetOptions().GetBackendType())) {
+  const litert::qnn::RuntimePerformanceOptions perf_options =
+      run_options_.has_value()
+          ? litert::qnn::ExtractRuntimePerformanceOptions(*run_options_)
+          : qnn_manager_.GetRuntimePerformanceOptions();
+  if (IsAutoPerfCtrlMode(perf_options,
+                         qnn_manager_.GetOptions().GetBackendType())) {
     qnn_backend_.ScheduleDownVote();
   }
 }
@@ -460,6 +454,10 @@ Expected<void> LiteRtDispatchInvocationContextT::AttachBuffer(
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                         "Host tensor buffer is too large for QNN");
     }
+    if (host_memory_addr == nullptr) {
+      return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                        "Host tensor buffer memory is null");
+    }
     void* data = static_cast<void*>(static_cast<uint8_t*>(host_memory_addr) +
                                     tensor_buffer_offset);
     if (tensor.version == QNN_TENSOR_VERSION_1) {
@@ -540,13 +538,15 @@ Expected<void> LiteRtDispatchInvocationContextT::Execute() {
     }
     *(outputs + i) = outputs_.at(i).GetQnnTensor();
   }
-  const ::qnn::Options& options =
-      run_options_.has_value() ? *run_options_ : qnn_manager_.GetOptions();
+  const litert::qnn::RuntimePerformanceOptions perf_options =
+      run_options_.has_value()
+          ? litert::qnn::ExtractRuntimePerformanceOptions(*run_options_)
+          : qnn_manager_.GetRuntimePerformanceOptions();
 
   // Auto mode does per-inference upvote + debounced downvote. Manual mode
   // upvotes when its options are applied in SetOptions().
-  const bool auto_mode =
-      IsAutoPerfCtrlMode(options, qnn_manager_.GetOptions().GetBackendType());
+  const bool auto_mode = IsAutoPerfCtrlMode(
+      perf_options, qnn_manager_.GetOptions().GetBackendType());
   if (auto_mode) {
     qnn_backend_.ScheduleUpVote();
   }
@@ -681,7 +681,10 @@ Expected<void> LiteRtDispatchInvocationContextT::SetOptions(
     LiteRtOptions options) {
   if (options == nullptr) {
     run_options_ = std::nullopt;
-    if (!qnn_backend_.SetPerformanceMode(qnn_manager_.GetOptions())) {
+    ::qnn::Options default_options;
+    litert::qnn::ApplyRuntimePerformanceOptions(
+        qnn_manager_.GetRuntimePerformanceOptions(), default_options);
+    if (!qnn_backend_.SetPerformanceMode(default_options)) {
       return Unexpected(kLiteRtStatusErrorRuntimeFailure,
                         "Failed to reset performance mode.");
     }

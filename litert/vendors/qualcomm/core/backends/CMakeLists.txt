@@ -27,12 +27,14 @@ target_include_directories(qnn_backends
 
 target_link_libraries(qnn_backends
     PUBLIC
+        absl::core_headers
         absl::status
         absl::statusor
         absl::strings
         absl::str_format
         absl::span
         absl::string_view
+        absl::synchronization
         qnn_soc_table
         qnn_common
     PRIVATE
