@@ -153,10 +153,12 @@ cc_test(
     name = "dispatch_delegate_kernel_test",
     srcs = ["dispatch_delegate_kernel_test.cc"],
     deps = [
-        ":dispatch_delegate",
         ":dispatch_delegate_kernel",
+        "//litert/c:litert_common",
         "//litert/c:litert_environment",
+        "//litert/c:litert_event_type",
         "//litert/core:dispatch_op_schema",
+        "//litert/runtime:event",
         "@com_google_googletest//:gtest_main",
     ],
 )

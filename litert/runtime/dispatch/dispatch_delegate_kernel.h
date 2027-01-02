@@ -39,6 +39,7 @@
 #include "tflite/c/common.h"
 
 class LiteRtExternalLiteRtBufferContextT;
+struct LiteRtEventT;
 
 namespace litert::internal {
 
@@ -48,6 +49,11 @@ Expected<LiteRtMemBuffer> BuildExecutableBytecodeBuffer(
     const DispatchOpOptions& dispatch_options, const void* alloc_base,
     int alloc_base_fd, size_t alloc_base_file_offset, size_t alloc_base_size,
     bool has_alloc_base_file_region);
+
+// Returns true if `event` has completed (or cannot be queried, to avoid
+// leaking deferred buffer handles) and its associated buffer handle may be
+// released. Uses non-blocking `IsSignaled()` for custom and sync-fence events.
+bool IsEventReadyForDeferredUnregistration(LiteRtEventT& event);
 
 // A TFL kernel that the interpreter calls to dispatch execution through the
 // Dispatch API.

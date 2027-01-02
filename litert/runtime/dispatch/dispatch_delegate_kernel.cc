@@ -23,7 +23,6 @@
 #include <iterator>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -887,7 +886,7 @@ DispatchDelegateKernel::GetBufferRequirements(int node_idx,
           [&litert_tensor_type]() -> std::string {
             std::string dims;
             for (int i = 0; i < litert_tensor_type.layout.rank; ++i) {
-              if (i > 0) dims += ",";
+              if (i > 0) dims += ',';
               dims += std::to_string(litert_tensor_type.layout.dimensions[i]);
             }
             return dims;
@@ -948,6 +947,24 @@ Expected<void> DispatchDelegateKernel::ComputeRequirements(
   return {};
 }
 
+bool IsEventReadyForDeferredUnregistration(LiteRtEventT& event) {
+  if (event.type == LiteRtEventTypeCustom ||
+      event.type == LiteRtEventTypeSyncFenceFd) {
+    auto signaled = event.IsSignaled();
+    if (!signaled) {
+      LITERT_LOG(LITERT_ERROR,
+                 "Failed to query signaled state for deferred unregistration "
+                 "event (type %d): %s",
+                 event.type, signaled.Error().Message().c_str());
+      // Keep ready = true to unregister the buffer and avoid a permanent
+      // resource leak.
+      return true;
+    }
+    return *signaled;
+  }
+  return event.Wait(0).HasValue();
+}
+
 void DispatchDelegateKernel::ProcessDeferredUnregistrations() {
   auto it = deferred_unregistrations_.begin();
   while (it != deferred_unregistrations_.end()) {
@@ -955,7 +972,7 @@ void DispatchDelegateKernel::ProcessDeferredUnregistrations() {
     auto& info = it->second;
     if (info.out_fence_buffer && info.out_fence_buffer->HasEvent()) {
       if (auto ev_res = info.out_fence_buffer->GetEvent(); ev_res && *ev_res) {
-        ready = (*ev_res)->Wait(0).HasValue();
+        ready = IsEventReadyForDeferredUnregistration(**ev_res);
       } else if (!ev_res) {
         LITERT_LOG(LITERT_ERROR,
                    "Failed to get event for deferred unregistration of tensor "
