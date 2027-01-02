@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include "absl/types/span.h"  // from @com_google_absl
 
@@ -31,6 +32,10 @@
 namespace litert::nvidia {
 
 inline constexpr int32_t kMaxUnnamedLogitsRows = 32;
+
+// The most operands that may follow the logits in a logits-prefix
+// concatenation (LogitsPrefixConcatAxis).
+inline constexpr size_t kMaxLogitsConcatOthers = 4;
 
 // Returns the row count of a static tensor shaped [1.., rows, width] with
 // 1 <= rows <= kMaxUnnamedLogitsRows and width > 0 (for rank 1, [width] has
@@ -88,6 +93,64 @@ inline bool UnnamedLogitsCandidate(absl::Span<const int32_t> embedding_dims,
     return false;
   }
   return true;
+}
+
+// Shape check for a CONCATENATION in the tail of FP32 logits lowering
+// (FindLogitsProducerBehind in tensorrt_graph_builder.cc): the logits are the
+// first operand and 1..kMaxLogitsConcatOthers further operands, such as the
+// final hidden state, follow them on the last axis of one output.
+//
+// Returns the non-negative concatenation axis when
+//  - the logits, every other operand and the output have equal ranks;
+//  - `axis` (negative values count from the end) is the last axis;
+//  - all dimensions are static and the leading ones are equal;
+//  - the output is one row block (LastAxisRows);
+//  - the output width is the logits width plus the widths of the others;
+// nullopt otherwise.
+inline std::optional<int32_t> LogitsPrefixConcatAxis(
+    absl::Span<const int32_t> logits_dims,
+    absl::Span<const std::vector<int32_t>> other_dims,
+    absl::Span<const int32_t> output_dims, int32_t axis) {
+  if (other_dims.empty() || other_dims.size() > kMaxLogitsConcatOthers) {
+    return std::nullopt;
+  }
+  const size_t rank = output_dims.size();
+  if (rank == 0 || logits_dims.size() != rank) {
+    return std::nullopt;
+  }
+  const int64_t last = static_cast<int64_t>(rank) - 1;
+  if ((axis < 0 ? axis + static_cast<int64_t>(rank) : axis) != last) {
+    return std::nullopt;
+  }
+  if (!LastAxisRows(output_dims).has_value()) {
+    return std::nullopt;
+  }
+  // The leading dimensions of the output are positive here (LastAxisRows).
+  const auto is_operand = [&](absl::Span<const int32_t> dims) {
+    if (dims.size() != rank || dims.back() <= 0) {
+      return false;
+    }
+    for (size_t d = 0; d + 1 < rank; ++d) {
+      if (dims[d] != output_dims[d]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!is_operand(logits_dims)) {
+    return std::nullopt;
+  }
+  int64_t width = logits_dims.back();
+  for (const std::vector<int32_t>& dims : other_dims) {
+    if (!is_operand(dims)) {
+      return std::nullopt;
+    }
+    width += dims.back();
+  }
+  if (width != output_dims.back()) {
+    return std::nullopt;
+  }
+  return static_cast<int32_t>(last);
 }
 
 }  // namespace litert::nvidia
