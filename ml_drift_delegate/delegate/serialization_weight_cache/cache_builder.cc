@@ -16,6 +16,11 @@
 
 #include <fcntl.h>  // IWYU pragma: keep b/332641196
 
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <cerrno>  // IWYU pragma: keep
 #include <cstddef>
 #include <cstdint>
@@ -61,6 +66,20 @@ bool IsInMemoryCachePath(const char* path) {
                   sizeof(ml_drift::kInMemoryCachePath) - 1);
 }
 
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+#if defined(ADDRESS_SANITIZER) || defined(__SANITIZE_ADDRESS__)
+constexpr bool kUseMmapStaging = false;
+#elif defined(__has_feature)
+constexpr bool kUseMmapStaging = !__has_feature(address_sanitizer);
+#else
+constexpr bool kUseMmapStaging = true;
+#endif
+// Minimum staging buffer size that uses anonymous mmap on macOS; smaller
+// buffers stay on the heap to avoid syscall/TLB overhead and retain ASan
+// byte-granular redzones.
+constexpr size_t kMmapStagingThresholdBytes = 256 * 1024;
+#endif
+
 }  // namespace
 
 // Checks if the given path is a special value to use an in-memory cache.
@@ -68,10 +87,102 @@ bool IsInMemoryCachePath(absl::string_view path) {
   return IsInMemoryCachePath(path.data());
 }
 
+CacheBuilder::StagingBuffer::~StagingBuffer() { Reset(); }
+
+CacheBuilder::StagingBuffer::StagingBuffer(StagingBuffer&& other) noexcept
+    : heap_data_(std::move(other.heap_data_))
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+      ,
+      mmap_data_(std::exchange(other.mmap_data_, nullptr)),
+      mmap_size_(std::exchange(other.mmap_size_, 0))
+#endif
+{
+}
+
+CacheBuilder::StagingBuffer& CacheBuilder::StagingBuffer::operator=(
+    StagingBuffer&& other) noexcept {
+  if (this == &other) {
+    return *this;
+  }
+  Reset();
+  heap_data_ = std::move(other.heap_data_);
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+  mmap_data_ = std::exchange(other.mmap_data_, nullptr);
+  mmap_size_ = std::exchange(other.mmap_size_, 0);
+#endif
+  return *this;
+}
+
+void CacheBuilder::StagingBuffer::Reset() {
+  heap_data_.reset();
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+  if (mmap_data_ != nullptr) {
+    munmap(mmap_data_, mmap_size_);
+    mmap_data_ = nullptr;
+    mmap_size_ = 0;
+  }
+#endif
+}
+
+void* CacheBuilder::StagingBuffer::aligned_data() const {
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+  if (mmap_data_ != nullptr) {
+    return mmap_data_;
+  }
+#endif
+  if (heap_data_ == nullptr) {
+    return nullptr;
+  }
+  return reinterpret_cast<void*>(Align(reinterpret_cast<size_t>(heap_data_.get()),
+                                       static_cast<size_t>(kMinAlignment)));
+}
+
+void* CacheBuilder::StagingBuffer::Allocate(size_t min_size,
+                                            size_t& allocated_capacity) {
+  Reset();
+  allocated_capacity = 0;
+  if (min_size == 0) {
+    return nullptr;
+  }
+  const size_t alignment = static_cast<size_t>(kMinAlignment);
+#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
+  if constexpr (kUseMmapStaging) {
+    if (min_size >= kMmapStagingThresholdBytes) {
+      const int64_t raw_page_size = sysconf(_SC_PAGESIZE);
+      if (raw_page_size > 0) {
+        const size_t page_size = static_cast<size_t>(raw_page_size);
+        if (page_size >= alignment && min_size <= SIZE_MAX - (page_size - 1)) {
+          const size_t mapped_size = Align(min_size, page_size);
+          void* mapped = mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, /*fd=*/-1,
+                              /*offset=*/0);
+          if (mapped != MAP_FAILED) {
+            mmap_data_ = mapped;
+            mmap_size_ = mapped_size;
+            allocated_capacity = mapped_size;
+            return mapped;
+          }
+        }
+      }
+    }
+  }
+#endif
+  if (min_size > SIZE_MAX - alignment) {
+    return nullptr;
+  }
+  uint8_t* ptr = new (std::nothrow) uint8_t[min_size + alignment];
+  if (ptr == nullptr) {
+    return nullptr;
+  }
+  heap_data_.reset(ptr);
+  allocated_capacity = min_size;
+  return aligned_data();
+}
+
 CacheBuilder::CacheBuilder(CacheBuilder&& other)
     : data_(std::move(other.data_)),
       header_base_offset_(std::move(other.header_base_offset_)),
-      capacity_(std::move(other.capacity_)),
+      capacity_(std::exchange(other.capacity_, 0)),
       build_segment_size_(std::move(other.build_segment_size_)),
       build_segment_start_(std::move(other.build_segment_start_)),
       first_write_done_(std::move(other.first_write_done_)),
@@ -79,9 +190,12 @@ CacheBuilder::CacheBuilder(CacheBuilder&& other)
       file_path_(std::move(other.file_path_)) {}
 
 CacheBuilder& CacheBuilder::operator=(CacheBuilder&& other) {
+  if (this == &other) {
+    return *this;
+  }
   data_ = std::move(other.data_);
   header_base_offset_ = std::move(other.header_base_offset_);
-  capacity_ = std::move(other.capacity_);
+  capacity_ = std::exchange(other.capacity_, 0);
   build_segment_size_ = std::move(other.build_segment_size_);
   build_segment_start_ = std::move(other.build_segment_start_);
   first_write_done_ = std::move(other.first_write_done_);
@@ -279,18 +393,9 @@ absl::Status CacheBuilder::StartBuildStep(uint64_t unique_model_identifier) {
 
 void* CacheBuilder::Reserve(size_t size) {
   if (size > capacity_) {
-    // We don't care about the data when we are reserving space. We save memory
-    // by deleting the existing buffer first.
-    data_.reset(nullptr);
-    uint8_t* ptr = new (std::nothrow) uint8_t[size + kMinAlignment];
-    if (ptr == nullptr) {
-      return nullptr;
-    }
-    data_.reset(ptr);
-    capacity_ = size;
+    return data_.Allocate(size, capacity_);
   }
-  return reinterpret_cast<void*>(
-      Align(reinterpret_cast<size_t>(data_.get()), kMinAlignment));
+  return data_.aligned_data();
 }
 
 absl::Status CacheBuilder::Append(uint32_t global_tensor_id,
@@ -415,7 +520,7 @@ absl::Status CacheBuilder::StopBuildStep() {
   // to avoid holding large weights or metadata heaps in memory during
   // execution. This may cause re-allocations if another build step is started,
   // but it's a good trade-off to save memory during execution.
-  data_.reset(nullptr);
+  data_.Reset();
   capacity_ = 0;
   flatbuffers::FlatBufferBuilder().Swap(builder_);
   std::vector<flatbuffers::Offset<ml_drift::cache::schema::Buffer>>().swap(
