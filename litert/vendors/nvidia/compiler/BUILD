@@ -1951,6 +1951,46 @@ cc_test(
     ],
 )
 
+# Tensor ops the "diffusion" partition policy takes beyond the lists validated
+# on language models: rounding, padding, slicing, reversal and pooling. Free
+# of TensorRT.
+cc_library(
+    name = "diffusion_tensor_ops",
+    hdrs = ["diffusion_tensor_ops.h"],
+)
+
+cc_test(
+    name = "diffusion_tensor_ops_test",
+    srcs = ["diffusion_tensor_ops_test.cc"],
+    deps = [
+        ":diffusion_tensor_ops",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# The filters of the convolutions the plugin lowers: where a filter may come
+# from, its layout for TensorRT, and the transposed and depthwise convolutions
+# of the "diffusion" partition policy. Free of TensorRT.
+cc_library(
+    name = "diffusion_conv_weights",
+    hdrs = ["diffusion_conv_weights.h"],
+    deps = [
+        ":diffusion_lowering",
+        ":diffusion_tensor_ops",
+    ],
+)
+
+cc_test(
+    name = "diffusion_conv_weights_test",
+    srcs = ["diffusion_conv_weights_test.cc"],
+    deps = [
+        ":diffusion_conv_weights",
+        ":diffusion_lowering",
+        ":diffusion_tensor_ops",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 # The model of the partition or compile call in progress, through which a
 # predicate or lowering over a region op reads its body subgraph.
 cc_library(
