@@ -53,6 +53,11 @@ bool CheckTensorDtype(const TfLiteTensor& tensor,
                       const absl::flat_hash_set<TfLiteType>& supported_dtypes,
                       const std::string& tensor_name, std::string& error);
 
+// Checks if the dtype of a constant tensor is supported by AddConstInput().
+// Non-constant tensors are not checked.
+bool CheckConstDtype(const TfLiteTensor& tensor, const std::string& tensor_name,
+                     std::string& error);
+
 // Checks if a TfLiteFusedActivation is supported.
 absl::Status CheckFusedActivation(const TfLiteNode* node,
                                   TfLiteFusedActivation activation);

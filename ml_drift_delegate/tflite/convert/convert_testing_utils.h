@@ -39,6 +39,11 @@ class SingleOpInterpreterBuilder {
                      const std::vector<uint8_t>& data);
   void AddConstInput(TfLiteType type, const std::vector<int>& shape,
                      std::vector<uint8_t>&& data) = delete;
+  // Same as AddConstInput(), but the tensor has no quantization params.
+  void AddUnquantizedConstInput(TfLiteType type, const std::vector<int>& shape,
+                                const std::vector<uint8_t>& data);
+  void AddUnquantizedConstInput(TfLiteType type, const std::vector<int>& shape,
+                                std::vector<uint8_t>&& data) = delete;
   void AddOutput(TfLiteType type, const std::vector<int>& shape);
 
   // Takes ownership of params, which must be allocated with malloc/calloc.

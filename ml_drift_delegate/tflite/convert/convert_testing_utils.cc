@@ -81,6 +81,17 @@ void SingleOpInterpreterBuilder::AddConstInput(
   tensor_count_++;
 }
 
+void SingleOpInterpreterBuilder::AddUnquantizedConstInput(
+    TfLiteType type, const std::vector<int>& shape,
+    const std::vector<uint8_t>& data) {
+  interpreter_->AddTensors(1);
+  interpreter_->SetTensorParametersReadOnly(
+      tensor_count_, type, "", shape, {kTfLiteNoQuantization, nullptr},
+      reinterpret_cast<const char*>(data.data()), data.size());
+  inputs_.push_back(tensor_count_);
+  tensor_count_++;
+}
+
 void SingleOpInterpreterBuilder::AddOutput(TfLiteType type,
                                            const std::vector<int>& shape) {
   interpreter_->AddTensors(1);

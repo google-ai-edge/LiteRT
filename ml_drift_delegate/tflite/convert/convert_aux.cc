@@ -427,13 +427,7 @@ void PopulateBlockwiseQuantizedFullyConnected(
                                         ::ml_drift::ir::IrModel& ir_model,
                                         const SizedLayout& layout) {
   const TfLiteTensor* tfl_tensor = context.tensors + tensor_id;
-  ABSL_CHECK(
-      tfl_tensor &&
-      (tfl_tensor->type == kTfLiteFloat32 ||
-       tfl_tensor->type == kTfLiteFloat16 || tfl_tensor->type == kTfLiteInt8 ||
-       tfl_tensor->type == kTfLiteUInt8 || tfl_tensor->type == kTfLiteInt4 ||
-       tfl_tensor->type == kTfLiteInt2 || tfl_tensor->type == kTfLiteBool ||
-       tfl_tensor->type == kTfLiteInt32));
+  ABSL_CHECK(tfl_tensor && IsConstInputDtypeSupported(tfl_tensor->type));
   ::ml_drift::ir::IrOp* node = ir_model.add_op();
   node->name = ToString(::ml_drift::OperationType::kConstant);
   ::ml_drift::ir::IrTensor* tensor;
@@ -444,10 +438,9 @@ void PopulateBlockwiseQuantizedFullyConnected(
   } else if (tfl_tensor->type == kTfLiteFloat32 ||
              tfl_tensor->type == kTfLiteInt8 ||
              tfl_tensor->type == kTfLiteUInt8 ||
-             tfl_tensor->type == kTfLiteInt4 ||
-             tfl_tensor->type == kTfLiteInt2) {
-    // Note: kTfLiteInt8, kTfLiteUInt8, kTfLiteInt4, kTfLiteInt2 are currently
-    // read as TensorFloat32.
+             tfl_tensor->type == kTfLiteInt4) {
+    // Note: kTfLiteInt8, kTfLiteUInt8, kTfLiteInt4 are currently read as
+    // TensorFloat32.
     tensor = SetValueAndAttrFromTfLiteTensor<::ml_drift::TensorFloat32>(
         context, tensor_id, layout, ir_model, attr);
   } else if (tfl_tensor->type == kTfLiteBool) {

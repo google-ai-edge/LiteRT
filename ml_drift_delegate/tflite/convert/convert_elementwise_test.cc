@@ -398,6 +398,56 @@ TEST_F(ConvertElementwiseTest, ConstantInputInt32Scalar) {
   EXPECT_EQ(*p, 42);
 }
 
+struct UnquantizedIntScalarParam {
+  TfLiteType type;
+  uint8_t raw_value;  // The raw byte of the constant.
+  int expected_value;
+};
+
+class UnquantizedIntScalarTest
+    : public ConvertElementwiseTest,
+      public ::testing::WithParamInterface<UnquantizedIntScalarParam> {};
+
+TEST_P(UnquantizedIntScalarTest, ConstantInputIsIntScalar) {
+  const auto& [type, raw_value, expected_value] = GetParam();
+  SingleOpInterpreterBuilder model(kTfLiteBuiltinAdd);
+  model.AddInput(type, {1, 2, 3, 4});
+  std::vector<uint8_t> const_data = {raw_value};
+  model.AddUnquantizedConstInput(type, {}, const_data);
+  model.AddOutput(type, {1, 2, 3, 4});
+
+  TfLiteAddParams* params =
+      reinterpret_cast<TfLiteAddParams*>(calloc(1, sizeof(TfLiteAddParams)));
+  model.SetParameters(params);
+
+  const ::ml_drift::ir::IrModel* ir_model = GetIrModelFromBuilder(model);
+  ASSERT_TRUE(ir_model);
+
+  // The constant is folded into attributes as a plain integer scalar.
+  ASSERT_EQ(ir_model->ops().size(), 1);
+  const ::ml_drift::ir::IrOp* op = ir_model->op(0);
+  EXPECT_EQ(op->name, "add");
+
+  const ::ml_drift::ElementwiseAttributes* attr =
+      std::any_cast<::ml_drift::ElementwiseAttributes>(&op->attr);
+  ASSERT_TRUE(attr);
+  const auto* scalar_val = std::get_if<::ml_drift::ScalarValue>(&attr->param);
+  ASSERT_TRUE(scalar_val);
+  const int* p = std::get_if<int>(scalar_val);
+  ASSERT_TRUE(p);
+  EXPECT_EQ(*p, expected_value);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    UnquantizedIntScalar, UnquantizedIntScalarTest,
+    ::testing::Values(
+        // The raw byte 0xFB is -5 as int8.
+        UnquantizedIntScalarParam{kTfLiteInt8, 0xFB, -5},
+        // The raw byte 200 is not read as -56 as uint8.
+        UnquantizedIntScalarParam{kTfLiteUInt8, 200, 200}),
+    [](const ::testing::TestParamInfo<UnquantizedIntScalarTest::ParamType>&
+           info) { return TfLiteTypeGetName(info.param.type); });
+
 TEST_F(ConvertElementwiseTest, ConstantInputLinear) {
   SingleOpInterpreterBuilder model(kTfLiteBuiltinAdd);
   model.AddInput(kTfLiteFloat32, {1, 2, 3, 4});

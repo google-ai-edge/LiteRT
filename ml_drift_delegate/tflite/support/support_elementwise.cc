@@ -32,6 +32,34 @@ using ::tflite::IsConstantTensor;
 namespace litert::ml_drift::ir {
 namespace {
 
+// Unquantized integer constants are converted as plain integers. Only int8/uint8
+// scalars are supported: the kernel casts them to the dtype of the runtime
+// input, but not int8/uint8 arrays. int4 runtime tensors are unsupported.
+bool CheckUnquantizedConstInt(const TfLiteTensor& tensor,
+                              const std::string& tensor_name,
+                              std::string& error) {
+  if (!IsConstantTensor(&tensor)) {
+    return true;
+  }
+  if (tensor.quantization.type != kTfLiteNoQuantization) {
+    return true;
+  }
+  if (tensor.type == kTfLiteInt4) {
+    error = absl::StrCat(tensor_name,
+                         " is an unquantized constant int4 tensor.");
+    return false;
+  }
+  if (tensor.type == kTfLiteInt8 || tensor.type == kTfLiteUInt8) {
+    if (::tflite::NumElements(tensor.dims) == 1) {
+      return true;
+    }
+    error = absl::StrCat(tensor_name,
+                         " is an unquantized constant int8/uint8 array.");
+    return false;
+  }
+  return true;
+}
+
 bool IsBinaryOpSupported(
     const TfLiteContext* absl_nonnull context,
     const TfLiteNode* absl_nonnull node,
@@ -97,6 +125,20 @@ bool IsBinaryOpSupported(
   if (IsConstantTensor(&input0) && IsConstantTensor(&input1)) {
     absl::StrAppend(error, "Invalid 2 constant inputs: ", input0_id, " & ",
                     input1_id);
+    return false;
+  }
+  // Check dtype of constants.
+  if (!CheckConstDtype(input0, "inputs[0]", *error)) {
+    return false;
+  }
+  if (!CheckConstDtype(input1, "inputs[1]", *error)) {
+    return false;
+  }
+  // Check unquantized integer constants.
+  if (!CheckUnquantizedConstInt(input0, "inputs[0]", *error)) {
+    return false;
+  }
+  if (!CheckUnquantizedConstInt(input1, "inputs[1]", *error)) {
     return false;
   }
   // Check fused activation.
