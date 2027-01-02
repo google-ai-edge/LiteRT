@@ -378,8 +378,13 @@ TEST(FluxLoweringBuildTest, BlockwiseInt4FullyConnectedWithBiasBuilds) {
 
 // Under the diffusion policy unset activations are FP32, where every other
 // policy runs BF16. Seen here through the size of a plan, the only thing a
-// build shows of it: TensorRT stores the FP32 filter of a convolution in four
-// bytes a weight with FP32 activations and in two with 16-bit ones.
+// build shows of it: under the diffusion policy TensorRT stores the FP32
+// filter of a convolution in four bytes a weight with FP32 activations and in
+// two with 16-bit ones. Every other policy gives a convolution with an FP32
+// filter its FLOAT32 network input unrounded (RawFloat32ConvInput): this
+// graph's convolution computes in FP32 there whatever the activations, and
+// its plan is the FP32 one. diffusion_lowering_test holds the rule of the
+// activations themselves.
 TEST(FluxLoweringBuildTest, UnsetActivationsAreFloat32UnderDiffusion) {
   ScopedTestEnv conv_env(kFp16Conv, "0");
   ConvolutionGraph graph(/*size=*/32, /*in_channels=*/32, /*out_channels=*/512);
@@ -395,11 +400,13 @@ TEST(FluxLoweringBuildTest, UnsetActivationsAreFloat32UnderDiffusion) {
   const int64_t bf16 = plan_bytes("diffusion", "bf16");
   // The two explicit modes differ by about half the filter.
   ASSERT_GT(fp32, bf16 + filter_bytes / 4);
-  // Unset is the FP32 plan under diffusion and the BF16 plan otherwise.
+  // Unset is the FP32 plan under diffusion.
   EXPECT_LT(std::abs(plan_bytes("diffusion", nullptr) - fp32),
             filter_bytes / 8);
-  EXPECT_LT(std::abs(plan_bytes("all", nullptr) - bf16), filter_bytes / 8);
-  EXPECT_LT(std::abs(plan_bytes(nullptr, nullptr) - bf16), filter_bytes / 8);
+  // The other policies keep the FP32 filter in every activation mode, unset
+  // (BF16) included: the convolution reads the network input unrounded.
+  EXPECT_LT(std::abs(plan_bytes("all", nullptr) - fp32), filter_bytes / 8);
+  EXPECT_LT(std::abs(plan_bytes(nullptr, nullptr) - fp32), filter_bytes / 8);
   // An explicit value keeps its meaning under diffusion.
   EXPECT_LT(std::abs(plan_bytes("all", "0") - fp32), filter_bytes / 8);
 }
