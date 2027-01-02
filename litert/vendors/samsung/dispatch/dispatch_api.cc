@@ -281,6 +281,44 @@ LiteRtStatus LiteRtSamsungInvoke(
   return kLiteRtStatusOk;
 }
 
+// The Samsung dispatch does not report HW metrics yet. Hand out an empty (but
+// non-null) metrics object so the runtime's start/stop/get/destroy sequence
+// completes quietly instead of logging "<function> not found" errors.
+class LiteRtDispatchMetricsT {};
+
+namespace {
+LiteRtDispatchMetricsT kEmptyMetrics;
+}  // namespace
+
+LiteRtStatus LiteRtSamsungStartMetricsCollection(
+    LiteRtDispatchInvocationContext invocation_context, int detail_level) {
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtSamsungStopMetricsCollection(
+    LiteRtDispatchInvocationContext invocation_context,
+    LiteRtDispatchMetrics* metrics) {
+  if (metrics == nullptr) return kLiteRtStatusErrorInvalidArgument;
+  *metrics = &kEmptyMetrics;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtSamsungGetNumMetrics(LiteRtDispatchMetrics metrics,
+                                        int* num_metrics) {
+  if (num_metrics == nullptr) return kLiteRtStatusErrorInvalidArgument;
+  *num_metrics = 0;
+  return kLiteRtStatusOk;
+}
+
+LiteRtStatus LiteRtSamsungGetMetric(LiteRtDispatchMetrics metrics,
+                                    int metric_index, LiteRtMetric* metric) {
+  return kLiteRtStatusErrorNotFound;  // GetNumMetrics() always reports 0.
+}
+
+LiteRtStatus LiteRtSamsungDestroyMetrics(LiteRtDispatchMetrics metrics) {
+  return kLiteRtStatusOk;  // kEmptyMetrics is static; nothing to free.
+}
+
 LiteRtStatus CheckRuntimeCompatibility(LiteRtApiVersion api_version,
                                        LiteRtEnvironmentOptions env,
                                        LiteRtOptions options) {
@@ -314,11 +352,11 @@ static const LiteRtDispatchInterface_V1 TheInterface = {
     /*.detach_input=*/LiteRtSamsungDetachInput,
     /*.detach_output=*/LiteRtSamsungDetachOutput,
     /*.invoke=*/LiteRtSamsungInvoke,
-    /*.start_metrics_collection=*/nullptr,
-    /*.stop_metrics_collection=*/nullptr,
-    /*.get_num_metrics=*/nullptr,
-    /*.get_metric=*/nullptr,
-    /*.destroy_metrics=*/nullptr,
+    /*.start_metrics_collection=*/LiteRtSamsungStartMetricsCollection,
+    /*.stop_metrics_collection=*/LiteRtSamsungStopMetricsCollection,
+    /*.get_num_metrics=*/LiteRtSamsungGetNumMetrics,
+    /*.get_metric=*/LiteRtSamsungGetMetric,
+    /*.destroy_metrics=*/LiteRtSamsungDestroyMetrics,
     /*.check_runtime_compatibility=*/CheckRuntimeCompatibility,
 };
 

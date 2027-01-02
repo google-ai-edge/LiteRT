@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <string>
 
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/internal/litert_runtime_context.h"
@@ -370,8 +371,9 @@ LiteRtDispatchInvocationContextT::Create(
                          "Number of inputs/outputs is invalid");
   }
 
-  // Release ownership since we're successfully creating the context
-  model_guard.release();
+  // The context closes the model from here on, so free only the handle and skip
+  // the guard's EnnCloseModel().
+  delete model_guard.release();
 
   auto context = LiteRtDispatchInvocationContextT::UniquePtr(
       new LiteRtDispatchInvocationContextT(enn_manager, device_context,
@@ -389,9 +391,14 @@ LiteRtDispatchInvocationContextT::Create(
 }
 
 LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
-  // If committed, uncommit and unset buffers
+  // Closing a model while buffers are bound to it can hang the unload in the
+  // Exynos NPU driver, so uncommit and unset them first.
   if (commit_state_ == CommitState::kCommitted) {
     enn_manager_->Api().EnnBufferUncommit(model_id_);
+  }
+  // Not limited to kCommitted: a failed commit also leaves buffers attached.
+  if (attached_input_count_.load(std::memory_order_relaxed) +
+          attached_output_count_.load(std::memory_order_relaxed) > 0) {
     enn_manager_->Api().EnnUnsetBuffers(model_id_);
   }
 
@@ -407,9 +414,11 @@ LiteRtDispatchInvocationContextT::~LiteRtDispatchInvocationContextT() {
 
 litert::Expected<void>
 LiteRtDispatchInvocationContextT::TransitionToCommitted() {
-  if (enn_manager_->Api().EnnBufferCommit(model_id_) != ENN_RET_SUCCESS) {
+  auto ret = enn_manager_->Api().EnnBufferCommit(model_id_);
+  if (ret != ENN_RET_SUCCESS) {
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                         "Fail to commit buffer");
+                         "Fail to commit buffer (EnnReturn: " +
+                             std::to_string(static_cast<int>(ret)) + ")");
   }
   commit_state_ = CommitState::kCommitted;
   return {};
@@ -417,21 +426,40 @@ LiteRtDispatchInvocationContextT::TransitionToCommitted() {
 
 litert::Expected<void>
 LiteRtDispatchInvocationContextT::TransitionToUncommitted() {
-  if (enn_manager_->Api().EnnBufferUncommit(model_id_) != ENN_RET_SUCCESS) {
+  auto ret = enn_manager_->Api().EnnBufferUncommit(model_id_);
+  if (ret != ENN_RET_SUCCESS) {
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                         "Fail to uncommit buffer");
+                         "Fail to uncommit buffer (EnnReturn: " +
+                             std::to_string(static_cast<int>(ret)) + ")");
   }
   commit_state_ = CommitState::kUncommitted;
   return {};
 }
 
 litert::Expected<void>
+LiteRtDispatchInvocationContextT::TransitionToPartialAttach() {
+  auto ret = enn_manager_->Api().EnnBufferUncommit(model_id_);
+  if (ret != ENN_RET_SUCCESS) {
+    return litert::Error(kLiteRtStatusErrorRuntimeFailure,
+                         "Fail to uncommit buffer (EnnReturn: " +
+                             std::to_string(static_cast<int>(ret)) + ")");
+  }
+  commit_state_ = CommitState::kPartialAttach;
+  return {};
+}
+
+litert::Expected<void>
 LiteRtDispatchInvocationContextT::UpdateStateAfterAttach() {
+  // At least one buffer is bound now. Mark it before attempting the commit so
+  // a failed commit still gets its buffers unset on teardown.
+  commit_state_ = CommitState::kPartialAttach;
   if (AreAllBuffersAttached()) {
     // Perform actual commit
-    if (enn_manager_->Api().EnnBufferCommit(model_id_) != ENN_RET_SUCCESS) {
+    auto ret = enn_manager_->Api().EnnBufferCommit(model_id_);
+    if (ret != ENN_RET_SUCCESS) {
       return litert::Error(kLiteRtStatusErrorRuntimeFailure,
-                           "Fail to commit buffer");
+                           "Fail to commit buffer (EnnReturn: " +
+                               std::to_string(static_cast<int>(ret)) + ")");
     }
     commit_state_ = CommitState::kCommitted;
   } else {
@@ -441,7 +469,19 @@ LiteRtDispatchInvocationContextT::UpdateStateAfterAttach() {
 }
 
 void LiteRtDispatchInvocationContextT::UpdateStateAfterDetach() {
-  commit_state_ = CommitState::kPartialAttach;
+  if (attached_input_count_.load(std::memory_order_relaxed) +
+          attached_output_count_.load(std::memory_order_relaxed) > 0) {
+    commit_state_ = CommitState::kPartialAttach;
+    return;
+  }
+  // The caller may release the buffers once they are detached, so unbind them
+  // from the model now instead of waiting for the destructor.
+  if (auto ret = enn_manager_->Api().EnnUnsetBuffers(model_id_);
+      ret != ENN_RET_SUCCESS) {
+    LITERT_LOG(LITERT_WARNING, "Fail to unset buffers (EnnReturn: %d)",
+               static_cast<int>(ret));
+  }
+  commit_state_ = CommitState::kUncommitted;
 }
 
 litert::Expected<LiteRtTensorBufferRequirements>
@@ -469,17 +509,16 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
                          "Input already attached");
   }
 
-  // If committed, uncommit first before modifying buffers
+  // If committed, uncommit first before modifying buffers. Buffers stay bound,
+  // so the state becomes kPartialAttach (not kUncommitted).
   if (commit_state_ == CommitState::kCommitted) {
-    LITERT_RETURN_IF_ERROR(TransitionToUncommitted());
+    LITERT_RETURN_IF_ERROR(TransitionToPartialAttach());
   }
 
   auto enn_buffer = device_context_->GetEnnBuffer(tensor_buffer_handle);
   if (!enn_buffer) {
     return enn_buffer.Error();
   }
-  inputs_buf_[graph_input_index] = enn_buffer.Value();
-
   // Register buffer with ENN
   if (enn_manager_->Api().EnnSetBufferByIndex(
           model_id_, ENN_DIR_IN, graph_input_index, enn_buffer.Value()) !=
@@ -487,6 +526,9 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachInput(
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Fail to set input buffer");
   }
+  // Record the slot only after ENN accepts the buffer, so a failed set leaves
+  // the slot empty and the same index can be retried.
+  inputs_buf_[graph_input_index] = enn_buffer.Value();
 
   attached_input_count_.fetch_add(1, std::memory_order_relaxed);
   LITERT_RETURN_IF_ERROR(UpdateStateAfterAttach());
@@ -507,17 +549,16 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
                          "Output already attached");
   }
 
-  // If committed, uncommit first before modifying buffers
+  // If committed, uncommit first before modifying buffers. Buffers stay bound,
+  // so the state becomes kPartialAttach (not kUncommitted).
   if (commit_state_ == CommitState::kCommitted) {
-    LITERT_RETURN_IF_ERROR(TransitionToUncommitted());
+    LITERT_RETURN_IF_ERROR(TransitionToPartialAttach());
   }
 
   auto enn_buffer = device_context_->GetEnnBuffer(tensor_buffer_handle);
   if (!enn_buffer) {
     return enn_buffer.Error();
   }
-  outputs_buf_[graph_output_index] = enn_buffer.Value();
-
   // Register buffer with ENN
   if (enn_manager_->Api().EnnSetBufferByIndex(
           model_id_, ENN_DIR_OUT, graph_output_index, enn_buffer.Value()) !=
@@ -525,6 +566,9 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::AttachOutput(
     return litert::Error(kLiteRtStatusErrorRuntimeFailure,
                          "Fail to set output buffer");
   }
+  // Record the slot only after ENN accepts the buffer, so a failed set leaves
+  // the slot empty and the same index can be retried.
+  outputs_buf_[graph_output_index] = enn_buffer.Value();
 
   attached_output_count_.fetch_add(1, std::memory_order_relaxed);
   LITERT_RETURN_IF_ERROR(UpdateStateAfterAttach());
@@ -537,6 +581,12 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::DetachInput(
   if (graph_input_index < 0 || graph_input_index >= inputs_buf_.size()) {
     return litert::Error(kLiteRtStatusErrorInvalidArgument,
                          "Invalid input index");
+  }
+
+  // Nothing to detach if the slot is already empty.
+  if (inputs_buf_[graph_input_index] == nullptr) {
+    return litert::Error(kLiteRtStatusErrorInvalidArgument,
+                         "Input not attached");
   }
 
   // If committed, uncommit first
@@ -556,6 +606,12 @@ litert::Expected<void> LiteRtDispatchInvocationContextT::DetachOutput(
   if (graph_output_index < 0 || graph_output_index >= outputs_buf_.size()) {
     return litert::Error(kLiteRtStatusErrorInvalidArgument,
                          "Invalid output index");
+  }
+
+  // Nothing to detach if the slot is already empty.
+  if (outputs_buf_[graph_output_index] == nullptr) {
+    return litert::Error(kLiteRtStatusErrorInvalidArgument,
+                         "Output not attached");
   }
 
   // If committed, uncommit first
