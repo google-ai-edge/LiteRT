@@ -726,14 +726,17 @@ class SharedXnnpackState {
   void RecordCachedWeightNameLocked(absl::string_view name, bool is_preloaded)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void RecordPassOrderLocked(size_t offset) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  // Maps `path` (default: `weight_cache_path_`) and loads its entries.
+  // Maps `path` (default: `weight_cache_path_`), or `pinned_fd` directly on
+  // POSIX when non-negative (without taking ownership), and loads its entries.
   void LoadWeightCacheFromDiskLocked(uint64_t expected_model_hash,
                                      bool use_model_token,
-                                     absl::string_view path = {})
+                                     absl::string_view path = {},
+                                     int pinned_fd = -1)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void LoadWeightCacheEntriesFromDiskLocked(uint64_t expected_model_hash,
                                             bool use_model_token,
-                                            absl::string_view path = {})
+                                            absl::string_view path = {},
+                                            int pinned_fd = -1)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void InvalidateLoadedDiskCacheLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void ClearColdStreamIndexLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
