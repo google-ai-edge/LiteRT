@@ -28,7 +28,6 @@ namespace {
 
 constexpr int kMinVersion = 1;
 constexpr int kMaxVersion = 2;
-constexpr int kMaxDims = 5;
 
 const absl::flat_hash_set<TfLiteType>& SupportedDtypes() {
   static const auto* const kSupportedDtypes =
@@ -87,8 +86,8 @@ bool IsTileSupported(const TfLiteContext* absl_nonnull context,
     return false;
   }
 
-  if (!CheckTensorDims(input, 1, kMaxDims, "input", *error) ||
-      !CheckTensorDims(output, 1, kMaxDims, "output", *error)) {
+  if (!CheckTensorDims(input, 1, kMaxSupportedRank, "input", *error) ||
+      !CheckTensorDims(output, 1, kMaxSupportedRank, "output", *error)) {
     return false;
   }
 

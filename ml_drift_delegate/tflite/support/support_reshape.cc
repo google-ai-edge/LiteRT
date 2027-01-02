@@ -25,8 +25,6 @@
 
 namespace litert::ml_drift::ir {
 
-constexpr int kMaxDims = 5;
-
 namespace {
 
 bool CheckInt4Quantization(const TfLiteTensor& tensor, const char* tensor_name,
@@ -119,15 +117,6 @@ bool IsReshapeSupported(const TfLiteContext* absl_nonnull context,
   if (!CheckInt4Quantization(output, "outputs[0]", *error)) return false;
   // Check const inputs.
   if (!CheckNotConstant(input, "inputs[0]", *error)) {
-    return false;
-  }
-  // Check dims. Should <= kMaxDims.
-  if (!CheckTensorDims(input, /*min_dims=*/0, /*max_dims=*/kMaxDims,
-                       "inputs[0]", *error)) {
-    return false;
-  }
-  if (!CheckTensorDims(output, /*min_dims=*/0, /*max_dims=*/kMaxDims,
-                       "outputs[0]", *error)) {
     return false;
   }
   return true;

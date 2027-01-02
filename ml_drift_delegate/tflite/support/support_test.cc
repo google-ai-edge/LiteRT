@@ -91,5 +91,28 @@ TEST(OptionToggleTest, HasQuantTensorBuiltinQuantize) {
   EXPECT_THAT(GetSupportedNodes(context, options), IsEmpty());
 }
 
+TEST(RankCheckTest, RejectsRankAboveFive) {
+  StubContextBuilder context_builder;
+  const int in = context_builder.AddTensor(kTfLiteFloat32, {1, 1, 1, 1, 1, 8});
+  const int out = context_builder.AddTensor(kTfLiteFloat32, {1, 1, 1, 1, 1, 8});
+  context_builder.SetOp(kTfLiteBuiltinAbs, 1, nullptr, {in}, {out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_NE(context, nullptr);
+
+  EXPECT_THAT(GetSupportedNodes(context, IrModelBuilderOptions()), IsEmpty());
+}
+
+TEST(RankCheckTest, AcceptsRankFive) {
+  StubContextBuilder context_builder;
+  const int in = context_builder.AddTensor(kTfLiteFloat32, {1, 1, 1, 1, 8});
+  const int out = context_builder.AddTensor(kTfLiteFloat32, {1, 1, 1, 1, 8});
+  context_builder.SetOp(kTfLiteBuiltinAbs, 1, nullptr, {in}, {out});
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_NE(context, nullptr);
+
+  EXPECT_THAT(GetSupportedNodes(context, IrModelBuilderOptions()),
+              ElementsAre(0));
+}
+
 }  // namespace
 }  // namespace litert::ml_drift::ir

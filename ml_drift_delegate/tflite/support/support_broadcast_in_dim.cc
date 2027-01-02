@@ -98,16 +98,16 @@ bool IsBroadcastInDimSupported(
     *error = status.message();
     return false;
   }
-  if (!CheckTensorDims(input, /*min_dims=*/1, /*max_dims=*/5, "inputs[0]",
-                       *error)) {
+  if (!CheckTensorDims(input, /*min_dims=*/1, /*max_dims=*/kMaxSupportedRank,
+                       "inputs[0]", *error)) {
     return false;
   }
   if (!CheckTensorDims(axis, /*min_dims=*/1, /*max_dims=*/1, "inputs[1]",
                        *error)) {
     return false;
   }
-  if (!CheckTensorDims(output, /*min_dims=*/1, /*max_dims=*/5, "outputs[0]",
-                       *error)) {
+  if (!CheckTensorDims(output, /*min_dims=*/1, /*max_dims=*/kMaxSupportedRank,
+                       "outputs[0]", *error)) {
     return false;
   }
   // Check axis value.

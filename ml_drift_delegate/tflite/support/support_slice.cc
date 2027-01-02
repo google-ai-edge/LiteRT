@@ -77,11 +77,6 @@ bool IsSliceSupported(const TfLiteContext* absl_nonnull context,
     *error = status.message();
     return false;
   }
-  if (!CheckTensorDims(input, /*min_dims=*/0, /*max_dims=*/5, "inputs[0]",
-                       *error)) {
-    return false;
-  }
-
   if (!CheckTensorDims(begin, /*min_dims=*/1, /*max_dims=*/1, "inputs[1]",
                        *error)) {
     return false;

@@ -31,8 +31,6 @@ using ::tflite::IsConstantTensor;
 
 namespace litert::ml_drift::ir {
 
-constexpr int kMaxDims = 5;
-
 bool IsConcatSupported(const TfLiteContext* absl_nonnull context,
                        const TfLiteNode* absl_nonnull node,
                        const TfLiteRegistration* absl_nonnull registration,
@@ -113,8 +111,8 @@ bool IsConcatSupported(const TfLiteContext* absl_nonnull context,
   // Check dims.
   for (int i = 0; i < inputs->size; ++i) {
     if (!CheckTensorDims(*input_tensors[i], /*min_dims=*/1,
-                         /*max_dims=*/kMaxDims, absl::StrCat("inputs[", i, "]"),
-                         *error)) {
+                         /*max_dims=*/kMaxSupportedRank,
+                         absl::StrCat("inputs[", i, "]"), *error)) {
       return false;
     }
   }

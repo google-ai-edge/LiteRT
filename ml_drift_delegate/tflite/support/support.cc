@@ -31,6 +31,7 @@
 #include "ml_drift_delegate/tflite/ir_model_builder_helper.h"
 #include "ml_drift_delegate/tflite/support/support_absolute_positional_embedding.h"
 #include "ml_drift_delegate/tflite/support/support_argmax.h"
+#include "ml_drift_delegate/tflite/support/support_aux.h"
 #include "ml_drift_delegate/tflite/support/support_batch_matmul.h"
 #include "ml_drift_delegate/tflite/support/support_bitcast.h"
 #include "ml_drift_delegate/tflite/support/support_broadcast_in_dim.h"
@@ -469,6 +470,25 @@ bool HasQuantTensor(const TfLiteContext* absl_nonnull context,
   return false;
 }
 
+bool HasUnsupportedRankTensor(const TfLiteContext* absl_nonnull context,
+                              const TfLiteNode* absl_nonnull node) {
+  auto has_large_rank = [context](const TfLiteIntArray* tensors) {
+    for (int i = 0; i < tensors->size; ++i) {
+      const int tensor_id = tensors->data[i];
+      if (tensor_id == kTfLiteOptionalTensor) {
+        continue;
+      }
+      const TfLiteIntArray* dims = context->tensors[tensor_id].dims;
+      if (dims == nullptr || dims->size < 0 ||
+          dims->size > kMaxSupportedRank) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return has_large_rank(node->inputs) || has_large_rank(node->outputs);
+}
+
 }  // namespace
 
 std::vector<int> GetSupportedNodes(TfLiteContext* absl_nonnull context,
@@ -484,6 +504,12 @@ std::vector<int> GetSupportedNodes(TfLiteContext* absl_nonnull context,
                                        const TfLiteNode* node,
                                        const TfLiteRegistration* registration,
                                        std::string* error) {
+    if (HasUnsupportedRankTensor(context, node)) {
+      *error = absl::StrCat(
+          "Op has tensors with null dims or rank outside [0, ",
+          kMaxSupportedRank, "] which are not supported.");
+      return false;
+    }
     if (!options.allow_bool_tensors && HasBoolTensor(context, node)) {
       *error = "Op has bool tensors which are not supported.";
       return false;
