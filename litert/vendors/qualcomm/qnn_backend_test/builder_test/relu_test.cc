@@ -6,6 +6,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "litert/vendors/qualcomm/core/builders/relu_op_builder.h"
+#include "litert/vendors/qualcomm/core/utils/qnn_validation_test_utils.h"
 #include "litert/vendors/qualcomm/qnn_backend_test/test_utils.h"
 #include "QnnTypes.h"  // from @qairt
 
@@ -23,11 +24,12 @@ TEST_P(QnnModelTest, SingleRelu) {
   ASSERT_FALSE(ops.empty());
 
   qnn_model_.MoveOpsToGraph(std::move(ops));
-  if (!is_fp16_supported_) {
-    GTEST_SKIP() << "The rest of this test applies only to HTP targets with "
-                    "FP16 support.";
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
   }
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 
 #if !defined(__ANDROID__)

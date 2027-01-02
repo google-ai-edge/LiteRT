@@ -37,7 +37,6 @@ class QnnModelTest
   QnnManager::ContextHandle context_handle_{};
   ::qnn::QnnModel qnn_model_{};
   ::qnn::TensorPool tensor_pool_{};
-  bool is_fp16_supported_{false};
 
   void SetUp() override {
     const auto& [options, soc_model_name] = GetParam();

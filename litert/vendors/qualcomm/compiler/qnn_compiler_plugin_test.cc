@@ -29,6 +29,7 @@
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment_options.h"
 #include "litert/c/litert_op_code.h"
+#include "litert/cc/internal/litert_extended_model.h"
 #include "litert/cc/litert_environment.h"
 #include "litert/cc/litert_options.h"
 #include "litert/cc/options/litert_qualcomm_options.h"
@@ -41,11 +42,14 @@
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
 #include "litert/vendors/cc/litert_compiler_plugin.h"
 #include "litert/vendors/qualcomm/core/schema/soc_table.h"
+#include "litert/vendors/qualcomm/core/utils/qnn_validation_test_utils.h"
 
 namespace litert {
 namespace {
 
 using ::testing::Values;
+
+constexpr char kCompileSocModel[] = "SM8650";
 
 // clang-format off
 // TODO: Add support and uncomment these models.
@@ -282,11 +286,17 @@ TEST(TestQnnPlugin, PartitionMulOps) {
   LITERT_ASSERT_OK_AND_ASSIGN(auto subgraph, model.Subgraph(0));
 
   LiteRtOpListT selected_op_list;
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-      plugin.Get(), kSoCModel, subgraph.Get(), &selected_op_list));
+  const auto validation = qnn::CaptureQnnValidation([&] {
+    return plugin.Api()->compiler_plugin_partition(
+        plugin.Get(), kSoCModel, subgraph.Get(), &selected_op_list);
+  });
+  LITERT_ASSERT_OK(validation.result) << validation.log;
   const auto selected_ops = selected_op_list.Values();
 
-  ASSERT_EQ(selected_ops.size(), 1);
+  if (selected_ops.empty() && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << qnn::kUnsupportedHtpFp16Message;
+  }
+  ASSERT_EQ(selected_ops.size(), 1) << validation.log;
   EXPECT_EQ(selected_ops[0].first->OpCode(), kLiteRtOpCodeTflMul);
 }
 
@@ -557,6 +567,26 @@ TEST_P(QnnPlyginSupportedSocCompilationTest, CompileMulSubgraph) {
 INSTANTIATE_TEST_SUITE_P(SupportedOpsTest, QnnPlyginSupportedSocCompilationTest,
                          kSupportedSocModels);
 
+void ValidateMainPartitionOrSkipFp16(const StaticallyLinkedPlugin& plugin,
+                                     const ExtendedModel& model,
+                                     const char* soc_model) {
+  LITERT_ASSERT_OK_AND_ASSIGN(auto subgraph, model.MainSubgraph());
+  LiteRtSubgraph litert_subgraph = subgraph.Get();
+
+  LiteRtOpListT selected_ops;
+  const auto validation = qnn::CaptureQnnValidation([&] {
+    return plugin.Api()->compiler_plugin_partition(
+        plugin.Get(), soc_model, litert_subgraph, &selected_ops);
+  });
+  LITERT_ASSERT_OK(validation.result) << validation.log;
+  const auto selected_count = selected_ops.Values().size();
+  const auto expected_count = litert_subgraph->Ops().size();
+  if (selected_count < expected_count && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << qnn::kUnsupportedHtpFp16Message;
+  }
+  ASSERT_EQ(selected_count, expected_count) << validation.log;
+}
+
 class QnnPluginOpValidationTest : public ::testing::TestWithParam<std::string> {
 };
 
@@ -567,15 +597,7 @@ TEST_P(QnnPluginOpValidationTest, SupportedOpsTest) {
   auto& plugin = *plugin_or;
   auto model = testing::LoadTestFileModel(GetParam());
 
-  const auto subgraph = model.MainSubgraph();
-  LiteRtSubgraph litert_subgraph = subgraph->Get();
-
-  LiteRtOpListT selected_ops;
-
-  LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_partition(
-      plugin.Get(), kSoCModel, litert_subgraph, &selected_ops));
-
-  EXPECT_EQ(selected_ops.Values().size(), litert_subgraph->Ops().size());
+  ValidateMainPartitionOrSkipFp16(plugin, model, kSoCModel);
 }
 
 INSTANTIATE_TEST_SUITE_P(SupportedOpsTest, QnnPluginOpValidationTest,
@@ -591,9 +613,15 @@ TEST_P(QnnPluginOpCompatibilityTest, SupportedOpsTest) {
   auto& plugin = *plugin_or;
   auto model = testing::LoadTestFileModel(GetParam());
 
+  ASSERT_NO_FATAL_FAILURE(
+      ValidateMainPartitionOrSkipFp16(plugin, model, kCompileSocModel));
+  if (IsSkipped()) {
+    return;
+  }
+
   LiteRtCompiledResult compiled;
   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile(
-      plugin.Get(), "SM8650", model.Get(), &compiled));
+      plugin.Get(), kCompileSocModel, model.Get(), &compiled));
 
   const void* byte_code;
   size_t byte_code_size;
@@ -641,9 +669,15 @@ TEST(TestQnnPlugin, CompileMultiSubgraphJustInTime) {
   ASSERT_TRUE(plugin_or.HasValue());
   auto& plugin = *plugin_or;
 
+  ASSERT_NO_FATAL_FAILURE(
+      ValidateMainPartitionOrSkipFp16(plugin, model, kCompileSocModel));
+  if (IsSkipped()) {
+    return;
+  }
+
   LiteRtCompiledResult compiled;
   LITERT_ASSERT_OK(plugin.Api()->compiler_plugin_compile(
-      plugin.Get(), "SM8650", model.Get(), &compiled));
+      plugin.Get(), kCompileSocModel, model.Get(), &compiled));
 
   LiteRtParamIndex num_byte_code;
   LITERT_ASSERT_OK(plugin.Api()->get_compiled_result_num_byte_code(
