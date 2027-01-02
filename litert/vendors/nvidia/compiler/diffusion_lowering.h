@@ -80,7 +80,11 @@ inline bool DiffusionPolicyRequested() {
 //  13: FP16 runtime-weight FC (W1c) and native 4-D GroupNorm (W1d) by default
 //  14: NCHW twins default ON for FP16-conv subgraphs without frame re-indexing
 //  15: half-precision attention scores, mask add, and softmax by default (HS)
-inline constexpr int kDiffusionLoweringVersion = 15;
+//  16: FLOOR, CEIL, LEAKY_RELU, PAD, STRIDED_SLICE, REVERSE_V2,
+//      AVERAGE_POOL_2D, TRANSPOSE_CONV and one-channel DEPTHWISE_CONV_2D as
+//      TensorRT layers; CONV_2D kernels from INT8 per-channel and
+//      FLOAT16-DEQUANTIZE filters; one type for a kernel and its bias
+inline constexpr int kDiffusionLoweringVersion = 16;
 
 // `sdk_version`, the string LiteRT's compilation cache and the plugin's own
 // keys identify the plugin by, as the plugin reports it under `policy`: under

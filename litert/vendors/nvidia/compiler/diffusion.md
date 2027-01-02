@@ -14,7 +14,7 @@ lowering unchanged.
 When `LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion` is set:
 
 - **SDK version string**: appends `diffusion-schema=<n>` (currently
-  `kDiffusionLoweringVersion = 15` in `diffusion_lowering.h`) to the compiler
+  `kDiffusionLoweringVersion = 16` in `diffusion_lowering.h`) to the compiler
   plugin SDK version so compilation caches separate plans across lowering
   revisions. Other policies omit this suffix.
 - **Activations default to FP32 (opt-in BF16)**: when
@@ -58,6 +58,43 @@ additionally accepts and lowers:
   constant `FLOAT32` filters and biases are converted to `FLOAT16` on the host
   and executed in `FLOAT16` by default
   (`LITERT_NVIDIA_TENSORRT_DIFFUSION_FP16_CONV=0` rolls back to FP32).
+- **`CONV_2D` filter sources (schema v16)**: besides a constant `FLOAT32` or
+  `FLOAT16` filter, which every policy takes, the kernel is read on the host
+  from a constant `INT8` filter `[O, KH, KW, I]` quantized per output channel
+  (`quantized_dimension == 0`, every zero point 0, every scale finite and not
+  negative), dequantized to `FLOAT32` as `scale[o] * q`, and from the
+  `FLOAT16` constant behind a `DEQUANTIZE` the plugin takes (below). The
+  kernel and the bias are then given one type: `FLOAT16` where convolutions
+  compute in it (`FP16_CONV`), else `FLOAT32`, to which a `FLOAT16` filter
+  widens exactly. Under every policy a `CONV_2D` is left on the CPU when its
+  filter is none of these or does not store every element of its four
+  dimensions, and when its bias is not a constant `FLOAT32` or `FLOAT16` of
+  one element per output channel: the engine of such an op would not build
+  (`diffusion_conv_weights.h`).
+- **`TRANSPOSE_CONV` and one-channel `DEPTHWISE_CONV_2D` (schema v16)**:
+  `TRANSPOSE_CONV` with `VALID` padding, no fused activation, a constant
+  rank-1 output shape equal to `(in - 1) * stride + kernel` and an absent or
+  constant rank-1 `FLOAT32` bias lowers to one deconvolution layer (kernel
+  `[I, O, KH, KW]`, taps in place). `DEPTHWISE_CONV_2D` over an input of one
+  channel, which is the convolution of that channel into depth-multiplier
+  channels, lowers to one convolution layer with the strides, dilations and
+  `SAME` or `VALID` padding of the op and the same bias. Both read a `FLOAT32`
+  or `FLOAT16` constant filter or a `FLOAT16` constant behind a `DEQUANTIZE`.
+  `SAME` transposed convolutions and depthwise convolutions over several input
+  channels are declined.
+- **Tensor ops of encoders and decoders (schema v16)**, each over unquantized
+  `FLOAT32` data of a static shape computed at run time
+  (`diffusion_tensor_ops.h`): `FLOOR` and `CEIL` (a unary layer, in FP32);
+  `LEAKY_RELU` with `alpha` in `[0, 1]` (`max(x, alpha * x)`); `PAD` by
+  constant non-negative amounts (a concatenation with zero constants);
+  `STRIDED_SLICE` with constant rank-1 begin, end and strides of at least 1
+  that stays within its input, without ellipsis, new-axis or shrink masks (a
+  slice layer); `REVERSE_V2` along constant rank-1 axes (a gather of reversed
+  positions); `AVERAGE_POOL_2D` whose `VALID` windows tile the input, stride
+  equal to window (a reshape and a mean). `PADV2`, `MIRROR_PAD`, negative
+  strides and overlapping or padded pooling windows are declined. These
+  lowerings read NHWC FP32 tensors and take no part in FP16 islands or NCHW
+  twins.
 - **Blockwise INT4 `FULLY_CONNECTED` (any block size)**: constant rank-2 INT4
   weights `[O, K]` with symmetric blockwise quantization (no zero points) and
   constant `FLOAT16` or `FLOAT32` scales `[O, K / block]` where `block` divides
