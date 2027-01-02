@@ -126,6 +126,7 @@ litert_test(
     use_sys_malloc = True,
     deps = [
         "//litert/vendors/qualcomm/core/builders:relu_op_builder",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/qnn_backend_test:qnn_model_test_instantiation",
@@ -233,6 +234,7 @@ litert_test(
         "//litert/vendors/qualcomm/core/builders:relu_n1to1_op_builder",
         "//litert/vendors/qualcomm/core/builders:tanh_op_builder",
         "//litert/vendors/qualcomm/core/utils:miscs",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
@@ -374,6 +376,7 @@ litert_test(
     deps = [
         "//litert/vendors/qualcomm/core:tensor_pool",
         "//litert/vendors/qualcomm/core/builders:pad_op_builder",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
         "//litert/vendors/qualcomm/qnn_backend_test:test_utils",
@@ -475,6 +478,7 @@ litert_test(
         "//litert/vendors/qualcomm/core:op_code",
         "//litert/vendors/qualcomm/core/builders:op_builder",
         "//litert/vendors/qualcomm/core/builders:transpose_conv3d_op_builder",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
         "//litert/vendors/qualcomm/qnn_backend_test:qnn_model_test_instantiation",
@@ -544,6 +548,7 @@ litert_test(
         "//litert/vendors/qualcomm/core:op_code",
         "//litert/vendors/qualcomm/core/builders:fully_connected_op_builder",
         "//litert/vendors/qualcomm/core/utils:miscs",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:quantize_params_wrapper",
@@ -723,6 +728,7 @@ litert_test(
     deps = [
         "//litert/c:litert_common",
         "//litert/vendors/qualcomm/core/builders:detection_postprocess_op_builder",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",
@@ -759,6 +765,7 @@ litert_test(
     deps = [
         "//litert/vendors/qualcomm/core:op_code",
         "//litert/vendors/qualcomm/core/builders:addn_op_builder",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/qnn_backend_test:qnn_model_test_instantiation",
         "@qairt//:qnn_lib_headers",
@@ -791,6 +798,7 @@ litert_test(
     use_sys_malloc = True,
     deps = [
         "//litert/vendors/qualcomm/core/builders:local_response_norm_op_builder",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/qnn_backend_test:qnn_model_test_instantiation",
@@ -826,6 +834,7 @@ litert_test(
         "//litert/vendors/qualcomm/core:op_code",
         "//litert/vendors/qualcomm/core/builders:broadcast_to_op_builder",
         "//litert/vendors/qualcomm/core/builders:cast_op_builder",
+        "//litert/vendors/qualcomm/core/utils:qnn_validation_test_utils",
         "//litert/vendors/qualcomm/core/utils:test_main",
         "//litert/vendors/qualcomm/core/wrappers:op_wrapper",
         "//litert/vendors/qualcomm/core/wrappers:tensor_wrapper",

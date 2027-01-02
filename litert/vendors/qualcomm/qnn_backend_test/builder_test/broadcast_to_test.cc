@@ -12,6 +12,7 @@
 #include "litert/vendors/qualcomm/core/builders/broadcast_to_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/cast_op_builder.h"
 #include "litert/vendors/qualcomm/core/op_code.h"
+#include "litert/vendors/qualcomm/core/utils/qnn_validation_test_utils.h"
 #include "litert/vendors/qualcomm/core/wrappers/op_wrapper.h"
 #include "litert/vendors/qualcomm/core/wrappers/tensor_wrapper.h"
 #include "litert/vendors/qualcomm/qnn_backend_test/test_utils.h"
@@ -57,7 +58,12 @@ TEST_P(QnnModelTest, BroadcastToFloat16) {
   EXPECT_EQ(ops[0].GetOutputTensor(0).GetDimensions(), kOutputDims);
 
   qnn_model_.MoveOpsToGraph(std::move(ops));
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 }
 
@@ -83,7 +89,12 @@ TEST_P(QnnModelTest, BroadcastToFloat16WithFp32CastsExecutes) {
   ops.emplace_back(::qnn::CreateCastOp(output_f16, output_f32));
 
   qnn_model_.MoveOpsToGraph(std::move(ops));
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 
 #if !defined(__ANDROID__)
@@ -118,7 +129,12 @@ TEST_P(QnnModelTest, BroadcastToFloat32) {
   EXPECT_EQ(ops[0].GetOpCode(), ::qnn::QnnOpCode::kElementWiseAdd);
 
   qnn_model_.MoveOpsToGraph(std::move(ops));
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 
 #if !defined(__ANDROID__)

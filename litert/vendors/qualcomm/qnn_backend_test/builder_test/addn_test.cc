@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include "litert/vendors/qualcomm/core/builders/addn_op_builder.h"
 #include "litert/vendors/qualcomm/core/op_code.h"
+#include "litert/vendors/qualcomm/core/utils/qnn_validation_test_utils.h"
 #include "litert/vendors/qualcomm/qnn_backend_test/test_utils.h"
 
 namespace litert::qnn {
@@ -39,7 +40,12 @@ TEST_P(QnnModelTest, AddNThreeInputs) {
 
   qnn_model_.MoveOpsToGraph(std::move(ops));
 
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 
 #if !defined(__ANDROID__)
@@ -81,7 +87,12 @@ TEST_P(QnnModelTest, AddNTwoInputsEmitsSingleAdd) {
 
   qnn_model_.MoveOpsToGraph(std::move(ops));
 
-  ASSERT_TRUE(qnn_model_.ValidateOpConfig());
+  const auto validation =
+      CaptureQnnValidation([this] { return qnn_model_.ValidateOpConfig(); });
+  if (!validation.result && validation.ReportsUnsupportedFp16()) {
+    GTEST_SKIP() << kUnsupportedHtpFp16Message;
+  }
+  ASSERT_TRUE(validation.result) << validation.log;
   ASSERT_TRUE(qnn_model_.Finalize());
 
 #if !defined(__ANDROID__)

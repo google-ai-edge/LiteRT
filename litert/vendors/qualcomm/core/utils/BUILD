@@ -54,6 +54,16 @@ cc_library(
 )
 
 cc_library(
+    name = "qnn_validation_test_utils",
+    testonly = True,
+    # textual_hdrs avoids forcing a single GUNIT_INTERNAL_BUILD_MODE on callers.
+    textual_hdrs = ["qnn_validation_test_utils.h"],
+    deps = [
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_library(
     name = "test_main",
     testonly = True,
     srcs = ["test_main.cc"],
