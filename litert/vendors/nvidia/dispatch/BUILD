@@ -416,6 +416,7 @@ litert_dispatch_api(
         "fused_topk_registry.h",
         "in_place_state.h",
         "logits_snapshot.h",
+        "pending_arena.h",
         "pending_copies.h",
         "pending_copies_cuda.h",
         "pending_runs.h",
@@ -576,6 +577,19 @@ cc_test(
     ],
     deps = [
         "//litert/vendors/nvidia:cache_layout",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+# Process-wide ledger of other engines' unallocated activation arenas: needs no
+# GPU.
+cc_test(
+    name = "pending_arena_test",
+    srcs = [
+        "pending_arena.h",
+        "pending_arena_test.cc",
+    ],
+    deps = [
         "@com_google_googletest//:gtest_main",
     ],
 )
