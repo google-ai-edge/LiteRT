@@ -20,15 +20,21 @@
 
 LiteRtDispatchDeviceContextT::LiteRtDispatchDeviceContextT(
     const LiteRtRuntimeContext* runtime_context,
-    const litert::samsung::EnnManager* enn_manager)
-    : runtime_context_(runtime_context), enn_manager_(enn_manager), tensor_buffer_registry_(enn_manager) {}
+    const litert::samsung::EnnManager* enn_manager,
+    LrtSamsungOptionsPerformanceMode performance_mode)
+    : runtime_context_(runtime_context),
+      enn_manager_(enn_manager),
+      tensor_buffer_registry_(enn_manager),
+      performance_mode_(performance_mode) {}
 
 litert::Expected<LiteRtDispatchDeviceContextT::UniquePtr>
 LiteRtDispatchDeviceContextT::Create(
     const LiteRtRuntimeContext* runtime_context,
-    const litert::samsung::EnnManager* enn_manager) {
+    const litert::samsung::EnnManager* enn_manager,
+    LrtSamsungOptionsPerformanceMode performance_mode) {
   return LiteRtDispatchDeviceContextT::UniquePtr(
-      new LiteRtDispatchDeviceContextT(runtime_context, enn_manager));
+      new LiteRtDispatchDeviceContextT(runtime_context, enn_manager,
+                                       performance_mode));
 }
 
 litert::Expected<LiteRtTensorBufferHandle>

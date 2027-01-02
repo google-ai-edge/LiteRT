@@ -58,6 +58,23 @@ LiteRtStatus LrtSamsungOptionsSetSocModel(LrtSamsungOptions options,
 
 LiteRtStatus LrtSamsungOptionsGetSocModel(LrtSamsungOptions options,
                                           const char** soc_model);
+
+typedef enum LrtSamsungOptionsPerformanceMode {
+  kLiteRtSamsungPerformanceModeLowPower = 0,
+  kLiteRtSamsungPerformanceModeBalanced = 1,
+  kLiteRtSamsungPerformanceModePerformance = 2,
+} LrtSamsungOptionsPerformanceMode;
+
+// NPU perf mode. Applied when the model is opened (compile options); per-run
+// options do not change it on current Exynos SoCs. Default: performance.
+LiteRtStatus LrtSamsungOptionsSetPerformanceMode(
+    LrtSamsungOptions options,
+    LrtSamsungOptionsPerformanceMode performance_mode);
+
+// Returns kLiteRtStatusErrorNotFound if not set.
+LiteRtStatus LrtSamsungOptionsGetPerformanceMode(
+    LrtSamsungOptions options,
+    LrtSamsungOptionsPerformanceMode* performance_mode);
 #ifdef __cplusplus
 }
 #endif  // __cplusplus

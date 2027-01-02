@@ -124,5 +124,56 @@ TEST(LrtSamsungOptionsTest, CreateFromTomlReturnsParseError) {
   EXPECT_EQ(options, nullptr);
 }
 
+TEST(LrtSamsungOptionsTest, PerformanceMode) {
+  LrtSamsungOptions options;
+  LITERT_ASSERT_OK(LrtCreateSamsungOptions(&options));
+
+  LrtSamsungOptionsPerformanceMode mode;
+  EXPECT_EQ(LrtSamsungOptionsGetPerformanceMode(options, &mode),
+            kLiteRtStatusErrorNotFound);
+
+  LITERT_ASSERT_OK(LrtSamsungOptionsSetPerformanceMode(
+      options, kLiteRtSamsungPerformanceModeBalanced));
+  LITERT_ASSERT_OK(LrtSamsungOptionsGetPerformanceMode(options, &mode));
+  EXPECT_EQ(mode, kLiteRtSamsungPerformanceModeBalanced);
+
+  EXPECT_EQ(LrtSamsungOptionsSetPerformanceMode(
+                options, static_cast<LrtSamsungOptionsPerformanceMode>(5)),
+            kLiteRtStatusErrorInvalidArgument);
+
+  LrtDestroySamsungOptions(options);
+}
+
+TEST(LrtSamsungOptionsTest, PerformanceModeRoundTripsThroughOpaqueData) {
+  LrtSamsungOptions options;
+  LITERT_ASSERT_OK(LrtCreateSamsungOptions(&options));
+  LITERT_ASSERT_OK(LrtSamsungOptionsSetPerformanceMode(
+      options, kLiteRtSamsungPerformanceModeLowPower));
+
+  LrtSamsungOptions parsed;
+  SerializeAndParse(options, &parsed);
+  LrtSamsungOptionsPerformanceMode mode;
+  LITERT_ASSERT_OK(LrtSamsungOptionsGetPerformanceMode(parsed, &mode));
+  EXPECT_EQ(mode, kLiteRtSamsungPerformanceModeLowPower);
+
+  LrtDestroySamsungOptions(parsed);
+  LrtDestroySamsungOptions(options);
+}
+
+TEST(LrtSamsungOptionsTest, PerformanceModeToml) {
+  LrtSamsungOptions options;
+  LITERT_ASSERT_OK(
+      LrtCreateSamsungOptionsFromToml("performance_mode = 1\n", &options));
+  LrtSamsungOptionsPerformanceMode mode;
+  LITERT_ASSERT_OK(LrtSamsungOptionsGetPerformanceMode(options, &mode));
+  EXPECT_EQ(mode, kLiteRtSamsungPerformanceModeBalanced);
+  LrtDestroySamsungOptions(options);
+
+  options = nullptr;
+  EXPECT_NE(LrtCreateSamsungOptionsFromToml("performance_mode = 5\n", &options),
+            kLiteRtStatusOk);
+  EXPECT_EQ(options, nullptr);
+}
+
 }  // namespace
 }  // namespace litert::samsung

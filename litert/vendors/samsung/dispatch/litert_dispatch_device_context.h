@@ -19,6 +19,7 @@
 #define LITERT_VENDORS_SAMSUNG_DISPATCH_DEVICE_CONTEXT_H_
 
 #include "litert/c/litert_tensor_buffer.h"
+#include "litert/c/options/litert_samsung_options.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/samsung/dispatch/enn_manager.h"
@@ -34,7 +35,8 @@ class LiteRtDispatchDeviceContextT {
 
   static litert::Expected<LiteRtDispatchDeviceContextT::UniquePtr> Create(
       const LiteRtRuntimeContext* runtime_context,
-      const litert::samsung::EnnManager* enn_manager);
+      const litert::samsung::EnnManager* enn_manager,
+      LrtSamsungOptionsPerformanceMode performance_mode);
 
   litert::Expected<LiteRtTensorBufferHandle> RegisterTensorBuffer(
       LiteRtTensorBuffer tensor_buffer);
@@ -51,6 +53,10 @@ class LiteRtDispatchDeviceContextT {
 
   const LiteRtRuntimeContext* runtime_context() const {
     return runtime_context_;
+  }
+
+  LrtSamsungOptionsPerformanceMode performance_mode() const {
+    return performance_mode_;
   }
 
  private:
@@ -73,12 +79,15 @@ class LiteRtDispatchDeviceContextT {
     std::vector<EnnBufferPtr> buffers_;
   };
 
-  LiteRtDispatchDeviceContextT(const LiteRtRuntimeContext* runtime_context,
-                               const litert::samsung::EnnManager* enn_manager);
+  LiteRtDispatchDeviceContextT(
+      const LiteRtRuntimeContext* runtime_context,
+      const litert::samsung::EnnManager* enn_manager,
+      LrtSamsungOptionsPerformanceMode performance_mode);
 
   const LiteRtRuntimeContext* runtime_context_;
   const litert::samsung::EnnManager* enn_manager_;
   EnnBufferRegistry tensor_buffer_registry_;
+  LrtSamsungOptionsPerformanceMode performance_mode_;
 };
 
 #endif  // LITERT_VENDORS_SAMSUNG_DISPATCH_DEVICE_CONTEXT_H_

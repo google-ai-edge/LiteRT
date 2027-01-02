@@ -29,6 +29,18 @@
 
 ABSL_DECLARE_FLAG(bool, samsung_large_model_support);
 
+namespace litert::samsung {
+
+bool AbslParseFlag(absl::string_view text,
+                   SamsungOptions::PerformanceMode* mode, std::string* error);
+
+std::string AbslUnparseFlag(SamsungOptions::PerformanceMode mode);
+
+}  // namespace litert::samsung
+
+ABSL_DECLARE_FLAG(litert::samsung::SamsungOptions::PerformanceMode,
+                  samsung_performance_mode);
+
 // PARSERS (internal) //////////////////////////////////////////////////////////
 
 namespace litert::samsung {

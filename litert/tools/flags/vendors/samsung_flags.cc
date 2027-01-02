@@ -32,8 +32,45 @@
 ABSL_FLAG(std::string, samsung_soc_model, "", "Target SoC model.");
 ABSL_FLAG(bool, samsung_large_model_support, false,
           "Whether to enable large model support.");
+ABSL_FLAG(litert::samsung::SamsungOptions::PerformanceMode,
+          samsung_performance_mode,
+          litert::samsung::SamsungOptions::PerformanceMode::kPerformance,
+          "NPU performance mode for Samsung: low_power, balanced or "
+          "performance.");
 
 namespace litert::samsung {
+
+bool AbslParseFlag(absl::string_view text,
+                   SamsungOptions::PerformanceMode* mode, std::string* error) {
+  using PerformanceMode = SamsungOptions::PerformanceMode;
+  if (text == "low_power") {
+    *mode = PerformanceMode::kLowPower;
+    return true;
+  }
+  if (text == "balanced") {
+    *mode = PerformanceMode::kBalanced;
+    return true;
+  }
+  if (text == "performance") {
+    *mode = PerformanceMode::kPerformance;
+    return true;
+  }
+  *error = "Unknown performance mode";
+  return false;
+}
+
+std::string AbslUnparseFlag(SamsungOptions::PerformanceMode mode) {
+  using PerformanceMode = SamsungOptions::PerformanceMode;
+  switch (mode) {
+    case PerformanceMode::kLowPower:
+      return "low_power";
+    case PerformanceMode::kBalanced:
+      return "balanced";
+    case PerformanceMode::kPerformance:
+      return "performance";
+  }
+  return "performance";
+}
 
 Expected<void> UpdateSamsungOptionsFromFlags(SamsungOptions& options) {
   bool large_model_support = absl::GetFlag(FLAGS_samsung_large_model_support);
@@ -44,6 +81,9 @@ Expected<void> UpdateSamsungOptionsFromFlags(SamsungOptions& options) {
   if (!soc_model_str.empty()) {
     LITERT_RETURN_IF_ERROR(options.SetSocModel(soc_model_str.c_str()));
   }
+
+  LITERT_RETURN_IF_ERROR(options.SetPerformanceMode(
+      absl::GetFlag(FLAGS_samsung_performance_mode)));
   return {};
 }
 
