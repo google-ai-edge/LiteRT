@@ -111,7 +111,7 @@ using OpWithPartitionIndex = std::pair<LiteRtOp, LiteRtParamIndex>;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 105;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 106;
 static_assert(kNvidiaCompilerCacheSchemaVersion >=
               litert::nvidia::lut_ops::kCacheSchema);
 
