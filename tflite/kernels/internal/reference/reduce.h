@@ -12,6 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+
 #ifndef TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_REDUCE_H_
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_REDUCE_H_
 
@@ -420,6 +425,20 @@ inline bool QuantizedMeanOrSum(const T* input_data, int32_t input_zero_point,
   for (size_t idx = 0; idx < num_outputs; ++idx) {
     const U shifted_sum =
         static_cast<U>(temp_sum[idx] - input_zero_point * num_elements_in_axis);
+    if (int16_case && std::is_same<U, int32_t>::value && !compute_sum &&
+        output_shift > 0) {
+      // With no right rounding stage, fold the left shift into the product's
+      // right shift so a large sum cannot overflow before INT16 saturation.
+      // At shifts of 31 or more, any nonzero sum already saturates.
+      const int shift = std::max(31 - output_shift, 0);
+      int64_t scaled = static_cast<int64_t>(shifted_sum) * output_multiplier;
+      if (shift > 0) {
+        scaled = (scaled + (int64_t{1} << (shift - 1))) >> shift;
+      }
+      output_data[idx] = static_cast<T>(std::clamp<int64_t>(
+          scaled + output_zero_point, kMinValue, kMaxValue));
+      continue;
+    }
     int32_t output = MultiplyByQuantizedMultiplier(
                          shifted_sum, output_multiplier, output_shift) +
                      output_zero_point;

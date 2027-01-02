@@ -12,6 +12,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+
 #include <stdint.h>
 
 #include <algorithm>
@@ -726,6 +731,39 @@ TEST_F(MeanOpTestQuantizedDifferentScale, QuantizedDifferentScaleInt8) {
 
 TEST_F(MeanOpTestQuantizedDifferentScale, QuantizedDifferentScaleInt16) {
   MeanOpConstModelTest<int16_t, TensorType_INT16>();
+}
+
+TEST_F(MeanOpTestQuantizedDifferentScale, Int16MeanSaturatesLargeSums) {
+  constexpr int kDepth = 768;
+  BaseConstOpModel<BuiltinOperator_MEAN> m(
+      {TensorType_INT16, {6, kDepth}, 0, 0, 0.0006443056045100093f},
+      {TensorType_INT16, {6}, 0, 0, 1.1860894488791018e-08f},
+      {1}, {1}, false);
+  // Include both ends of the input range, the pre shift boundary and
+  // unsaturated results.
+  std::vector<int16_t> input;
+  for (const int sum : {-25165824, -16777217, -463, 463, 16777216, 25165056}) {
+    const int code = sum / kDepth;
+    const int remainder = sum % kDepth;
+    input.insert(input.end(), kDepth - std::abs(remainder), code);
+    input.insert(input.end(), std::abs(remainder),
+                 code + (remainder < 0 ? -1 : 1));
+  }
+  m.PopulateTensor<int16_t>(m.Input(), input);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(),
+              ElementsAre(-32768, -32768, -32749, 32749, 32767, 32767));
+}
+
+TEST_F(MeanOpTestQuantizedDifferentScale, Int16MeanSaturatesAboveInt32Range) {
+  constexpr int kDepth = 768;
+  // The rescaled mean exceeds INT32_MAX even with single rounding.
+  BaseConstOpModel<BuiltinOperator_MEAN> m(
+      {TensorType_INT16, {1, kDepth}, 0, 0, 1.0f},
+      {TensorType_INT16, {1}, 0, 0, 1.0f / 131072}, {1}, {1}, false);
+  m.PopulateTensor<int16_t>(m.Input(), std::vector<int16_t>(kDepth, 32767));
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(), ElementsAre(32767));
 }
 
 TEST(ConstFloatMeanOpTest, KeepDims4DMeanLargeDepthInt8) {
