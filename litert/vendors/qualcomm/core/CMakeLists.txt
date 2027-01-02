@@ -32,6 +32,8 @@ target_link_libraries(qnn_context_config_builder
     PUBLIC
         qnn_common
         absl::span
+    PRIVATE
+        qnn_log
 )
 
 # tensor pool

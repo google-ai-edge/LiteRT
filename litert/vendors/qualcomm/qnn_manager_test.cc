@@ -295,6 +295,18 @@ TEST(InitQnnOptionsTest, PropagatesHtpContextInitAcceleration) {
   EXPECT_TRUE(qnn_options.GetHtpContextInitAcceleration());
 }
 
+TEST(InitQnnOptionsTest, PropagatesHtpConcurrentDeserializationPatchDir) {
+  auto qualcomm_options = litert::qualcomm::QualcommOptions::Create();
+  ASSERT_TRUE(qualcomm_options.HasValue());
+  qualcomm_options->SetHtpContextInitAcceleration(true);
+  qualcomm_options->SetHtpConcurrentDeserializationPatchDir("patch_dir");
+
+  ::qnn::Options qnn_options;
+  EXPECT_EQ(InitQnnOptions(qnn_options, qualcomm_options.Value()),
+            kLiteRtStatusOk);
+  EXPECT_EQ(qnn_options.GetHtpConcurrentDeserializationPatchDir(), "patch_dir");
+}
+
 TEST(QnnManagerTest, AdspLibraryPathPrecedence) {
   static constexpr char kAdsp[] = "ADSP_LIBRARY_PATH";
   const char* original_adsp_ptr = getenv(kAdsp);
