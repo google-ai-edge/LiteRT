@@ -525,9 +525,6 @@ cc_library(
         # "//litert:__subpackages__",
         # "//ml_drift_delegate:__subpackages__",
         # "//weight_loader:__pkg__",
-        # "//third_party/odml/litert_lm/c:__pkg__",
-        # "//third_party/odml/infra/ml_drift_delegate:__pkg__",
-        # "//third_party/odml/infra/fabric:__subpackages__",
         # "//third_party/odml/litert_lm:__subpackages__",
         # copybara:uncomment_end_and_comment_begin
         "//visibility:public",
@@ -544,9 +541,7 @@ cc_library(
     srcs = ["litert_logging_helper.cc"],
     hdrs = ["litert_logging_helper.h"],
     visibility = [
-        # copybara:uncomment_begin(oss litert_lm)
-        # "//litert/runtime/accelerators/gpu:__pkg__",
-        # "//litert/vendors:__subpackages__",
+        "//litert/vendors:__subpackages__",
         # copybara:uncomment_end_and_comment_begin
         "//visibility:public",
         # copybara:comment_end
@@ -584,10 +579,7 @@ cc_library(
     name = "litert_logging_helper_with_compiler_context",
     srcs = ["litert_logging_helper_with_compiler_context.cc"],
     hdrs = ["litert_logging_helper_with_compiler_context.h"],
-    visibility = [
-        "//litert/runtime/accelerators/gpu:__pkg__",
-        "//litert/vendors:__subpackages__",
-    ],
+    visibility = ["//litert/vendors:__subpackages__"],
     deps = [
         ":litert_compiler_context_header",
         ":litert_logging",
@@ -649,7 +641,6 @@ cc_library(
     visibility = [
         "//litert:litert_friends",
         "//litert/c:__pkg__",
-        "//litert/cc/internal:__pkg__",
     ],
     deps = [
         ":litert_accelerator",
@@ -689,10 +680,7 @@ exports_files(srcs = _HEADER_FILES_FOR_SHARED_LIB + ["litert_scheduling_info.h"]
 filegroup(
     name = "internal_headers",
     srcs = _HEADER_FILES_FOR_SHARED_LIB,
-    visibility = [
-        "//litert/c:__pkg__",
-        "//litert/cc:__pkg__",
-    ],
+    visibility = ["//litert/c:__pkg__"],
 )
 
 cc_library(
