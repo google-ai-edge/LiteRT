@@ -1037,6 +1037,29 @@ class Translator {
   // deduplicate the buffers in the flatbuffer.
   llvm::DenseMap<mlir::ElementsAttr, int> const_attribute_to_buffer_map_;
 
+  // Exact key for deduplicating distinct `DenseResourceElementsAttr` instances
+  // holding identical bytes under `use_buffer_offset_`. Comparing `attr_type`,
+  // `value_type`, and `blob_size` directly prevents cross-type/size collisions.
+  struct PhysicalBufferKey {
+    uint64_t physical_hash;
+    const void* attr_type;
+    const void* value_type;
+    size_t blob_size;
+
+    bool operator==(const PhysicalBufferKey& other) const {
+      return physical_hash == other.physical_hash &&
+             attr_type == other.attr_type && value_type == other.value_type &&
+             blob_size == other.blob_size;
+    }
+
+    template <typename H>
+    friend H AbslHashValue(H h, const PhysicalBufferKey& key) {
+      return H::combine(std::move(h), key.physical_hash, key.attr_type,
+                        key.value_type, key.blob_size);
+    }
+  };
+  absl::flat_hash_map<PhysicalBufferKey, int> physical_key_to_buffer_map_;
+
   // Map subgraph name to its debug metadata index and all of its operations'
   // debug metadata indexes. It is built during debug metadata creation, and is
   // used during serializing subgraph/operator.
@@ -1233,11 +1256,50 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
     return empty_buffer_;
   }
 
+  auto type = mlir::cast<TensorType>(value.getType());
+
   if (can_be_deduplicated) {
-    if (const_attribute_to_buffer_map_.find(attr) !=
-        const_attribute_to_buffer_map_.end()) {
-      index = const_attribute_to_buffer_map_[attr];
+    if (auto it = const_attribute_to_buffer_map_.find(attr);
+        it != const_attribute_to_buffer_map_.end()) {
+      index = it->second;
       return empty_buffer_;
+    }
+  }
+
+  // Buffer fingerprint used to dedupe payloads written at buffer offsets.
+  // Computed after the attribute-identity lookup above so weights shared by
+  // MLIR attribute identity are hashed only once.
+  const uint64_t physical_hash =
+      use_buffer_offset_ ? GetPhysicalBufferHash(attr) : 0;
+
+  if (can_be_deduplicated) {
+    if (use_buffer_offset_) {
+      if (auto res_attr =
+              mlir::dyn_cast<mlir::DenseResourceElementsAttr>(attr)) {
+        // MLIR uniques `DenseResourceElementsAttr` by resource key rather than
+        // payload bytes, so even when a weight starts shared across signatures
+        // or unrolled loop passes, non-in-place constant folding / quantization
+        // passes (e.g. transpose/reshape folding on multi-use weights) produce
+        // distinct resource handles with identical bytes. Their payloads are
+        // written once at a shared offset (see AppendBufferData); also share
+        // the buffer index so consumers keying on it (e.g. quantizers and GPU
+        // delegates) see one weight rather than aliased copies.
+        const mlir::AsmResourceBlob* blob = GetBlob(res_attr);
+        const size_t blob_size = blob ? blob->getData().size() : 0;
+        const PhysicalBufferKey key{
+            physical_hash,
+            res_attr.getType().getAsOpaquePointer(),
+            type.getAsOpaquePointer(),
+            blob_size,
+        };
+        auto [it, inserted] =
+            physical_key_to_buffer_map_.try_emplace(key, index);
+        if (!inserted) {
+          index = it->second;
+          const_attribute_to_buffer_map_[attr] = index;
+          return empty_buffer_;
+        }
+      }
     }
     const_attribute_to_buffer_map_[attr] = index;
   }
@@ -1248,7 +1310,6 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
   // trouble calling ConvertToTensor(). For now, extract the tensor data from
   // ElementsAttr directly in this and read type from tflite::TensorType instead
   // of tensorflow::DataType.
-  auto type = mlir::cast<TensorType>(value.getType());
   tflite::TensorType tflite_element_type =
       GetTFLiteType(type.getElementType()).value();
 
@@ -1355,17 +1416,13 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
   }
 
   if (use_buffer_offset_) {
-    // If use_buffer_offset_ is true, creates an empty buffer with offset 0.
-
-    // The hash value of the attribute is used as the buffer fingerprint for
-    // deduplication. This is much cheaper than serializing the attribute to a
-    // string and computing the hash of the string, but can be reliable in some
-    // cases where the MLIR attributes are not deduped properly (e.g. when two
-    // consts of the same value are held in different attribute types).
-    uint64_t h = GetPhysicalBufferHash(attr);
+    // If use_buffer_offset_ is true, create a placeholder buffer whose offset
+    // and size are patched after payloads are appended. `physical_hash` hashes
+    // resource blob bytes directly (falling back to MLIR attribute identity for
+    // non-resource attributes), which is cheaper than serializing first.
     const_buffer_storage_.Insert(
         index, std::make_pair(attr, inst), std::move(applier),
-        /*hash=*/h,
+        /*hash=*/physical_hash,
         /*byte_size_hint=*/mlir::TFL::GetSizeInBytes(type));
     return tflite::CreateBuffer(builder_, 0, 1, 1);
   } else {
