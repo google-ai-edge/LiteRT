@@ -137,11 +137,11 @@ as `AGNOSTIC`.
 | `SELECT_V2` / `SELECT` | `AGNOSTIC` / `OPAQUE`, both `narrowable_inputs=(1, 2)`. |
 | `SOFTMAX`, `L2_NORMALIZATION` | `OPAQUE`. `L2_NORMALIZATION` also `handles_fused_activation` and `precision_sensitive_inputs=(0,)`. |
 
-`shape.py` (16 operators):
+`shape.py` (18 operators):
 
 | Operators | Class | Parameters / notes |
 |---|---|---|
-| `SLICE`, `PAD`, `PADV2`, `REVERSE_V2`, `CUMSUM`, `TILE`, `CONCATENATION` | `AXIS` | `SLICE (1, 2)`, `PAD (1,)`, `PADV2 (1, 2)`, `REVERSE_V2`/`CUMSUM`/`TILE (1,)`. |
+| `SLICE`, `STRIDED_SLICE`, `GATHER`, `PAD`, `PADV2`, `REVERSE_V2`, `CUMSUM`, `TILE`, `CONCATENATION` | `AXIS` | `SLICE (1, 2)`, `STRIDED_SLICE (1, 2, 3)`, `GATHER` narrowable `(1,)`, `PAD (1,)`, `PADV2 (1, 2)`, `REVERSE_V2`/`CUMSUM`/`TILE (1,)`. |
 | `TRANSPOSE` | `OPAQUE` | `(1,)`, `natively_quantized`. |
 | `RESHAPE`, `PACK`, `UNPACK` | `OPAQUE` | The `RESHAPE` target comes from a constant operand, then `new_shape`, then the output shape. |
 | `BROADCAST_TO`, `ONE_HOT` | `OPAQUE` | `(1,)`. |
@@ -182,7 +182,7 @@ output, the pattern pass in `core/transforms` folds unfused last-axis RMSNorm
 chains into this composite when it is registered and not configured for
 `decomposition`.
 
-The default registry holds 79 operators.
+The default registry holds 81 operators.
 
 ### Quantized operands
 

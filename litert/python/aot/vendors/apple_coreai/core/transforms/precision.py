@@ -268,7 +268,7 @@ def precision_pass(
         qat_bounds=qat_bounds if preserve_qat else None,
     ).run()
     if options.fp16_activation:
-      protected = protected_ops(subgraph, registry)
+      protected = protected_ops(subgraph, registry, io_dtype=options.io_dtype)
       _rewrite_scaled_sums(subgraph, protected)
       _Fp16(subgraph, options, registry, protected).run()
       _narrow_constants(subgraph, registry)
@@ -295,13 +295,16 @@ def fits_narrow(array: np.ndarray) -> bool:
 
 
 def protected_ops(
-    subgraph: ir.Subgraph, registry: registry_lib.OpRegistry
+    subgraph: ir.Subgraph,
+    registry: registry_lib.OpRegistry,
+    io_dtype: options_lib.IoDType = options_lib.IoDType.PRESERVE,
 ) -> set[ir.Op]:
   """The operators that compute in float32 under `Precision.FP16` (P3a-P3d).
 
   Args:
     subgraph: The subgraph.
     registry: Operator registrations.
+    io_dtype: Public port dtype policy.
 
   Returns:
     The protected operators.
@@ -328,6 +331,74 @@ def protected_ops(
         protected |= _angle_cone(operand)
         protected.add(op)
   _ForwardNormCone(protected).extend(subgraph)
+  # Keep TOPK_V2 and its post-topk sampling arithmetic (e.g. temperature
+  # scaling, Gumbel noise addition, and ARG_MAX) in float32 so `ca.argsort` +
+  # `ca.gather_along_axis` + `ca.argmax` stay together outside ANE regions
+  # while preserving exact float32 logit ranking for autoregressive sampling.
+  sampler_tensors: set[ir.Tensor] = set()
+  for op in subgraph.ops:
+    if (
+        op.code == OpCode.TOPK_V2
+        and op.inputs
+        and _is_static(op.inputs[0])
+        and op.inputs[0].element_type in _WIDE_FLOATS
+    ):
+      protected.add(op)
+      if op.outputs and op.outputs[0].element_type in _WIDE_FLOATS:
+        sampler_tensors.add(op.outputs[0])
+  if sampler_tensors:
+    candidate_producers: dict[ir.Tensor, ir.Op] = {}
+    arg_max_ops: list[ir.Op] = []
+    for op in subgraph.ops:
+      if op.code in (OpCode.MUL, OpCode.ADD, OpCode.SUB, OpCode.DIV):
+        if (
+            any(t in sampler_tensors for t in op.inputs)
+            and len(op.outputs) == 1
+        ):
+          if (
+              _is_static(op.outputs[0])
+              and op.outputs[0].element_type in _WIDE_FLOATS
+          ):
+            sampler_tensors.add(op.outputs[0])
+            candidate_producers[op.outputs[0]] = op
+      elif (
+          op.code == OpCode.ARG_MAX
+          and op.inputs
+          and op.inputs[0] in sampler_tensors
+      ):
+        arg_max_ops.append(op)
+    pending: list[ir.Tensor] = []
+    for op in arg_max_ops:
+      protected.add(op)
+      pending.append(op.inputs[0])
+    visited: set[ir.Tensor] = set()
+    while pending:
+      tensor = pending.pop()
+      if tensor in visited:
+        continue
+      visited.add(tensor)
+      producer = candidate_producers.get(tensor)
+      if producer is None:
+        continue
+      protected.add(producer)
+      pending.extend(producer.inputs)
+  # Wide output-port concatenations (e.g. stacking 18 depth-step embeddings)
+  # run in float32 directly at the graph boundary so ANE does not have to keep
+  # every input tensor live across an entire ANE region only to immediately
+  # widen the result for the float32 output port. Only protect under
+  # `IoDType.PRESERVE`: under `IoDType.FP16` the output port is float16, so
+  # protecting the concat would add redundant casts and break idempotency.
+  if io_dtype is options_lib.IoDType.PRESERVE:
+    subgraph_outputs = set(subgraph.outputs)
+    for op in subgraph.ops:
+      if (
+          op.code == OpCode.CONCATENATION
+          and len(op.inputs) >= 8
+          and len(op.outputs) == 1
+          and op.outputs[0] in subgraph_outputs
+          and op.outputs[0].element_type in _WIDE_FLOATS
+      ):
+        protected.add(op)
   return protected
 
 

@@ -22,10 +22,10 @@ tensor shapes.
 
 Axes and constant parameters are taken as the IR states them: in NCHW
 regions the layout pass has already rewritten them (`LayoutClass.AXIS`:
-SLICE, CONCATENATION, PAD, PADV2, REVERSE_V2, CUMSUM, TILE). Index-based
-and rank-changing operators (RESHAPE, TRANSPOSE, PACK, UNPACK,
-BROADCAST_TO, the gathers, DYNAMIC_UPDATE_SLICE, ONE_HOT) are layout
-boundaries (`LayoutClass.OPAQUE`).
+SLICE, STRIDED_SLICE, GATHER, CONCATENATION, PAD, PADV2, REVERSE_V2, CUMSUM,
+TILE). Index-based and rank-changing operators (RESHAPE, TRANSPOSE, PACK,
+UNPACK, BROADCAST_TO, GATHER_ND, EMBEDDING_LOOKUP, DYNAMIC_UPDATE_SLICE,
+ONE_HOT) are layout boundaries (`LayoutClass.OPAQUE`).
 """
 
 from collections.abc import Mapping, Sequence
@@ -219,41 +219,241 @@ def translate_transpose(ctx: LoweringContext, op: ir.Op) -> Value:
 
 
 def translate_slice(ctx: LoweringContext, op: ir.Op) -> Value:
-  """SLICE with constant `begin` and `size` (`-1` sizes run to the end)."""
-  x, _, _ = common.check_inputs(ctx, op, 3)
+  """SLICE with constant `size` and constant or dynamic `begin`."""
+  x, begin_tensor, _ = common.check_inputs(ctx, op, 3)
   out = common.single_output(ctx, op)
   common.require_same_type("SLICE", [x, out])
   rank = common.rank(x)
-  # TFLite decodes both bounds with the dtype of `begin`.
-  begin_type = common.require_type(
-      "SLICE", ctx.input_tensor(op, 1), common.INDEX_TYPES, "begin"
-  )
-  common.require_type("SLICE", ctx.input_tensor(op, 2), (begin_type,), "size")
-  begin = common.constant_vector(ctx, op, 1, "SLICE begin")
-  size = common.constant_vector(ctx, op, 2, "SLICE size")
-  if begin.size != rank or size.size != rank:
+  # TFLite decodes both bounds with the dtype of `begin`; `precision_pass` may
+  # narrow `begin` (in `narrowable_inputs`) to INT16/INT8 while keeping `size`
+  # in INT32/INT64.
+  size_tensor = ctx.input_tensor(op, 2)
+  if not common.is_integer(begin_tensor):
     raise ValueError(
-        f"SLICE: begin and size must have one entry per input axis ({rank}),"
-        f" got {begin.size} and {size.size}."
+        f"SLICE: begin {common.describe(begin_tensor)} must be an integer"
+        f" tensor, got {common.type_name(begin_tensor)}."
+    )
+  if begin_tensor.element_type in common.INDEX_TYPES:
+    common.require_type(
+        "SLICE", size_tensor, (begin_tensor.element_type,), "size"
+    )
+  else:
+    common.require_type("SLICE", size_tensor, common.INDEX_TYPES, "size")
+  size = common.constant_vector(ctx, op, 2, "SLICE size")
+  if size.size != rank:
+    raise ValueError(
+        f"SLICE: size must have one entry per input axis ({rank}),"
+        f" got {size.size}."
     )
   shape = np.array(common.shape(x), dtype=np.int64)
-  end = np.where(size == -1, shape, begin + size)
-  if (
-      np.any(begin < 0)
-      or np.any(end > shape)
-      or np.any(end < begin)
-      or np.any(size < -1)
-  ):
-    raise ValueError(
-        f"SLICE: begin {begin.tolist()} and size {size.tolist()} are out of"
-        f" range for shape {shape.tolist()}."
+  if begin_tensor.is_constant:
+    begin = common.constant_vector(ctx, op, 1, "SLICE begin")
+    if begin.size != rank:
+      raise ValueError(
+          f"SLICE: begin and size must have one entry per input axis ({rank}),"
+          f" got {begin.size} and {size.size}."
+      )
+    end = np.where(size == -1, shape, begin + size)
+    if (
+        np.any(begin < 0)
+        or np.any(end > shape)
+        or np.any(end < begin)
+        or np.any(size < -1)
+    ):
+      raise ValueError(
+          f"SLICE: begin {begin.tolist()} and size {size.tolist()} are out of"
+          f" range for shape {shape.tolist()}."
+      )
+    return ca.slice_(
+        ctx.value(x),
+        common.int32_vector(begin),
+        common.int32_vector(end),
+        common.int32_vector(np.ones(rank, dtype=np.int64)),
     )
-  return ca.slice_(
-      ctx.value(x),
-      common.int32_vector(begin),
-      common.int32_vector(end),
-      common.int32_vector(np.ones(rank, dtype=np.int64)),
+  # Dynamic `begin` with static `size`: gather along each sliced axis so the
+  # output shape remains statically known for CoreAI / ANE.
+  if common.shape(begin_tensor) != (rank,):
+    raise ValueError(
+        f"SLICE: begin must have shape [{rank}], got"
+        f" {list(common.shape(begin_tensor))}."
+    )
+  if np.any(size < 0) or np.any(size > shape):
+    raise ValueError(
+        "SLICE: dynamic begin requires non-negative static size within"
+        f" {shape.tolist()}, got {size.tolist()}."
+    )
+  begin_i32 = _index_value(ctx, op, begin_tensor)
+  result = ctx.value(x)
+  for axis in range(rank):
+    axis_size = int(size[axis])
+    axis_dim = int(shape[axis])
+    if axis_size == axis_dim:
+      continue
+    b_a = ca.slice_(
+        begin_i32,
+        common.int32_vector([axis]),
+        common.int32_vector([axis + 1]),
+        common.int32_vector([1]),
+    )
+    b_a = ca.broadcasting_minimum(
+        ca.broadcasting_maximum(b_a, common.int32_vector([0])),
+        common.int32_vector([axis_dim - axis_size]),
+    )
+    idx = ca.broadcasting_add(
+        b_a, coreai_adapter.constant(np.arange(axis_size, dtype=np.int32))
+    )
+    if axis != 0:
+      move_to_front = [axis, *range(axis), *range(axis + 1, rank)]
+      result = ca.transpose(result, np.array(move_to_front, dtype=np.uint32))
+    result = ca.gather_nd(result, common.reshape(idx, (axis_size, 1)))
+    if axis != 0:
+      restore_perm = [*range(1, axis + 1), 0, *range(axis + 1, rank)]
+      result = ca.transpose(result, np.array(restore_perm, dtype=np.uint32))
+  return result
+
+
+def translate_strided_slice(ctx: LoweringContext, op: ir.Op) -> Value:
+  """STRIDED_SLICE with constant `begin`, `end`, and positive `strides`."""
+  x, _, _, _ = common.check_inputs(ctx, op, 4)
+  out = common.single_output(ctx, op)
+  common.require_same_type("STRIDED_SLICE", [x, out])
+  begin_type = common.require_type(
+      "STRIDED_SLICE", ctx.input_tensor(op, 1), common.INDEX_TYPES, "begin"
   )
+  common.require_type(
+      "STRIDED_SLICE", ctx.input_tensor(op, 2), (begin_type,), "end"
+  )
+  common.require_type(
+      "STRIDED_SLICE", ctx.input_tensor(op, 3), (begin_type,), "strides"
+  )
+  begin_raw = common.constant_vector(ctx, op, 1, "STRIDED_SLICE begin")
+  end_raw = common.constant_vector(ctx, op, 2, "STRIDED_SLICE end")
+  strides_raw = common.constant_vector(ctx, op, 3, "STRIDED_SLICE strides")
+  n_specs = begin_raw.size
+  if end_raw.size != n_specs or strides_raw.size != n_specs:
+    raise ValueError(
+        f"STRIDED_SLICE: begin ({begin_raw.size}), end ({end_raw.size}), and"
+        f" strides ({strides_raw.size}) must have the same length."
+    )
+  options = common.options_of(op)
+  begin_mask = int(getattr(options, "beginMask", 0))
+  end_mask = int(getattr(options, "endMask", 0))
+  ellipsis_mask = int(getattr(options, "ellipsisMask", 0))
+  new_axis_mask = int(getattr(options, "newAxisMask", 0))
+  shrink_axis_mask = int(getattr(options, "shrinkAxisMask", 0))
+  offset = bool(getattr(options, "offset", False))
+
+  in_shape = common.shape(x)
+  rank = len(in_shape)
+  # Count ellipsis bits (at most one is valid in TFLite).
+  ellipsis_indices = [i for i in range(n_specs) if (ellipsis_mask >> i) & 1]
+  if len(ellipsis_indices) > 1:
+    raise ValueError(
+        f"STRIDED_SLICE: multiple ellipsis bits set in mask {ellipsis_mask}."
+    )
+  num_new_axes = sum(
+      1
+      for i in range(n_specs)
+      if ((new_axis_mask >> i) & 1) and not ((ellipsis_mask >> i) & 1)
+  )
+  num_ellipsis = len(ellipsis_indices)
+  ellipsis_span = rank - (n_specs - num_new_axes - num_ellipsis)
+  if ellipsis_span < 0:
+    raise ValueError(
+        f"STRIDED_SLICE: {n_specs} slice specs exceed input rank {rank}."
+    )
+
+  starts = np.zeros(rank, dtype=np.int64)
+  ends = np.array(in_shape, dtype=np.int64)
+  steps = np.ones(rank, dtype=np.int64)
+  out_dims: list[int] = []
+
+  in_axis = 0
+  for spec_i in range(n_specs):
+    if (ellipsis_mask >> spec_i) & 1:
+      out_dims.extend(in_shape[in_axis : in_axis + ellipsis_span])
+      in_axis += ellipsis_span
+      continue
+    if (new_axis_mask >> spec_i) & 1:
+      out_dims.append(1)
+      continue
+    if in_axis >= rank:
+      raise ValueError(
+          f"STRIDED_SLICE: spec {spec_i} exceeds input rank {rank}."
+      )
+    dim = in_shape[in_axis]
+    step = int(strides_raw[spec_i])
+    if step == 0:
+      raise ValueError(
+          f"STRIDED_SLICE: stride on axis {in_axis} must be non-zero."
+      )
+    if step < 0:
+      raise UnsupportedConfigurationError(
+          f"STRIDED_SLICE: negative stride {step} on axis {in_axis} is not"
+          " supported."
+      )
+    is_shrink = bool((shrink_axis_mask >> spec_i) & 1)
+    if is_shrink:
+      b = int(begin_raw[spec_i])
+      if b < 0:
+        b += dim
+      if b < 0 or b >= dim:
+        raise ValueError(
+            f"STRIDED_SLICE: shrink index {int(begin_raw[spec_i])} is out of"
+            f" range for axis {in_axis} of size {dim}."
+        )
+      starts[in_axis] = b
+      ends[in_axis] = b + 1
+      steps[in_axis] = 1
+    else:
+      if (begin_mask >> spec_i) & 1:
+        b = 0
+      else:
+        b = int(begin_raw[spec_i])
+        if b < 0:
+          b += dim
+        b = max(0, min(b, dim))
+      if (end_mask >> spec_i) & 1:
+        e = dim
+      else:
+        e = int(end_raw[spec_i])
+        if offset:
+          e = b + e
+        elif e < 0:
+          e += dim
+        e = max(b, min(e, dim))
+      starts[in_axis] = b
+      ends[in_axis] = e
+      steps[in_axis] = step
+      out_dims.append(int((e - b + step - 1) // step) if e > b else 0)
+    in_axis += 1
+
+  out_dims.extend(in_shape[in_axis:])
+  out_shape = common.shape(out)
+  if out_shape != tuple(out_dims):
+    raise ValueError(
+        f"STRIDED_SLICE: output shape {list(out_shape)} does not match"
+        f" expected shape {out_dims}."
+    )
+
+  if rank > 0:
+    result = ca.slice_(
+        ctx.value(x),
+        common.int32_vector(starts),
+        common.int32_vector(ends),
+        common.int32_vector(steps),
+    )
+  else:
+    result = ctx.value(x)
+  sliced_shape = tuple(
+      int((ends[i] - starts[i] + steps[i] - 1) // steps[i])
+      if ends[i] > starts[i]
+      else 0
+      for i in range(rank)
+  )
+  if sliced_shape != out_shape:
+    result = common.reshape(result, out_shape)
+  return result
 
 
 # -------------------------------------------------- CONCATENATION and PACK
@@ -270,6 +470,26 @@ def _check_activation(ctx: LoweringContext, op: ir.Op, out: ir.Tensor) -> None:
     common.reject_activation(
         ctx, op, f"{common.type_name(out)} operands (floating point only)"
     )
+
+
+_MAX_CONCAT_INPUTS = 8
+
+
+def _tree_concat(axis: int, values: Sequence[Value]) -> Value:
+  """Concatenates `values` in chunks of at most `_MAX_CONCAT_INPUTS`."""
+  current = list(values)
+  if len(current) == 1:
+    return current[0]
+  axis_scalar = np.array(axis, dtype=np.int32)
+  while len(current) > _MAX_CONCAT_INPUTS:
+    next_level: list[Value] = []
+    for i in range(0, len(current), _MAX_CONCAT_INPUTS):
+      chunk = current[i : i + _MAX_CONCAT_INPUTS]
+      next_level.append(
+          chunk[0] if len(chunk) == 1 else ca.concat(axis_scalar, chunk)
+      )
+    current = next_level
+  return current[0] if len(current) == 1 else ca.concat(axis_scalar, current)
 
 
 def translate_concatenation(ctx: LoweringContext, op: ir.Op) -> Value:
@@ -299,9 +519,7 @@ def translate_concatenation(ctx: LoweringContext, op: ir.Op) -> Value:
           f" {common.rank(tensor)}, expected {rank}."
       )
   values = [ctx.value(tensor) for tensor in inputs]
-  if len(values) == 1:
-    return values[0]
-  return ca.concat(np.array(axis, dtype=np.int32), values)
+  return _tree_concat(axis, values)
 
 
 def translate_pack(ctx: LoweringContext, op: ir.Op) -> Value:
@@ -327,7 +545,7 @@ def translate_pack(ctx: LoweringContext, op: ir.Op) -> Value:
   values = [common.reshape(ctx.value(tensor), expanded) for tensor in inputs]
   if len(values) == 1:
     return values[0]
-  return ca.concat(np.array(axis, dtype=np.int32), values)
+  return _tree_concat(axis, values)
 
 
 # ------------------------------------------------------------------ UNPACK
@@ -526,6 +744,55 @@ def translate_gather_nd(ctx: LoweringContext, op: ir.Op) -> Value:
         f" the gathered shape {list(expected)}."
     )
   return ca.gather_nd(ctx.value(params), _index_value(ctx, op, indices))
+
+
+def translate_gather(ctx: LoweringContext, op: ir.Op) -> Value:
+  """GATHER along `GatherOptions.axis` (`batch_dims == 0`)."""
+  params, indices = common.check_inputs(ctx, op, 2)
+  out = common.single_output(ctx, op)
+  common.require_same_type("GATHER", [params, out])
+  options = common.options_of(op)
+  batch_dims = int(getattr(options, "batchDims", 0))
+  if batch_dims != 0:
+    raise UnsupportedConfigurationError(
+        f"GATHER: batch_dims={batch_dims} is not supported (expected 0)."
+    )
+  params_shape = common.shape(params)
+  if not params_shape:
+    raise ValueError("GATHER needs a params tensor of rank one or more.")
+  rank = len(params_shape)
+  axis = common.normalize_axis("GATHER", int(getattr(options, "axis", 0)), rank)
+  indices_shape = common.shape(indices)
+  expected = (*params_shape[:axis], *indices_shape, *params_shape[axis + 1 :])
+  if common.shape(out) != expected:
+    raise ValueError(
+        f"GATHER: output shape {list(common.shape(out))} does not match"
+        f" expected shape {list(expected)}."
+    )
+  params_val = ctx.value(params)
+  if axis != 0:
+    move_to_front = [axis, *range(axis), *range(axis + 1, rank)]
+    params_val = ca.transpose(
+        params_val, np.array(move_to_front, dtype=np.uint32)
+    )
+  # CoreAI's `gather_nd` requires rank >= 2 indices; promote scalar `()`
+  # indices to `(1, 1)` and squeeze the leading singleton afterwards.
+  idx_shape = (*indices_shape, 1) if indices_shape else (1, 1)
+  idx_val = common.reshape(_index_value(ctx, op, indices), idx_shape)
+  gathered = ca.gather_nd(params_val, idx_val)
+  if not indices_shape:
+    gathered = common.reshape(
+        gathered, (*params_shape[:axis], *params_shape[axis + 1 :])
+    )
+  elif axis != 0:
+    k = len(indices_shape)
+    restore_perm = [
+        *range(k, k + axis),
+        *range(k),
+        *range(k + axis, k + rank - 1),
+    ]
+    gathered = ca.transpose(gathered, np.array(restore_perm, dtype=np.uint32))
+  return gathered
 
 
 # Float16 one-hot `EMBEDDING_LOOKUP` (`_one_hot_embedding_lookup`). Tables of
@@ -811,6 +1078,24 @@ def translate_embedding_lookup(ctx: LoweringContext, op: ir.Op) -> Value:
 # ---------------------------------------------------- DYNAMIC_UPDATE_SLICE
 
 
+def _try_static_int_vector(tensor: ir.Tensor) -> list[int] | None:
+  """Returns a 1-D int list if `tensor` is a constant or `PACK` of constants."""
+  if tensor.is_constant:
+    return [int(v) for v in dtypes.constant_array(tensor).reshape(-1).tolist()]
+  producer = tensor.defining_op
+  if (
+      producer is not None
+      and producer.code == ir.OpCode.PACK
+      and int(getattr(common.options_of(producer), "axis", 0)) == 0
+      and producer.inputs
+      and all(
+          inp.is_constant and common.rank(inp) == 0 for inp in producer.inputs
+      )
+  ):
+    return [int(dtypes.constant_array(inp).item()) for inp in producer.inputs]
+  return None
+
+
 def translate_dynamic_update_slice(ctx: LoweringContext, op: ir.Op) -> Value:
   """DYNAMIC_UPDATE_SLICE with TFLite's clamped start indices."""
   operand, update, start = common.check_inputs(ctx, op, 3)
@@ -831,12 +1116,103 @@ def translate_dynamic_update_slice(ctx: LoweringContext, op: ir.Op) -> Value:
         f"DYNAMIC_UPDATE_SLICE: update shape {list(update_shape)} does not"
         f" fit the operand shape {list(operand_shape)}."
     )
-  if not common.is_integer(start) or common.shape(start) != (rank,):
+  updated_axes = [
+      i for i, (u, n) in enumerate(zip(update_shape, operand_shape)) if u < n
+  ]
+  is_fp16_start = (
+      start.element_type == ElementType.FLOAT16
+      and common.shape(start) == (rank,)
+      and operand.element_type == ElementType.FLOAT16
+      and all(update_shape[i] == 1 for i in updated_axes)
+      and all(s > 0 for s in update_shape)
+      and all(operand_shape[i] <= 2048 for i in updated_axes)
+  )
+  if not is_fp16_start and (
+      not common.is_integer(start) or common.shape(start) != (rank,)
+  ):
     raise ValueError(
         "DYNAMIC_UPDATE_SLICE: start_indices must be an integer vector with"
         f" one entry per axis ({rank}), got {common.type_name(start)} of shape"
         f" {list(common.shape(start))}."
     )
+  if not updated_axes:
+    return ctx.value(update)
+  if is_fp16_start:
+    upper_f16 = coreai_adapter.constant(
+        (
+            np.array(operand_shape, np.int64) - np.array(update_shape, np.int64)
+        ).astype(np.float16)
+    )
+    begin_f16 = ca.broadcasting_minimum(
+        ca.broadcasting_maximum(
+            ctx.value(start),
+            coreai_adapter.constant(np.array(0.0, dtype=np.float16)),
+        ),
+        upper_f16,
+    )
+    mask: Value | None = None
+    for axis in updated_axes:
+      dim = operand_shape[axis]
+      idx = ca.slice_(
+          begin_f16,
+          common.int32_vector([axis]),
+          common.int32_vector([axis + 1]),
+          common.int32_vector([1]),
+      )
+      idx = common.reshape(idx, (1,) * rank)
+      iota_shape = tuple(dim if j == axis else 1 for j in range(rank))
+      iota = coreai_adapter.constant(
+          np.arange(dim, dtype=np.float16).reshape(iota_shape)
+      )
+      axis_mask = ca.broadcasting_equal(iota, idx)
+      mask = axis_mask if mask is None else ca.broadcasting_and(mask, axis_mask)
+    assert mask is not None
+    return ca.broadcasting_where(mask, ctx.value(update), ctx.value(operand))
+  # When `start_indices` is statically known and only a single axis is updated,
+  # lower directly to static `slice_` + `concat`. This avoids runtime index
+  # math and constant-folded boolean `broadcasting_where` masks that trigger
+  # `ANECCompileOffline` failures on ANE.
+  static_starts = _try_static_int_vector(start)
+  if (
+      static_starts is not None
+      and len(static_starts) == rank
+      and len(updated_axes) == 1
+  ):
+    axis = updated_axes[0]
+    dim = operand_shape[axis]
+    upd_dim = update_shape[axis]
+    pos = max(0, min(static_starts[axis], dim - upd_dim))
+    if upd_dim == 0:
+      return ctx.value(operand)
+    operand_val = ctx.value(operand)
+    parts: list[Value] = []
+    steps = common.int32_vector([1] * rank)
+    if pos > 0:
+      end_before = list(operand_shape)
+      end_before[axis] = pos
+      parts.append(
+          ca.slice_(
+              operand_val,
+              common.int32_vector([0] * rank),
+              common.int32_vector(end_before),
+              steps,
+          )
+      )
+    parts.append(ctx.value(update))
+    if pos + upd_dim < dim:
+      begin_after = [0] * rank
+      begin_after[axis] = pos + upd_dim
+      parts.append(
+          ca.slice_(
+              operand_val,
+              common.int32_vector(begin_after),
+              common.int32_vector(operand_shape),
+              steps,
+          )
+      )
+    if len(parts) == 1:
+      return parts[0]
+    return ca.concat(np.array(axis, dtype=np.int32), parts)
   # Clamp in the declared index width (INT64, or INT32 for narrower types)
   # before narrowing to int32, so large INT64 indices keep TFLite's clamped
   # semantics instead of overflowing.
@@ -857,6 +1233,45 @@ def translate_dynamic_update_slice(ctx: LoweringContext, op: ir.Op) -> Value:
       upper,
   )
   begin = common.cast_to(begin, ElementType.INT32)
+  # When every updated axis writes a single slice (`update_shape[axis] == 1`),
+  # lower via `broadcasting_equal` + `broadcasting_where` instead of
+  # `slice_update` (`mps.strided_slice_update` is unsupported on ANE and forces
+  # every KV-cache update out of ANE regions onto GPU).
+  if all(update_shape[i] == 1 for i in updated_axes) and all(
+      s > 0 for s in update_shape
+  ):
+    mask: Value | None = None
+    for axis in updated_axes:
+      dim = operand_shape[axis]
+      idx = ca.slice_(
+          begin,
+          common.int32_vector([axis]),
+          common.int32_vector([axis + 1]),
+          common.int32_vector([1]),
+      )
+      idx = common.reshape(idx, (1,) * rank)
+      if dim <= 2048 and operand.element_type == ElementType.FLOAT16:
+        # Every integer in [0, 2048] is exact in float16; matching
+        # `_one_hot_mask` avoids introducing `INT16` comparisons inside FP16 ANE
+        # regions.
+        cmp_type = ElementType.FLOAT16
+        cmp_dtype = np.float16
+      elif dim <= 32767:
+        cmp_type = ElementType.INT16
+        cmp_dtype = np.int16
+      else:
+        cmp_type = ElementType.INT32
+        cmp_dtype = np.int32
+      idx = common.cast_to(idx, cmp_type)
+      iota_shape = tuple(dim if j == axis else 1 for j in range(rank))
+      iota = coreai_adapter.constant(
+          np.arange(dim, dtype=cmp_dtype).reshape(iota_shape)
+      )
+      axis_mask = ca.broadcasting_equal(iota, idx)
+      mask = axis_mask if mask is None else ca.broadcasting_and(mask, axis_mask)
+    assert mask is not None
+    return ca.broadcasting_where(mask, ctx.value(update), ctx.value(operand))
+
   end = ca.broadcasting_add(begin, common.int32_vector(update_shape))
   return ca.slice_update(
       ctx.value(operand),
@@ -1047,7 +1462,13 @@ REGISTRATIONS: Mapping[str, OpRegistration] = {
     "SLICE": common.register(
         translate_slice,
         layout_class=LayoutClass.AXIS,
-        parameter_inputs=(1, 2),
+        parameter_inputs=(2,),
+        narrowable_inputs=(1,),
+    ),
+    "STRIDED_SLICE": common.register(
+        translate_strided_slice,
+        layout_class=LayoutClass.AXIS,
+        parameter_inputs=(1, 2, 3),
     ),
     "CONCATENATION": common.register(
         translate_concatenation, layout_class=LayoutClass.AXIS
@@ -1068,6 +1489,11 @@ REGISTRATIONS: Mapping[str, OpRegistration] = {
         translate_broadcast_to,
         layout_class=LayoutClass.OPAQUE,
         parameter_inputs=(1,),
+    ),
+    "GATHER": common.register(
+        translate_gather,
+        layout_class=LayoutClass.AXIS,
+        narrowable_inputs=(1,),
     ),
     "GATHER_ND": common.register(
         translate_gather_nd,

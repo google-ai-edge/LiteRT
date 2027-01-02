@@ -29,8 +29,12 @@ and `INT8` / `UINT8` / `INT16` / `INT32` / `INT4` / `INT2` storage:
     arithmetic where `_use_affine_arithmetic_dequantize` applies). It lowers
     `INT16` / `INT32` to explicit `(q - zero_point) * scale` arithmetic, and
     always lowers sub-byte storage and block-wise parameters to
-    `blockwise_shift_scale`. A floating operand (TFLite's float16 weights) is
-    converted to the floating output type.
+    `blockwise_shift_scale`. Under `DEQUANTIZE=materialize`, constant quantized
+    weights (including sub-byte and block-wise weights) are dequantized on the
+    host into floating-point constants instead of emitting runtime
+    `blockwise_shift_scale` / `dequantize` ops, while dynamic activations keep
+    the standard `dequantize` / affine-arithmetic lowering. A floating operand
+    (TFLite's float16 weights) is converted to the floating output type.
 *   QUANTIZE lowers to explicit arithmetic for every storage type: divide by
     the scale, round half away from zero, add the zero point and saturate
     (the `quantize` primitive rounds ties to even); a quantized operand is
@@ -219,10 +223,9 @@ def translate_dequantize(ctx: LoweringContext, op: ir.Op) -> Value:
         f" FLOAT16, got {common.type_name(out)}."
     )
   target = dtypes.numpy_dtype(out.element_type)
-  value = ctx.value(x)
   if common.is_floating(x):
     # TFLite's DEQUANTIZE of float16 weights: a plain conversion.
-    return common.cast_to(value, ElementType(out.element_type))
+    return common.cast_to(ctx.value(x), ElementType(out.element_type))
   if not common.is_quantized_storage(x):
     raise UnsupportedConfigurationError(
         f"DEQUANTIZE: input {common.describe(x)} is {common.type_name(x)}"
@@ -231,6 +234,12 @@ def translate_dequantize(ctx: LoweringContext, op: ir.Op) -> Value:
     )
   params = _checked_params("DEQUANTIZE", x, "quantized input")
   storage = ElementType(x.element_type)
+  if x.is_constant and ctx.options.lowering("DEQUANTIZE") == "materialize":
+    dequantized = quantization.dequantize_array(
+        dtypes.constant_array(x), params, target
+    )
+    return coreai_adapter.constant(dequantized)
+  value = ctx.value(x)
   if storage not in _SHIFT_SCALE_STORAGE_TYPES and isinstance(
       params, quantization.BlockwiseParams
   ):
