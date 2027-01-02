@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include <utility>
 
@@ -79,8 +84,11 @@ TEST(TransformationTest, NoMatch) {
   auto plugins =
       CompilerPlugin::LoadPlugins({GetLiteRtPath(kTestPluginSearchPath)});
 
-  auto transform_result = TransformModel(plugins->front(), model);
+  bool model_modified = false;
+  auto transform_result =
+      TransformModel(plugins->front(), model, /*soc_model=*/"", &model_modified);
   ASSERT_TRUE(transform_result);
+  EXPECT_FALSE(model_modified);
   ASSERT_EQ(model.MainSubgraph()->Ops().size(), 1);
   EXPECT_EQ(model.MainSubgraph()->Op(0).OpCode(), kLiteRtOpCodeTflAdd);
 
@@ -99,7 +107,11 @@ TEST(TransformationTest, MatchesOnce) {
   ASSERT_EQ(plugins->size(), 1);
   auto& plugin = plugins->front();
   plugin.SetMaxTransformationIterations(1);
-  auto transform_result = TransformModel(plugin, model);
+  bool model_modified = false;
+  auto transform_result =
+      TransformModel(plugin, model, /*soc_model=*/"", &model_modified);
+  ASSERT_TRUE(transform_result);
+  EXPECT_TRUE(model_modified);
   ASSERT_EQ(model.MainSubgraph()->Ops().size(), 5);
 
   auto serialized = SerializeModel(std::move(*model_wrap.Get()));

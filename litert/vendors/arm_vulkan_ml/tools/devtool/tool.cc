@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+//
 
 #include "litert/vendors/arm_vulkan_ml/tools/devtool/tool.h"
 
@@ -695,7 +700,7 @@ Expected<void> Inspect(const Options& options, ToolReport& report,
   const bool effective = options.Get("graph_view", "effective") == "effective";
   report.set_graph_view(effective ? "effective" : "raw");
   report.set_operator_index_scope(
-      effective ? "partition-local after LiteRT core composite processing"
+      effective ? "partition-local after plugin transformations and partitioning"
                 : "original subgraph");
   bool complete = true;
   if (effective) {
@@ -713,6 +718,7 @@ Expected<void> Inspect(const Options& options, ToolReport& report,
     LITERT_ASSIGN_OR_RETURN(
         auto plugin, internal::CompilerPlugin::FindPlugin(
                          "ArmVulkanML", paths, nullptr, built_options.get()));
+    LITERT_RETURN_IF_ERROR(internal::TransformModel(plugin, *source.Get()));
     LITERT_ASSIGN_OR_RETURN(auto parts,
                             internal::PartitionModel(plugin, *source.Get()));
     const absl::flat_hash_set<LiteRtOp> dispatch(parts.first.begin(),
