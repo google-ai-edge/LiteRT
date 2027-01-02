@@ -837,5 +837,50 @@ TEST(TensorWrapperTest, SetMemHandle) {
   EXPECT_EQ(qnn_tensor.v2.memType, QNN_TENSORMEMTYPE_MEMHANDLE);
   EXPECT_FALSE(qnn_tensor.v2.memHandle);
 }
+
+TEST(TensorWrapperTest, BwFloatBlockInt4UnpackAndBitwidth) {
+  const std::vector<std::uint32_t> dims = {1, 8};
+  const std::vector<std::uint32_t> block_sizes = {1, 8};
+  const std::vector<float> scales = {0.25f};
+  const std::vector<float> zero_points = {0.0f};
+  BwFloatBlockQuantizeParamsWrapper q_param(kQuantBitWidth4, block_sizes,
+                                            scales, zero_points);
+  // 8 signed int4 values packed into 4 bytes: {1, 2, -1, -2, 3, 4, -3, -4}.
+  const std::vector<std::uint8_t> packed = {0x21, 0xEF, 0x43, 0xCD};
+  TensorWrapper tensor_wrapper{"bw_block_w",
+                               QNN_TENSOR_TYPE_STATIC,
+                               QNN_DATATYPE_SFIXED_POINT_8,
+                               q_param,
+                               dims,
+                               static_cast<std::uint32_t>(packed.size()),
+                               packed.data(),
+                               /*copy_data=*/false};
+
+  EXPECT_TRUE(tensor_wrapper.IsQuantBitwidth(kQuantBitWidth4));
+  EXPECT_FALSE(tensor_wrapper.IsQuantBitwidth(kQuantBitWidth2));
+  const auto data = tensor_wrapper.GetTensorData<std::int8_t>();
+  ASSERT_TRUE(data.has_value());
+  EXPECT_THAT(*data, testing::ElementsAre(1, 2, -1, -2, 3, 4, -3, -4));
+
+  tensor_wrapper.SetQuantBitwidth(kQuantBitWidth2);
+  EXPECT_TRUE(tensor_wrapper.IsQuantBitwidth(kQuantBitWidth2));
+}
+
+TEST(TensorWrapperTest, TryGetTensorBytesDetectsOverflow) {
+  TensorWrapper normal{"normal",
+                       QNN_TENSOR_TYPE_NATIVE,
+                       QNN_DATATYPE_FLOAT_32,
+                       QuantizeParamsWrapperVariant{},
+                       {2, 4}};
+  EXPECT_EQ(normal.TryGetTensorBytes(), 32);
+
+  TensorWrapper overflow{"overflow",
+                         QNN_TENSOR_TYPE_NATIVE,
+                         QNN_DATATYPE_FLOAT_64,
+                         QuantizeParamsWrapperVariant{},
+                         {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}};
+  EXPECT_EQ(overflow.TryGetTensorBytes(), std::nullopt);
+  EXPECT_EQ(overflow.GetTensorBytes(), 0);
+}
 }  // namespace
 }  // namespace qnn

@@ -96,6 +96,8 @@ class TensorWrapper final {
 
   std::uint32_t GetRank() const;
 
+  std::optional<size_t> TryGetTensorBytes() const;
+
   size_t GetTensorBytes() const;
 
   std::uint32_t GetTensorNumElements() const;

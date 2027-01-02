@@ -20,12 +20,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "QnnCommon.h"  // from @qairt
@@ -63,6 +66,7 @@
 #include "litert/vendors/qualcomm/core/builders/cumsum_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/custom_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/depthwise_conv2d_op_builder.h"
+#include "litert/vendors/qualcomm/core/builders/detection_postprocess_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/dynamic_update_slice_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/elementwise_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/embedding_lookup_op_builder.h"
@@ -106,7 +110,6 @@
 #include "litert/vendors/qualcomm/core/builders/strided_slice_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/tanh_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/tile_op_builder.h"
-#include "litert/vendors/qualcomm/core/builders/detection_postprocess_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/topk_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/transpose_conv3d_op_builder.h"
 #include "litert/vendors/qualcomm/core/builders/transpose_conv_op_builder.h"
@@ -166,6 +169,13 @@ void ApplyDetailedOpNames(const litert::compiler::Op& op, int id,
   }
 }
 
+template <typename T>
+T ReadUnaligned(const std::uint8_t* data, size_t index) {
+  T val{};
+  std::memcpy(&val, data + index * sizeof(T), sizeof(T));
+  return val;
+}
+
 }  // namespace
 
 LiteRtStatus ConvertPaddingType(const uint32_t litert_padding,
@@ -196,6 +206,11 @@ LiteRtStatus ConvertDataType(const litert::ElementType litert_type,
       break;
     case litert::ElementType::Int4:
     case litert::ElementType::Int2:
+      if (!is_quantized) {
+        LITERT_LOG(LITERT_ERROR,
+                   "QNN only supports quantized Int4/Int2 tensors.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
       // Use QNN_DATATYPE_SFIXED_POINT_8 here since QNN uses this to store 4-bit
       // or 2-bit quantization data
       qnn_type = QNN_DATATYPE_SFIXED_POINT_8;
@@ -278,11 +293,63 @@ LiteRtStatus ConvertTensor(const litert::compiler::Tensor& litert_tensor,
     for (size_t i = 0; i < dimensions.size(); ++i) {
       // TODO(jiunkaiy): Integrate QNN dynamic dimension.
       // If any dimension sizes are unknown, they are indicated with -1.
-      if (litert_layout.Dimensions()[i] == -1) {
+      const auto dim = litert_layout.Dimensions()[i];
+      if (dim == -1) {
         dimensions[i] = 1;
+      } else if (dim < 0 || dim > std::numeric_limits<std::uint32_t>::max()) {
+        LITERT_LOG(LITERT_ERROR, "Invalid tensor dimension at axis %zu.", i);
+        return kLiteRtStatusErrorInvalidArgument;
       } else {
-        dimensions[i] = litert_layout.Dimensions()[i];
+        dimensions[i] = static_cast<std::uint32_t>(dim);
       }
+    }
+  }
+
+  size_t num_elements = 1;
+  for (const std::uint32_t dim : dimensions) {
+    if (dim == 0) {
+      num_elements = 0;
+      break;
+    }
+    if (dim > std::numeric_limits<std::uint32_t>::max() / num_elements) {
+      LITERT_LOG(LITERT_ERROR, "Tensor element count overflows uint32_t.");
+      return kLiteRtStatusErrorInvalidArgument;
+    }
+    num_elements *= dim;
+  }
+  size_t min_bytes = 0;
+  switch (ranked_tensor_type->ElementType()) {
+    case litert::ElementType::Int2:
+      min_bytes = num_elements / 4 + (num_elements % 4 != 0 ? 1 : 0);
+      if (min_bytes > std::numeric_limits<std::uint32_t>::max() / 4) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Unpacked Int2 tensor exceeds uint32_t byte limit.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      break;
+    case litert::ElementType::Int4:
+      min_bytes = num_elements / 2 + (num_elements % 2 != 0 ? 1 : 0);
+      if (min_bytes > std::numeric_limits<std::uint32_t>::max() / 2) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Unpacked Int4 tensor exceeds uint32_t byte limit.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      break;
+    default: {
+      const auto elem_bytes =
+          litert::GetByteWidth(ranked_tensor_type->ElementType());
+      if (!elem_bytes.has_value()) {
+        LITERT_LOG(LITERT_ERROR, "Unsupported tensor element byte width.");
+        return kLiteRtStatusErrorUnsupported;
+      }
+      const size_t stride = elem_bytes->NumBytes(1);
+      if (stride > 0 &&
+          num_elements > std::numeric_limits<std::uint32_t>::max() / stride) {
+        LITERT_LOG(LITERT_ERROR, "Tensor byte size exceeds uint32_t limit.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      min_bytes = num_elements * stride;
+      break;
     }
   }
 
@@ -341,12 +408,239 @@ LiteRtStatus ConvertTensor(const litert::compiler::Tensor& litert_tensor,
       break;
     }
     case kLiteRtQuantizationBlockWise: {
-      LITERT_LOG(LITERT_ERROR, "Unsupported quantization type.");
-      return kLiteRtStatusErrorInvalidArgument;
+      const auto block_wise_quant = litert_tensor.BlockWiseQuantization();
+      if (block_wise_quant.scales == nullptr ||
+          block_wise_quant.block_size <= 0) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Invalid block-wise quantization: missing scales or "
+                   "non-positive block_size.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      std::uint32_t bitwidth = 0;
+      switch (ranked_tensor_type->ElementType()) {
+        case litert::ElementType::Int2:
+          bitwidth = ::qnn::kQuantBitWidth2;
+          break;
+        case litert::ElementType::Int4:
+          bitwidth = ::qnn::kQuantBitWidth4;
+          break;
+        case litert::ElementType::Int8:
+          bitwidth = 8;
+          break;
+        default:
+          LITERT_LOG(LITERT_ERROR,
+                     "Unsupported element type for block-wise quantization.");
+          return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      const litert::compiler::Tensor scales_tensor(litert_tensor.ctx(),
+                                                   block_wise_quant.scales);
+      const auto scales_type = scales_tensor.RankedTensorType();
+      if (!scales_type || !scales_tensor.HasWeights()) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Block-wise quantization scales tensor must be a static "
+                   "ranked tensor.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      const auto scales_dims = scales_type->Layout().Dimensions();
+      if (litert_layout.Rank() == 0 ||
+          scales_dims.size() != litert_layout.Rank()) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Block-wise quantization scales rank (%zu) does not match "
+                   "non-scalar tensor rank (%zu).",
+                   scales_dims.size(), litert_layout.Rank());
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      const std::uint32_t quant_block_size =
+          static_cast<std::uint32_t>(block_wise_quant.block_size);
+      std::vector<std::uint32_t> block_sizes(dimensions.size(), 1);
+      size_t num_blocks = 1;
+      for (size_t i = 0; i < dimensions.size(); ++i) {
+        const auto dim = litert_layout.Dimensions()[i];
+        if (dim <= 0 || dim > std::numeric_limits<std::uint32_t>::max()) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Invalid block-wise tensor dimension at axis %zu.", i);
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        const auto s_dim_signed = scales_dims[i];
+        if (s_dim_signed <= 0 || s_dim_signed > dim) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Invalid block-wise scales dimension at axis %zu.", i);
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        const std::uint32_t u_dim = static_cast<std::uint32_t>(dim);
+        const std::uint32_t s_dim = static_cast<std::uint32_t>(s_dim_signed);
+        const std::uint32_t block_size =
+            (s_dim == u_dim) ? 1u : quant_block_size;
+        // Verify QNN's ceil(u_dim / block_size) matches s_dim without overflow.
+        if (1u + (u_dim - 1u) / block_size != s_dim) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Block-wise scales dimension at axis %zu is incompatible "
+                     "with block_size (%u).",
+                     i, block_size);
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        block_sizes[i] = block_size;
+        if (s_dim > std::numeric_limits<size_t>::max() / num_blocks) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Block-wise quantization block count overflow.");
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        num_blocks *= s_dim;
+      }
+
+      auto fp16_to_fp32 = [](std::uint16_t h) -> float {
+        const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u)
+                                   << 16;
+        const std::uint32_t exp = (h >> 10) & 0x1Fu;
+        const std::uint32_t mant = h & 0x03FFu;
+        std::uint32_t f_bits = 0;
+        if (exp == 0) {
+          if (mant == 0) {
+            f_bits = sign;
+          } else {
+            // Subnormal half-precision value.
+            std::uint32_t m = mant;
+            std::int32_t e = -14;
+            while ((m & 0x0400u) == 0) {
+              m <<= 1;
+              --e;
+            }
+            m &= 0x03FFu;
+            f_bits =
+                sign | (static_cast<std::uint32_t>(e + 127) << 23) | (m << 13);
+          }
+        } else if (exp == 31) {
+          f_bits = sign | 0x7F800000u | (mant << 13);
+        } else {
+          f_bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &f_bits, sizeof(out));
+        return out;
+      };
+
+      const auto scale_bytes = scales_tensor.Weights().Bytes();
+      const auto scale_elem_type = scales_type->ElementType();
+      size_t scale_elem_size = 0;
+      if (scale_elem_type == litert::ElementType::Float16) {
+        scale_elem_size = sizeof(std::uint16_t);
+      } else if (scale_elem_type == litert::ElementType::Float32) {
+        scale_elem_size = sizeof(float);
+      } else {
+        LITERT_LOG(LITERT_ERROR,
+                   "Unsupported scales element type for block-wise "
+                   "quantization.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+      if (scale_bytes.size() % scale_elem_size != 0 ||
+          scale_bytes.size() / scale_elem_size != num_blocks) {
+        LITERT_LOG(LITERT_ERROR,
+                   "Unexpected scales byte size for block-wise quantization.");
+        return kLiteRtStatusErrorInvalidArgument;
+      }
+
+      std::vector<float> scales(num_blocks);
+      if (scale_elem_type == litert::ElementType::Float16) {
+        for (size_t i = 0; i < num_blocks; ++i) {
+          scales[i] =
+              fp16_to_fp32(ReadUnaligned<std::uint16_t>(scale_bytes.data(), i));
+        }
+      } else {
+        for (size_t i = 0; i < num_blocks; ++i) {
+          scales[i] = ReadUnaligned<float>(scale_bytes.data(), i);
+        }
+      }
+
+      std::vector<float> zero_points;
+      if (block_wise_quant.zero_points != nullptr) {
+        const litert::compiler::Tensor zp_tensor(litert_tensor.ctx(),
+                                                 block_wise_quant.zero_points);
+        const auto zp_type = zp_tensor.RankedTensorType();
+        if (!zp_type || !zp_tensor.HasWeights()) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Block-wise quantization zero_points tensor must be a "
+                     "static ranked tensor.");
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        if (zp_type->Layout().Dimensions() != scales_dims) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Block-wise quantization zero_points shape does not match "
+                     "scales shape.");
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        const auto zp_bytes = zp_tensor.Weights().Bytes();
+        const auto zp_elem_type = zp_type->ElementType();
+        size_t zp_elem_size = 0;
+        if (zp_elem_type == litert::ElementType::Float16) {
+          zp_elem_size = sizeof(std::uint16_t);
+        } else if (zp_elem_type == litert::ElementType::Float32) {
+          zp_elem_size = sizeof(float);
+        } else if (zp_elem_type == litert::ElementType::Int8) {
+          zp_elem_size = sizeof(std::int8_t);
+        } else if (zp_elem_type == litert::ElementType::Int32) {
+          zp_elem_size = sizeof(std::int32_t);
+        } else {
+          LITERT_LOG(LITERT_ERROR,
+                     "Unsupported zero_points element type for block-wise "
+                     "quantization.");
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        if (zp_bytes.size() % zp_elem_size != 0 ||
+            zp_bytes.size() / zp_elem_size != num_blocks) {
+          LITERT_LOG(LITERT_ERROR,
+                     "Unexpected zero_points byte size for block-wise "
+                     "quantization.");
+          return kLiteRtStatusErrorInvalidArgument;
+        }
+        zero_points.resize(num_blocks);
+        if (zp_elem_type == litert::ElementType::Float16) {
+          for (size_t i = 0; i < num_blocks; ++i) {
+            zero_points[i] =
+                fp16_to_fp32(ReadUnaligned<std::uint16_t>(zp_bytes.data(), i));
+          }
+        } else if (zp_elem_type == litert::ElementType::Float32) {
+          for (size_t i = 0; i < num_blocks; ++i) {
+            zero_points[i] = ReadUnaligned<float>(zp_bytes.data(), i);
+          }
+        } else if (zp_elem_type == litert::ElementType::Int8) {
+          for (size_t i = 0; i < num_blocks; ++i) {
+            zero_points[i] = static_cast<float>(
+                ReadUnaligned<std::int8_t>(zp_bytes.data(), i));
+          }
+        } else {
+          for (size_t i = 0; i < num_blocks; ++i) {
+            zero_points[i] = static_cast<float>(
+                ReadUnaligned<std::int32_t>(zp_bytes.data(), i));
+          }
+        }
+      }
+
+      quantize_params.emplace<::qnn::BwFloatBlockQuantizeParamsWrapper>(
+          bitwidth, block_sizes, scales, zero_points);
+      break;
     }
     case kLiteRtQuantizationNone:
     default:
       break;
+  }
+
+  if (ranked_tensor_type->ElementType() == litert::ElementType::Int4 ||
+      ranked_tensor_type->ElementType() == litert::ElementType::Int2) {
+    const bool has_bw_quant =
+        std::holds_alternative<::qnn::BwScaleOffsetQuantizeParamsWrapper>(
+            quantize_params) ||
+        std::holds_alternative<::qnn::BwAxisScaleOffsetQuantizeParamsWrapper>(
+            quantize_params) ||
+        std::holds_alternative<::qnn::BwFloatBlockQuantizeParamsWrapper>(
+            quantize_params);
+    if (!has_bw_quant) {
+      LITERT_LOG(LITERT_ERROR,
+                 "Int4/Int2 tensors require supported bitwidth quantization.");
+      return kLiteRtStatusErrorInvalidArgument;
+    }
   }
 
   uint32_t tensor_index = litert_tensor.TensorIndex();
@@ -375,11 +669,18 @@ LiteRtStatus ConvertTensor(const litert::compiler::Tensor& litert_tensor,
         litert_tensor.HasWeights(),
         ErrorStatusBuilder(kLiteRtStatusErrorInvalidLegalization))
         << "Empty weights for constant tensor.";
+    const auto weight_bytes = litert_tensor.Weights().Bytes();
+    if (weight_bytes.size() < min_bytes) {
+      LITERT_LOG(LITERT_ERROR,
+                 "Constant tensor weight buffer (%zu bytes) is smaller than "
+                 "expected (%zu bytes).",
+                 weight_bytes.size(), min_bytes);
+      return kLiteRtStatusErrorInvalidArgument;
+    }
     auto& res = tensor_pool.CreateStaticTensorWithSuffix(
         qnn_data_type, quantize_params, dimensions, litert_suffix,
-        litert_tensor.Weights().Bytes().size(),
-        reinterpret_cast<const void*>(litert_tensor.Weights().Bytes().data()),
-        false);
+        static_cast<std::uint32_t>(min_bytes),
+        reinterpret_cast<const void*>(weight_bytes.data()), false);
     tensor_wrapper = &res;
   } else {
     auto& res = tensor_pool.CreateNativeTensorWithSuffix(
@@ -847,8 +1148,10 @@ LiteRtStatus BuildFullyConnectedOp(
   op_wrappers = ::qnn::BuildFullyConnectedOp(
       tensor_pool, input_tensors, {activation_input}, keep_num_dims,
       use_int64_bias_as_int32, sdk_version);
-  ::qnn::AddFusedActivationNode(op_wrappers, fused_activation, activation_input,
-                                output_tensors[0]);
+  if (!op_wrappers.empty()) {
+    ::qnn::AddFusedActivationNode(op_wrappers, fused_activation,
+                                  activation_input, output_tensors[0]);
+  }
   return kLiteRtStatusOk;
 }
 
@@ -1859,6 +2162,30 @@ LiteRtStatus ConvertOp(const ::qnn::Options& options,
                        size_t op_index, ::qnn::SdkVersion sdk_version) {
   const auto& builders = GetOpBuilders();
   const auto op_code = litert_op.Code();
+  const auto is_bw_float_block_tensor = [](const ::qnn::TensorWrapperRef& t) {
+    return std::holds_alternative<::qnn::BwFloatBlockQuantizeParamsWrapper>(
+        t.get().GetQuantParams());
+  };
+  const bool has_unsupported_bw_float_block =
+      std::any_of(output_tensors.begin(), output_tensors.end(),
+                  is_bw_float_block_tensor) ||
+      [&]() {
+        for (size_t i = 0; i < input_tensors.size(); ++i) {
+          if (op_code == kLiteRtOpCodeTflFullyConnected && i == 1) {
+            continue;
+          }
+          if (is_bw_float_block_tensor(input_tensors[i])) {
+            return true;
+          }
+        }
+        return false;
+      }();
+  if (has_unsupported_bw_float_block) {
+    LITERT_LOG(LITERT_WARNING,
+               "BW_FLOAT_BLOCK quantization is currently only supported for "
+               "FullyConnected weight tensors.");
+    return kLiteRtStatusOk;
+  }
   if (op_code < builders.size() && builders[op_code]) {
     return builders[op_code](litert_op, tensor_pool, input_tensors,
                              output_tensors, op_wrappers,

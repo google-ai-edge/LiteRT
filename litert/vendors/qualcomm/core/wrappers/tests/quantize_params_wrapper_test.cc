@@ -364,6 +364,45 @@ TEST(BwAxisScaleOffsetQuantizeParamsWrapperTest, SetBitwidthTest) {
   wrapper.SetBitwidth(8);
   EXPECT_EQ(wrapper.GetBitwidth(), 8);
 }
+
+TEST(BwFloatBlockQuantizeParamsWrapperTest, CopyAndMovePreservePointers) {
+  const std::vector<std::uint32_t> block_sizes = {1, 32};
+  const std::vector<float> scales = {0.25f, 0.5f};
+  const std::vector<float> zero_points = {0.0f, 1.5f};
+  BwFloatBlockQuantizeParamsWrapper wrapper1(/*bitwidth=*/4, block_sizes,
+                                             scales, zero_points);
+  BwFloatBlockQuantizeParamsWrapper wrapper2(wrapper1);
+  EXPECT_EQ(wrapper1, wrapper2);
+
+  BwFloatBlockQuantizeParamsWrapper wrapper3(std::move(wrapper2));
+  Qnn_QuantizeParams_t dst = QNN_QUANTIZE_PARAMS_INIT;
+  wrapper3.CloneTo(dst);
+  EXPECT_EQ(dst.encodingDefinition, QNN_DEFINITION_DEFINED);
+  EXPECT_EQ(dst.quantizationEncoding, QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.bitwidth, 4u);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[0], 1u);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[1], 32u);
+  for (size_t i = 0; i < scales.size(); ++i) {
+    EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[i].scale,
+                    scales[i]);
+    EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[i].offset,
+                    zero_points[i] == 0.0f ? 0.0f : -zero_points[i]);
+  }
+}
+
+TEST(BwFloatBlockQuantizeParamsWrapperTest, EmptyZeroPointsDefaultsToZero) {
+  const std::vector<std::uint32_t> block_sizes = {1, 32};
+  const std::vector<float> scales = {0.25f, 0.5f};
+  BwFloatBlockQuantizeParamsWrapper wrapper(/*bitwidth=*/4, block_sizes, scales,
+                                            /*zero_points=*/{});
+  Qnn_QuantizeParams_t dst = QNN_QUANTIZE_PARAMS_INIT;
+  wrapper.CloneTo(dst);
+  for (size_t i = 0; i < scales.size(); ++i) {
+    EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[i].scale,
+                    scales[i]);
+    EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[i].offset, 0.0f);
+  }
+}
 using AxisScaleOffsetParamsWithType =
     std::tuple<int32_t, std::vector<float>, std::vector<int32_t>, int32_t,
                std::vector<float>, std::vector<int32_t>>;

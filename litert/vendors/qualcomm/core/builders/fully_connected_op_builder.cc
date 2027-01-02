@@ -4,9 +4,11 @@
 #include "litert/vendors/qualcomm/core/builders/fully_connected_op_builder.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <utility>
 #include <variant>
@@ -67,6 +69,42 @@ std::vector<OpWrapper> BuildFullyConnectedOpImp(
   return res;
 }
 
+bool IsValidHtpBwFloatBlockWeight(const TensorWrapper& weight_tensor) {
+  const auto* block_quant = std::get_if<BwFloatBlockQuantizeParamsWrapper>(
+      &weight_tensor.GetQuantParams());
+  if (block_quant == nullptr || !weight_tensor.IsTensorStatic() ||
+      weight_tensor.GetRank() != 2) {
+    return false;
+  }
+  const auto& block_sizes = block_quant->GetBlockSizes();
+  if (block_sizes.size() != 2 || block_sizes[0] != 1 || block_sizes[1] == 0) {
+    return false;
+  }
+  const std::uint32_t dim0 = weight_tensor.GetDimension(0);
+  const std::uint32_t dim1 = weight_tensor.GetDimension(1);
+  if (dim0 == 0 || dim1 == 0) {
+    return false;
+  }
+  const std::uint32_t block_size = block_sizes[1];
+  const std::uint32_t blocks_dim1 = 1u + (dim1 - 1u) / block_size;
+  if (dim0 > std::numeric_limits<std::size_t>::max() / blocks_dim1 ||
+      block_quant->GetNumBlocks() !=
+          static_cast<std::size_t>(dim0) *
+              static_cast<std::size_t>(blocks_dim1)) {
+    return false;
+  }
+  switch (block_quant->GetBitwidth()) {
+    case kQuantBitWidth2:
+      return block_size % 16 == 0;
+    case kQuantBitWidth4:
+      return block_size % 8 == 0;
+    case 8:
+      return block_size % 4 == 0;
+    default:
+      return false;
+  }
+}
+
 std::vector<OpWrapper> BuildFp16FullyConnectedOp(
     TensorPool& tensor_pool, const std::vector<TensorWrapperRef>& inputs,
     const std::vector<TensorWrapperRef>& outputs, bool keep_num_dims) {
@@ -82,12 +120,20 @@ std::vector<OpWrapper> BuildFp16FullyConnectedOp(
         kWeightChannelAxis, weight_tensor.GetDimension(kWeightChannelAxis),
         weight_quant.GetScale(), weight_quant.GetZeroPoint()};
     weight_tensor.SetQuantParams(per_channel_quant);
+  } else if (std::holds_alternative<BwFloatBlockQuantizeParamsWrapper>(
+                 weight_tensor.GetQuantParams())) {
+    if (!IsValidHtpBwFloatBlockWeight(weight_tensor)) {
+      QNN_LOG_WARNING(
+          "FP16 FullyConnected with BW_FLOAT_BLOCK weight violates QNN HTP "
+          "block-size or static-tensor constraints.");
+      return {};
+    }
   } else if (!weight_tensor.IsPerChannelQuant() &&
              !std::holds_alternative<BwAxisScaleOffsetQuantizeParamsWrapper>(
                  weight_tensor.GetQuantParams())) {
     QNN_LOG_ERROR(
         "FP16 FullyConnected with int8/int4 weight only supports per-channel "
-        "quantized weight.");
+        "or blockwise quantized weight.");
     return {};
   }
 
@@ -129,12 +175,54 @@ std::vector<OpWrapper> BuildFullyConnectedOp(
     return {};
   }
 
+  // Only the weight operand (inputs[1]) may carry BW_FLOAT_BLOCK quantization;
+  // reject if any other input or any output carries it.
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (i != 1 && std::holds_alternative<BwFloatBlockQuantizeParamsWrapper>(
+                      inputs[i].get().GetQuantParams())) {
+      QNN_LOG_WARNING(
+          "BW_FLOAT_BLOCK quantization is only supported on FullyConnected "
+          "weights.");
+      return {};
+    }
+  }
+  for (const auto& output : outputs) {
+    if (std::holds_alternative<BwFloatBlockQuantizeParamsWrapper>(
+            output.get().GetQuantParams())) {
+      QNN_LOG_WARNING(
+          "BW_FLOAT_BLOCK quantization is not supported on FullyConnected "
+          "outputs.");
+      return {};
+    }
+  }
+
   const bool has_bias = kBiasIdx < inputs.size();
+  const bool is_bw_float_block =
+      std::holds_alternative<BwFloatBlockQuantizeParamsWrapper>(
+          inputs[1].get().GetQuantParams());
+  if (is_bw_float_block && sdk_version < SdkVersion{2, 47, 0}) {
+    QNN_LOG_WARNING(
+        "BW_FLOAT_BLOCK FullyConnected requires QAIRT SDK >= 2.47.0.");
+    return {};
+  }
   if (inputs[0].get().IsF32() && inputs[1].get().IsQuantI8() &&
       outputs[0].get().IsF32() &&
       (!has_bias || inputs[kBiasIdx].get().IsF32())) {
     return BuildFp16FullyConnectedOp(tensor_pool, inputs, outputs,
                                      keep_num_dims);
+  }
+  if (is_bw_float_block) {
+    // QNN HTP supports BW_FLOAT_BLOCK only for FP16 activations, not integer
+    // activations (which pass validateOpConfig but fail QnnGraph_finalize).
+    if (!(inputs[0].get().IsF16() && inputs[1].get().IsQuantI8() &&
+          outputs[0].get().IsF16() &&
+          (!has_bias || inputs[kBiasIdx].get().IsF16()) &&
+          IsValidHtpBwFloatBlockWeight(inputs[1].get()))) {
+      QNN_LOG_WARNING(
+          "Block-wise quantization (BW_FLOAT_BLOCK) is only supported for "
+          "FP16-activation FullyConnected on QNN HTP.");
+      return {};
+    }
   }
 
   const TensorWrapper& input_tensor = inputs[0];
