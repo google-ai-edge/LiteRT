@@ -36,6 +36,7 @@
 #include "litert/vendors/c/litert_dispatch_api.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_config.h"
 #include "litert/vendors/google_tensor/dispatch/dispatch_api_macros.h"
+#include "litert/vendors/google_tensor/dispatch/google_tensor_buffer.h"
 // copybara:uncomment_begin(google-only)
 // #if LITERT_GOOGLE_TENSOR_HAS_HOOKS
 // #include "litert/vendors/google_tensor/dispatch/google_tensor_hook.h"
@@ -578,6 +579,10 @@ extern "C" LITERT_CAPI_EXPORT LiteRtStatus LiteRtDispatchQueryInterface(
       return kLiteRtStatusOk;
     } else if (interface_id == kLiteRtInterfaceGraph) {
       *out_interface = &TheGraphInterface;
+      return kLiteRtStatusOk;
+    } else if (interface_id == kLiteRtInterfaceCustomTensorBufferHandlers) {
+      *out_interface =
+          &litert::google_tensor::kGoogleTensorCustomBufferHandlersDef;
       return kLiteRtStatusOk;
     }
   }

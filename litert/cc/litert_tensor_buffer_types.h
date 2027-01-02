@@ -90,7 +90,12 @@ enum class TensorBufferType {
   kVulkanImageBuffer = kLiteRtTensorBufferTypeVulkanImageBuffer,
   kVulkanImageBufferFp16 = kLiteRtTensorBufferTypeVulkanImageBufferFp16,
   kVulkanBufferPacked = kLiteRtTensorBufferTypeVulkanBufferPacked,
+
+  /// Vendor custom memory objects (100-199).
+  kGoogleTensorBuffer = kLiteRtTensorBufferTypeGoogleTensorBuffer,
 };
+
+using GoogleTensorBufferHandle = LiteRtGoogleTensorBufferHandle;
 
 // TODO(b/454666070): Rename to BufferTypeToString once the C version is gone.
 std::string BufferTypeToStringCC(TensorBufferType buffer_type);

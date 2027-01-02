@@ -104,7 +104,8 @@ typedef enum {
   // Values claimed so far:
   //   100: generic user custom buffer (also used by Intel OpenVINO tensors),
   //   101: NVIDIA CUDA memory (vendors/nvidia/cache_layout.h),
-  //   102: Apple CoreAI tensors (vendors/apple_coreai).
+  //   102: Apple CoreAI tensors (vendors/apple_coreai),
+  //   103: Google Tensor CPU-cached DMA-BUF tensors (vendors/google_tensor).
   // New vendors take the next free value and record it in this list.
   kLiteRtTensorBufferTypeUserCustomBuffer = 100,
   kLiteRtTensorBufferTypeOpenVINOTensorBuffer = 100,
@@ -127,6 +128,34 @@ inline constexpr LiteRtTensorBufferType
 #define kLiteRtTensorBufferTypeAppleCoreAiTensorBuffer \
   ((LiteRtTensorBufferType)(kLiteRtTensorBufferTypeUserCustomBuffer + 2))
 #endif  // __cplusplus
+
+// 103 is used by Google Tensor CPU-cached DMA-BUF tensor buffers supporting
+// both IO-coherent (zero CMO) and non-coherent (DMA_BUF_IOCTL_SYNC CMO) modes
+// (vendors/google_tensor). Defined outside the unnamed LiteRtTensorBufferType
+// enum so that the stable C ABI descriptor (final_abi.stg) for
+// LiteRtTensorBufferType remains unchanged.
+#ifdef __cplusplus
+inline constexpr LiteRtTensorBufferType
+    kLiteRtTensorBufferTypeGoogleTensorBuffer =
+        static_cast<LiteRtTensorBufferType>(
+            kLiteRtTensorBufferTypeUserCustomBuffer + 3);
+#else
+#define kLiteRtTensorBufferTypeGoogleTensorBuffer \
+  ((LiteRtTensorBufferType)(kLiteRtTensorBufferTypeUserCustomBuffer + 3))
+#endif  // __cplusplus
+
+// Custom buffer handle payload for `kLiteRtTensorBufferTypeGoogleTensorBuffer`.
+// Pass a `LiteRtGoogleTensorBufferHandle*` to
+// `LiteRtCreateTensorBufferFromCustomHandle` to import a DMA-BUF `fd` (the
+// buffer duplicates `fd` with `F_DUPFD_CLOEXEC` so the caller may close its
+// original descriptor after import; callers importing the same underlying
+// DMA-BUF multiple times are responsible for using consistent coherency
+// policies across imports). Cast the `HwMemoryHandle` from
+// `LiteRtGetTensorBufferCustomTensorBufferHandle` to
+// `const LiteRtGoogleTensorBufferHandle*` to inspect the buffer's active `fd`.
+typedef struct LiteRtGoogleTensorBufferHandle {
+  int fd;
+} LiteRtGoogleTensorBufferHandle;
 
 inline bool IsUserCustomBuffer(LiteRtTensorBufferType buffer_type) {
   return buffer_type >= kLiteRtTensorBufferTypeUserCustomBuffer &&
