@@ -596,6 +596,29 @@ TEST(TensorWrapperTest, ConstQnnTensorPerTensorQuantConstructTest) {
   EXPECT_EQ(ref.v2.clientBuf.data, qnn_tensor.v2.clientBuf.data);
 }
 
+TEST(TensorWrapperTest, BitwidthAxisQuantIsPerChannelQuant) {
+  const BwAxisScaleOffsetQuantizeParamsWrapper quant_params{
+      /*bitwidth=*/2, /*axis=*/0, /*scales=*/{0.5f, 0.25f},
+      /*zero_points=*/{0, 0}};
+  TensorWrapper tensor_wrapper("test", QNN_TENSOR_TYPE_STATIC,
+                               QNN_DATATYPE_SFIXED_POINT_8, quant_params,
+                               /*dimensions=*/{2, 2});
+
+  EXPECT_TRUE(tensor_wrapper.IsPerChannelQuant());
+}
+
+TEST(TensorWrapperTest, BitwidthFloatBlockQuantIsFloatBlockQuant) {
+  const BwFloatBlockQuantizeParamsWrapper quant_params{
+      /*bitwidth=*/2,           /*rank=*/2,
+      /*block_axis=*/1,         /*block_size=*/2,
+      /*scales=*/{0.5f, 0.25f}, /*zero_points=*/{-0.5f, -0.5f}};
+  TensorWrapper tensor_wrapper("test", QNN_TENSOR_TYPE_STATIC,
+                               QNN_DATATYPE_SFIXED_POINT_8, quant_params,
+                               /*dimensions=*/{2, 2});
+
+  EXPECT_TRUE(tensor_wrapper.IsFloatBlockQuant());
+}
+
 template <typename T, bool is_quant_defined = false>
 void ValidateTensor(const Qnn_Tensor_t& tensor,
                     const Qnn_DataType_t expected_datatype,

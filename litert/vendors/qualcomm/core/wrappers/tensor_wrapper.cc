@@ -336,6 +336,10 @@ bool TensorWrapper::IsQuantBitwidth(std::uint32_t bitwidth) const {
                  std::get_if<BwAxisScaleOffsetQuantizeParamsWrapper>(
                      &quantize_params_)) {
     return wrapper->GetBitwidth() == bitwidth;
+  } else if (const auto* wrapper =
+                 std::get_if<BwFloatBlockQuantizeParamsWrapper>(
+                     &quantize_params_)) {
+    return wrapper->GetBitwidth() == bitwidth;
   }
   return false;
 }

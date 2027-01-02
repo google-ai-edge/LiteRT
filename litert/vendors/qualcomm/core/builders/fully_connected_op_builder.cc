@@ -83,11 +83,10 @@ std::vector<OpWrapper> BuildFp16FullyConnectedOp(
         weight_quant.GetScale(), weight_quant.GetZeroPoint()};
     weight_tensor.SetQuantParams(per_channel_quant);
   } else if (!weight_tensor.IsPerChannelQuant() &&
-             !std::holds_alternative<BwAxisScaleOffsetQuantizeParamsWrapper>(
-                 weight_tensor.GetQuantParams())) {
+             !weight_tensor.IsFloatBlockQuant()) {
     QNN_LOG_ERROR(
-        "FP16 FullyConnected with int8/int4 weight only supports per-channel "
-        "quantized weight.");
+        "FP16 FullyConnected with int8 weight only supports per-channel or "
+        "float-block quantized weight.");
     return {};
   }
 
@@ -129,8 +128,9 @@ std::vector<OpWrapper> BuildFullyConnectedOp(
     return {};
   }
 
+  TensorWrapper& weight_tensor = inputs[1];
   const bool has_bias = kBiasIdx < inputs.size();
-  if (inputs[0].get().IsF32() && inputs[1].get().IsQuantI8() &&
+  if (inputs[0].get().IsF32() && weight_tensor.IsQuantI8() &&
       outputs[0].get().IsF32() &&
       (!has_bias || inputs[kBiasIdx].get().IsF32())) {
     return BuildFp16FullyConnectedOp(tensor_pool, inputs, outputs,
@@ -138,9 +138,9 @@ std::vector<OpWrapper> BuildFullyConnectedOp(
   }
 
   const TensorWrapper& input_tensor = inputs[0];
-  TensorWrapper& weight_tensor = inputs[1];
   // Treat a8w2 as a8w4 if sdk version < 2.47.0.
   if (input_tensor.IsQuantI8() && weight_tensor.IsQuantI8() &&
+      !weight_tensor.IsFloatBlockQuant() &&
       weight_tensor.IsQuantBitwidth(kQuantBitWidth2) &&
       sdk_version < SdkVersion{2, 47, 0}) {
     QNN_LOG_WARNING(

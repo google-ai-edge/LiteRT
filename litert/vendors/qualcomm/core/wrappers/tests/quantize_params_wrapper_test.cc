@@ -3,6 +3,7 @@
 
 #include "litert/vendors/qualcomm/core/wrappers/quantize_params_wrapper.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <tuple>
@@ -364,6 +365,56 @@ TEST(BwAxisScaleOffsetQuantizeParamsWrapperTest, SetBitwidthTest) {
   wrapper.SetBitwidth(8);
   EXPECT_EQ(wrapper.GetBitwidth(), 8);
 }
+
+TEST(BwFloatBlockQuantizeParamsWrapperTest, PerBlockZeroPoints) {
+  static constexpr std::array<float, 2> kScales = {2.0f, 4.0f};
+  static constexpr std::array<float, 2> kZeroPoints = {1.0f, 2.0f};
+  BwFloatBlockQuantizeParamsWrapper wrapper(
+      /*bitwidth=*/2, /*rank=*/2, /*block_axis=*/1, /*block_size=*/4, kScales,
+      kZeroPoints);
+
+  EXPECT_EQ(wrapper.GetBitwidth(), 2);
+  EXPECT_EQ(wrapper.GetBlockAxis(), 1);
+
+  Qnn_QuantizeParams_t dst = QNN_QUANTIZE_PARAMS_INIT;
+  wrapper.CloneTo(dst);
+  ASSERT_EQ(dst.encodingDefinition, QNN_DEFINITION_DEFINED);
+  ASSERT_EQ(dst.quantizationEncoding, QNN_QUANTIZATION_ENCODING_BW_FLOAT_BLOCK);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.bitwidth, 2);
+  ASSERT_NE(dst.bwFloatBlockEncoding.blockSize, nullptr);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[0], 1);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[1], 4);
+  ASSERT_NE(dst.bwFloatBlockEncoding.floatScaleOffset, nullptr);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[0].scale, 2.0f);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[0].offset, -1.0f);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[1].scale, 4.0f);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[1].offset, -2.0f);
+}
+
+TEST(BwFloatBlockQuantizeParamsWrapperTest, BroadcastZeroPointAndSetBlockAxis) {
+  static constexpr std::array<float, 2> kScales = {2.0f, 4.0f};
+  BwFloatBlockQuantizeParamsWrapper wrapper(
+      /*bitwidth=*/2, /*rank=*/4, /*block_axis=*/3, /*block_size=*/4, kScales,
+      /*zero_point=*/-0.5f);
+
+  wrapper.SetBlockAxis(2);
+  EXPECT_EQ(wrapper.GetBlockAxis(), 2);
+
+  Qnn_QuantizeParams_t dst = QNN_QUANTIZE_PARAMS_INIT;
+  wrapper.CloneTo(dst);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.bitwidth, 2);
+  ASSERT_NE(dst.bwFloatBlockEncoding.blockSize, nullptr);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[0], 1);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[1], 1);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[2], 4);
+  EXPECT_EQ(dst.bwFloatBlockEncoding.blockSize[3], 1);
+  ASSERT_NE(dst.bwFloatBlockEncoding.floatScaleOffset, nullptr);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[0].scale, 2.0f);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[0].offset, 0.5f);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[1].scale, 4.0f);
+  EXPECT_FLOAT_EQ(dst.bwFloatBlockEncoding.floatScaleOffset[1].offset, 0.5f);
+}
+
 using AxisScaleOffsetParamsWithType =
     std::tuple<int32_t, std::vector<float>, std::vector<int32_t>, int32_t,
                std::vector<float>, std::vector<int32_t>>;

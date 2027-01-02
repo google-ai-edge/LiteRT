@@ -12,7 +12,8 @@ final QNN type depends on whether the tensor is quantized.
 | LiteRT Element Type | QNN Data Type (Quantized)      | QNN Data Type (Non-Quantized) | Note                                      |
 | :------------------ | :----------------------------- | :---------------------------- | :---------------------------------------- |
 | `Bool`              | N/A                            | `QNN_DATATYPE_BOOL_8`         |                                           |
-| `Int4`              | `QNN_DATATYPE_SFIXED_POINT_4`  | N/A                           | Only supported for quantized tensors.     |
+| `Int4`              | `QNN_DATATYPE_SFIXED_POINT_8`  | N/A                           | Stored with a 4-bit QNN quantization encoding. |
+| `Int2`              | `QNN_DATATYPE_SFIXED_POINT_8`  | N/A                           | Stored with a 2-bit QNN quantization encoding. |
 | `Int8`              | `QNN_DATATYPE_SFIXED_POINT_8`  | `QNN_DATATYPE_INT_8`          |                                           |
 | `Int16`             | `QNN_DATATYPE_SFIXED_POINT_16` | `QNN_DATATYPE_INT_16`         |                                           |
 | `Int32`             | `QNN_DATATYPE_SFIXED_POINT_32` | `QNN_DATATYPE_INT_32`         |                                           |
@@ -27,12 +28,12 @@ final QNN type depends on whether the tensor is quantized.
 
 ## Supported Quantization Types
 
-| LiteRT Quantization Type        | Supported | Note                                                                                                               |
-| :------------------------------ | :-------- | :----------------------------------------------------------------------------------------------------------------- |
-| `kLiteRtQuantizationPerTensor`  | **Yes**   | For `Int4`, this uses `BwScaleOffsetQuantizeParamsWrapper`.                                                        |
-| `kLiteRtQuantizationPerChannel` | **Yes**   | For `Int4`, this uses `BwAxisScaleOffsetQuantizeParamsWrapper`. Zero points are converted from `int64` to `int32`. |
-| `kLiteRtQuantizationBlockWise`  | **No**    | Explicitly marked as unsupported.                                                                                  |
-| `kLiteRtQuantizationNone`       | **Yes**   |                                                                                                                    |
+| LiteRT Quantization Type        | Supported | Note |
+| :------------------------------ | :-------- | :--- |
+| `kLiteRtQuantizationPerTensor`  | **Yes**   | For `Int2` and `Int4`, this uses `BwScaleOffsetQuantizeParamsWrapper`. |
+| `kLiteRtQuantizationPerChannel` | **Yes**   | For `Int2` and `Int4`, this uses `BwAxisScaleOffsetQuantizeParamsWrapper`. Zero points are converted from `int64` to `int32`. |
+| `kLiteRtQuantizationBlockWise`  | **Yes**   | Supports `Int2` and `Int4` with FLOAT32 scales and FLOAT32 zero points, using `BwFloatBlockQuantizeParamsWrapper`. Zero points may contain one value per block or one broadcast value. The LiteRT block size is applied to the last tensor dimension. |
+| `kLiteRtQuantizationNone`       | **Yes**   | |
 
 ## Supported Operations
 
@@ -72,7 +73,7 @@ provides the corresponding QNN operation it is legalized to.
 | `kLiteRtOpCodeTflFloor` | Legalized to `QNN_OP_ELEMENT_WISE_FLOOR`. |
 | `kLiteRtOpCodeTflFloorDiv` | Legalized to `QNN_OP_ELEMENT_WISE_FLOOR_DIV`. |
 | `kLiteRtOpCodeTflFloorMod` | Legalized to `QNN_OP_ELEMENT_WISE_MOD`. Supports INT32 only. |
-| `kLiteRtOpCodeTflFullyConnected` | Legalized to `QNN_OP_FULLY_CONNECTED` and `QNN_OP_RESHAPE` if keep_num_dims = true. Supports fused activation. |
+| `kLiteRtOpCodeTflFullyConnected` | Legalized to `QNN_OP_FULLY_CONNECTED` and `QNN_OP_RESHAPE` if keep_num_dims = true. Supports fused activation. Dynamic-range FullyConnected with FLOAT32 input/output (and FLOAT32 bias, if present) and `Int2`/`Int4` BW float-block quantized weights is supported by inserting FLOAT16 casts around `QNN_OP_FULLY_CONNECTED`. |
 | `kLiteRtOpCodeTflGather` | Legalized to `QNN_OP_GATHER`. |
 | `kLiteRtOpCodeTflGatherNd` | Legalized to `QNN_OP_GATHER_ND`. |
 | `kLiteRtOpCodeTflGelu` | Legalized to `QNN_OP_GELU`. |
