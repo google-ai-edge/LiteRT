@@ -613,6 +613,33 @@ TEST(IsSupportedFlashSdpaTest, SupportsGemma4VisionAndRejectsInvalidConfigs) {
                                     conv_sdpa_desc, /*mask_desc=*/nullptr,
                                     conv_sdpa_desc));
 
+  // Moderate-length unmasked MHA with `H > 64` defers to fallback, while
+  // `H = 64` and long sequences (`T * S > 1024 * 1024`) stay on Flash SDPA.
+  for (const ::ml_drift::BHWC& shape :
+       {::ml_drift::BHWC(1, 1024, 5, 128), ::ml_drift::BHWC(1, 256, 10, 128)}) {
+    ::ml_drift::TensorDescriptor mha_h128_desc = q_desc;
+    mha_h128_desc.SetBHWCShape(shape);
+    EXPECT_FALSE(IsSupportedFlashSdpa(adreno8xx_info, mha_h128_desc,
+                                      mha_h128_desc, mha_h128_desc,
+                                      /*mask_desc=*/nullptr, mha_h128_desc));
+    EXPECT_FALSE(IsSupportedFlashSdpa(metal_info, mha_h128_desc, mha_h128_desc,
+                                      mha_h128_desc, /*mask_desc=*/nullptr,
+                                      mha_h128_desc));
+    EXPECT_FALSE(IsSupportedFlashSdpa(webgpu_info, mha_h128_desc, mha_h128_desc,
+                                      mha_h128_desc, /*mask_desc=*/nullptr,
+                                      mha_h128_desc));
+  }
+  ::ml_drift::TensorDescriptor mha_h64_desc = q_desc;
+  mha_h64_desc.SetBHWCShape(::ml_drift::BHWC(1, 1024, 5, 64));
+  EXPECT_TRUE(IsSupportedFlashSdpa(adreno8xx_info, mha_h64_desc, mha_h64_desc,
+                                   mha_h64_desc, /*mask_desc=*/nullptr,
+                                   mha_h64_desc));
+  ::ml_drift::TensorDescriptor long_h128_desc = q_desc;
+  long_h128_desc.SetBHWCShape(::ml_drift::BHWC(1, 2048, 5, 128));
+  EXPECT_TRUE(IsSupportedFlashSdpa(adreno8xx_info, long_h128_desc,
+                                   long_h128_desc, long_h128_desc,
+                                   /*mask_desc=*/nullptr, long_h128_desc));
+
   // Head dim 256 exceeds the 128 register/shared-memory cap and should fall
   // back.
   ::ml_drift::TensorDescriptor large_h_desc = q_desc;

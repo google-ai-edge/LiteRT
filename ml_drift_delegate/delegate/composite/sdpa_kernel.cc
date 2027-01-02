@@ -940,6 +940,12 @@ bool IsSupportedFlashSdpa(const ::ml_drift::GpuInfo& gpu_info,
       return false;
     }
   }
+  // Defer moderate-length unmasked MHA with `H > 64` to the standard fallback
+  // to avoid `s_splits >= 2` Flash SDPA regressions on OpenCL GPUs.
+  if (mask_desc == nullptr && q_shape.w == k_shape.w && q_shape.c > 64 &&
+      static_cast<int64_t>(q_shape.h) * k_shape.h <= 1024 * 1024) {
+    return false;
+  }
   // Optional mask has shape `[B_m, N_m, T_m, S]` (`BHWC`: `b=B_m`, `h=N_m`,
   // `w=T_m`, `c=S`), covering all `S` keys and broadcasting across batch,
   // heads, and query tokens.
