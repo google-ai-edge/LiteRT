@@ -351,7 +351,13 @@ function specifications.
     the model file, because the C runtime descriptor in `LiteRtMemBuffer::fd`
     is not valid in another module. The handle is borrowed for the call:
     reopen or duplicate it to keep using the file, and never close it.
-6.  **Partition Context (`invocation_context_create` /
+6.  **Model Allocation Type (`device_context_set_model_allocation_type`):**
+    Optional `_V1` hook (Dispatch ABI 1.2) called before
+    `invocation_context_create` with a `LiteRtModelAllocationType`. Vendors
+    that discard bytecode pages after deserialization (e.g. via
+    `madvise(MADV_DONTNEED)`) must only do so when this is
+    `kLiteRtModelAllocationTypeFileBackedMmap`.
+7.  **Partition Context (`invocation_context_create` /
     `invocation_context_destroy`):** Created per `DISPATCH_OP` partition.
     *   `exec_type`: `kLiteRtDispatchExecutableTypeMlModel` for serialized
         bytecode, or `kLiteRtDispatchExecutableTypeJitHandle` for an in-memory
@@ -363,7 +369,7 @@ function specifications.
         from disk without extra heap copies.
     *   `function_name`: Entry-point string emitted by your compiler plugin's
         `get_compiled_result_call_info`.
-7.  **Buffer Handshake and Execution:**
+8.  **Buffer Handshake and Execution:**
     *   `get_input_requirements` / `get_output_requirements`: Report supported
         `LiteRtTensorBufferType`s in priority order, padded byte size, strides,
         and byte alignment.
@@ -630,6 +636,7 @@ const LiteRtDispatchInterface_V1 kAcmeDispatchInterfaceV1 = {
     .detach_edge_buffer = nullptr,
     .device_context_set_expected_functions = nullptr,
     .device_context_set_model_file = nullptr,
+    .device_context_set_model_allocation_type = nullptr,
 };
 
 }  // namespace

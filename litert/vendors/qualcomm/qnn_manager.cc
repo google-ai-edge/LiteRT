@@ -663,12 +663,13 @@ Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
 Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
     ::qnn::QnnBackend& qnn_backend,
     absl::Span<const QnnContext_Config_t* const> configs,
-    absl::Span<const uint8_t> bytecode, Qnn_ProfileHandle_t profile_handle) {
+    absl::Span<const uint8_t> bytecode, Qnn_ProfileHandle_t profile_handle,
+    bool release_bytecode_pages) {
 #if !defined(_WIN32)
   const int64_t page_size = sysconf(_SC_PAGESIZE);
   uintptr_t aligned_start = 0;
   uintptr_t aligned_end = 0;
-  if (page_size > 0 && !bytecode.empty()) {
+  if (release_bytecode_pages && page_size > 0 && !bytecode.empty()) {
     const uintptr_t mask = static_cast<uintptr_t>(page_size) - 1;
     const uintptr_t start = reinterpret_cast<uintptr_t>(bytecode.data());
     const uintptr_t end = start + bytecode.size();
@@ -708,7 +709,12 @@ Expected<QnnManager::ContextHandle> QnnManager::CreateContextHandle(
   }
 
 #if !defined(_WIN32)
-  if (aligned_end > aligned_start) {
+  // Only drop the bytecode pages when the caller has told us the memory is a
+  // file-backed mmap: those pages are clean and will be re-faulted from the
+  // file on the next access. For anonymous/heap memory (e.g. a model loaded via
+  // LiteRtCreateModelFromBuffer), MADV_DONTNEED would replace the bytecode with
+  // zero-filled pages and silently corrupt the caller's model buffer.
+  if (release_bytecode_pages && aligned_end > aligned_start) {
     madvise(reinterpret_cast<void*>(aligned_start), aligned_end - aligned_start,
             MADV_DONTNEED);
   }

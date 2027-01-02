@@ -98,6 +98,17 @@ Expected<void> LiteRtDispatchDeviceContextT::SetExpectedFunctions(
   return {};
 }
 
+Expected<void> LiteRtDispatchDeviceContextT::SetModelAllocationType(
+    LiteRtModelAllocationType allocation_type) {
+  if (!context_registries_.empty()) {
+    return Unexpected(kLiteRtStatusErrorRuntimeFailure,
+                      "Model allocation type must be set before any QNN "
+                      "context is created");
+  }
+  model_allocation_type_ = allocation_type;
+  return {};
+}
+
 Expected<LiteRtTensorBuffer> LiteRtDispatchDeviceContextT::GetTensorBuffer(
     LiteRtTensorBufferHandle tensor_buffer_handle) {
   auto registry_entry = tensor_buffer_registry_.Get(tensor_buffer_handle);
@@ -315,19 +326,22 @@ LiteRtDispatchDeviceContextT::GetOrCreateContext(
 
   const auto bytecode =
       absl::MakeSpan(static_cast<const uint8_t*>(bytecode_ptr), bytecode_size);
+  const bool release_bytecode_pages =
+      model_allocation_type_ == kLiteRtModelAllocationTypeFileBackedMmap;
   if (!graphs_to_enable.empty() &&
       graphs_to_enable.size() < available_graph_count) {
     LITERT_LOG(LITERT_INFO,
-               "Creating new QNN context for bytecode %p (size %zu) with %zu "
-               "of %zu graphs enabled: %s",
-               bytecode_ptr, bytecode_size, graphs_to_enable.size(),
-               available_graph_count,
+               "Creating new QNN context for bytecode %p (size %zu, allocation "
+               "type %d) with %zu of %zu graphs enabled: %s",
+               bytecode_ptr, bytecode_size,
+               static_cast<int>(model_allocation_type_),
+               graphs_to_enable.size(), available_graph_count,
                absl::StrJoin(graphs_to_enable, ", ").c_str());
     const auto context_configs = BuildDispatchContextConfigs(
         qnn_manager_.GetOptions(), graphs_to_enable);
     if (auto handle = qnn_manager_.CreateContextHandle(
-            qnn_backend_,
-            context_configs.NullTerminatedConfigs(), bytecode, profile_handle);
+            qnn_backend_, context_configs.NullTerminatedConfigs(), bytecode,
+            profile_handle, release_bytecode_pages);
         handle) {
       return registry.RegisterContext(
           std::make_unique<QnnManager::ContextHandle>(std::move(*handle)),
@@ -340,15 +354,18 @@ LiteRtDispatchDeviceContextT::GetOrCreateContext(
     }
   }
 
-  LITERT_LOG(LITERT_INFO, "Creating new QNN context for bytecode %p (size %zu)",
-             bytecode_ptr, bytecode_size);
+  LITERT_LOG(LITERT_INFO,
+             "Creating new QNN context for bytecode %p (size %zu, allocation "
+             "type %d)",
+             bytecode_ptr, bytecode_size,
+             static_cast<int>(model_allocation_type_));
   const auto context_configs = BuildDispatchContextConfigs(
       qnn_manager_.GetOptions(), /*enable_graphs=*/{});
   LITERT_ASSIGN_OR_RETURN(
       auto handle,
       qnn_manager_.CreateContextHandle(
-          qnn_backend_,
-          context_configs.NullTerminatedConfigs(), bytecode, profile_handle));
+          qnn_backend_, context_configs.NullTerminatedConfigs(), bytecode,
+          profile_handle, release_bytecode_pages));
   return registry.RegisterContextWithAllAvailableGraphs(
       std::make_unique<QnnManager::ContextHandle>(std::move(handle)));
 }

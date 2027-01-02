@@ -189,6 +189,30 @@ appended. Check `LITERT_ABI_HAS_MEMBER(model_file, 1, field)` before reading a
 field, and do not copy more than `model_file->abi_header.struct_size` bytes.
 `LiteRtMemBuffer` has no such header, so its layout is frozen.
 
+### LiteRtDispatchDeviceContextSetModelAllocationType (optional)
+
+```c
+LITERT_CAPI_EXPORT LiteRtStatus
+LiteRtDispatchDeviceContextSetModelAllocationType(
+    LiteRtDispatchDeviceContext device_context,
+    LiteRtModelAllocationType allocation_type);
+```
+
+Tells the Dispatch API runtime how the memory holding the model (and embedded
+bytecode assets) was allocated by the application or LiteRT runtime. If used,
+this function must be called after `LiteRtDispatchDeviceContextCreate()` and
+before any `LiteRtDispatchInvocationContextCreate()` call on `device_context`.
+
+Vendors that want to release bytecode pages after deserializing them (e.g. with
+`madvise(MADV_DONTNEED)`) must only do so when `allocation_type` is
+`kLiteRtModelAllocationTypeFileBackedMmap`. When this function is not called
+(e.g. by older runtimes) or when `allocation_type` is
+`kLiteRtModelAllocationTypeHostMemory` (heap / caller-provided buffer) or
+`kLiteRtModelAllocationTypeUnknown`, releasing the pages would destroy the
+caller's model buffer. Runtimes that do not implement
+`device_context_set_model_allocation_type` in `LiteRtDispatchInterface_V1`
+(added in Dispatch ABI 1.2) ignore the call.
+
 ### LiteRtDispatchInvocationContextCreate
 
 ```c

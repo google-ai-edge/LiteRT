@@ -28,6 +28,7 @@
 #include "absl/types/span.h"  // from @com_google_absl
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/cc/litert_expected.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/qualcomm/core/backends/qnn_backend.h"
@@ -50,6 +51,13 @@ class LiteRtDispatchDeviceContextT {
   // context.
   litert::Expected<void> SetExpectedFunctions(
       absl::flat_hash_set<std::string> expected_functions);
+
+  // Sets how the memory holding the model bytecode was allocated. Bytecode
+  // pages are only released after deserialization when this is
+  // kLiteRtModelAllocationTypeFileBackedMmap. Must be called before creating a
+  // QNN context.
+  litert::Expected<void> SetModelAllocationType(
+      LiteRtModelAllocationType allocation_type);
 
   litert::Expected<LiteRtTensorBufferHandle> RegisterTensorBuffer(
       LiteRtTensorBuffer tensor_buffer) {
@@ -110,6 +118,8 @@ class LiteRtDispatchDeviceContextT {
   litert::qnn::QnnManager& qnn_manager_;
   ::qnn::QnnBackend& qnn_backend_;
   absl::flat_hash_set<std::string> expected_functions_;
+  LiteRtModelAllocationType model_allocation_type_ =
+      kLiteRtModelAllocationTypeUnknown;
   TensorBufferRegistry tensor_buffer_registry_;
 
   struct MemHandleCacheKey {

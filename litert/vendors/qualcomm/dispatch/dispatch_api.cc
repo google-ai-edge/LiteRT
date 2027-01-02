@@ -288,6 +288,24 @@ LiteRtStatus DeviceContextSetExpectedFunctions(
   return kLiteRtStatusOk;
 }
 
+LiteRtStatus DeviceContextSetModelAllocationType(
+    LiteRtDispatchDeviceContext device_context,
+    LiteRtModelAllocationType allocation_type) {
+  if (!device_context) {
+    LITERT_LOG(LITERT_ERROR,
+               "Invalid argument in DeviceContextSetModelAllocationType");
+    return kLiteRtStatusErrorInvalidArgument;
+  }
+  LITERT_LOG(LITERT_INFO, "Model allocation type: %d",
+             static_cast<int>(allocation_type));
+  if (auto status = device_context->SetModelAllocationType(allocation_type);
+      !status) {
+    LITERT_LOG(LITERT_ERROR, "%s", status.Error().Message().c_str());
+    return status.Error().Status();
+  }
+  return kLiteRtStatusOk;
+}
+
 LiteRtStatus GetInputRequirements(
     LiteRtDispatchInvocationContext invocation_context, int input_index,
     const LiteRtRankedTensorType* tensor_type,
@@ -478,7 +496,7 @@ const LiteRtDispatchInterface_V1 TheInterface = {
     /*.abi_header=*/{
         .struct_size = sizeof(LiteRtDispatchInterface_V1),
         .major_version = 1,
-        .minor_version = 0,
+        .minor_version = 2,
         .reserved = 0,
     },
     /*.initialize=*/Initialize,
@@ -512,6 +530,9 @@ const LiteRtDispatchInterface_V1 TheInterface = {
     /*.detach_edge_buffer=*/nullptr,
     /*.device_context_set_expected_functions=*/
     DeviceContextSetExpectedFunctions,
+    /*.device_context_set_model_file=*/nullptr,
+    /*.device_context_set_model_allocation_type=*/
+    DeviceContextSetModelAllocationType,
 };
 }  // namespace
 

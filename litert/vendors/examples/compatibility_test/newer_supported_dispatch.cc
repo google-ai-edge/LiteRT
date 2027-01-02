@@ -26,14 +26,14 @@ LiteRtStatus GetNewerVendorId(const char** vendor_id) {
   return kLiteRtStatusOk;
 }
 
-static const LiteRtDispatchInterface_V1_2 kNewerSupportedDispatchInterface = {
+static const LiteRtDispatchInterface_V1_3 kNewerSupportedDispatchInterface = {
     .v1 =
         {
             .abi_header =
                 {
-                    .struct_size = sizeof(LiteRtDispatchInterface_V1_2),
+                    .struct_size = sizeof(LiteRtDispatchInterface_V1_3),
                     .major_version = 1,
-                    .minor_version = 2,
+                    .minor_version = 3,
                     .reserved = 0,
                 },
             .initialize = MockDispatchInitialize,

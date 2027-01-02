@@ -32,6 +32,7 @@
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_environment.h"
+#include "litert/c/litert_model_types.h"
 #include "litert/c/litert_profiler_types.h"
 #include "litert/cc/internal/litert_dispatch_delegate.h"
 #include "litert/cc/internal/litert_handle.h"
@@ -43,6 +44,7 @@
 #include "litert/runtime/dispatch/dispatch_kernel_facade.h"
 #include "litert/runtime/dispatch/dispatch_opaque_options.h"
 #include "litert/runtime/dispatch/shared_kernel_resources.h"
+#include "litert/runtime/external_litert_buffer_context.h"
 #include "litert/runtime/metrics.h"
 #include "litert/vendors/c/litert_dispatch.h"
 #include "litert/vendors/c/litert_dispatch_api.h"
@@ -115,6 +117,7 @@ class DispatchDelegate : public tflite::SimpleOpaqueDelegateInterface {
   LiteRtEnvironmentOptions environment_options_;
   LiteRtOptions options_;
   bool has_dispatch_runtime_ = false;
+  bool model_allocation_type_set_ = false;
   int dispatch_graph_name_id_ = 0;
   std::vector<litert::internal::DispatchKernelFacade*> kernels_;
   LiteRtDispatchDeviceContext device_context_ = nullptr;
@@ -143,6 +146,21 @@ TfLiteStatus DispatchDelegate::Initialize(TfLiteOpaqueContext* context) {
     has_dispatch_runtime_ = false;
   } else {
     has_dispatch_runtime_ = true;
+    if (!model_allocation_type_set_) {
+      if (auto buffer_context =
+              LiteRtExternalLiteRtBufferContextT::GetInstance(context)) {
+        const LiteRtModelAllocationType allocation_type =
+            (*buffer_context)->GetModelAllocationType();
+        if (auto status = LiteRtDispatchDeviceContextSetModelAllocationType(
+                device_context_, allocation_type);
+            status != kLiteRtStatusOk) {
+          LITERT_LOG(LITERT_WARNING,
+                     "Failed to set model allocation type on Dispatch API: %d",
+                     status);
+        }
+      }
+      model_allocation_type_set_ = true;
+    }
   }
   return kTfLiteOk;
 }
