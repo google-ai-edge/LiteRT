@@ -173,13 +173,21 @@ GpuEnvironmentOptions CreateGpuEnvironmentOptions(
 #if LITERT_HAS_OPENCL_SUPPORT
 bool SupportsAhwbClInteropHelper(::ml_drift::cl::CLDevice device) {
 #if LITERT_HAS_AHWB_SUPPORT
-  // Importing AHardwareBuffers requires the
+  const auto& gpu_info = device.GetInfo();
+  // Importing AHardwareBuffers on ARM Mali requires the
   // `cl_arm_import_memory_android_hardware_buffer` extension; the base
   // `cl_arm_import_memory` extension does not imply support for
   // CL_IMPORT_TYPE_ANDROID_HARDWARE_BUFFER_ARM (e.g. PowerVR DXT on Pixel 10).
-  return device.GetInfo().SupportsExtension(
-             "cl_arm_import_memory_android_hardware_buffer") &&
-         ::ml_drift::cl::clImportMemoryARM != nullptr;
+  const bool arm_supported =
+      gpu_info.SupportsExtension(
+          "cl_arm_import_memory_android_hardware_buffer") &&
+      ::ml_drift::cl::clImportMemoryARM != nullptr;
+  // On Qualcomm Adreno, AHardwareBuffers are imported directly via
+  // `cl_qcom_android_ahardwarebuffer_host_ptr` + `cl_qcom_ext_host_ptr`.
+  const bool qcom_supported =
+      gpu_info.SupportsExtension("cl_qcom_ext_host_ptr") &&
+      gpu_info.SupportsExtension("cl_qcom_android_ahardwarebuffer_host_ptr");
+  return arm_supported || qcom_supported;
 #else   // LITERT_HAS_AHWB_SUPPORT
   return false;
 #endif  // LITERT_HAS_AHWB_SUPPORT
