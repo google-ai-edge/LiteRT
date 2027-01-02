@@ -903,6 +903,30 @@ litert::Expected<ov::Any> DecoderOperation::fetch_attribute(
           }
         }
         return ov::Any(epsilon);
+      } else if (name == "eps" || name == "norm_eps" ||
+                 name == "output_gate_type") {
+        // Attributes of the `odml.gated_delta_block` composite. A missing key
+        // yields an empty ov::Any so the OpenVINO translator applies its own
+        // default (1e-6 / "silu").
+        auto info =
+            litert::compiler::GetOptionsAs<litert::compiler::CompositeOptions>(
+                ctx_, litert_op_);
+        if (!info) {
+          return litert::Unexpected(
+              kLiteRtStatusErrorRuntimeFailure,
+              "Failed to get composite options for " + op_name_);
+        }
+        if (!info->attributes_map.has_value()) {
+          return ov::Any();
+        }
+        auto attribute_ref = info->attributes_map.value()[name];
+        if (attribute_ref.IsNull()) {
+          return ov::Any();
+        }
+        if (name == "output_gate_type") {
+          return ov::Any(std::string(attribute_ref.AsString().c_str()));
+        }
+        return ov::Any(attribute_ref.AsFloat());
       }
       break;
     case LiteRtOpCode::kLiteRtOpCodeTflTopkV2:
