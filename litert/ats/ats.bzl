@@ -96,7 +96,7 @@ def _filter_cns_models(cns_models, dont_register):
         if not (m.endswith(".tflite") and m.rsplit("/", 1)[-1] in excluded_files)
     ]
 
-def _resolve_extra_models(name, extra_models, create_cns_provider = True):
+def _resolve_extra_models(name, extra_models):
     """Resolves `extra_models` into data deps, model providers, and runtime paths."""
     model_providers = []
     data = []
@@ -140,13 +140,6 @@ def _resolve_extra_models(name, extra_models, create_cns_provider = True):
             model_providers.append(":" + url_provider_name)
 
         if cns_models:
-            if create_cns_provider:
-                cns_provider = _make_cns_provider(
-                    name = name + "_cns_models_provider",
-                    cns_models = cns_models,
-                )
-                if cns_provider:
-                    model_providers.append(cns_provider)
             for m in cns_models:
                 if not m.endswith(".tflite"):
                     cns_dir_name = m.rstrip("/").rsplit("/", 1)[-1]
@@ -226,11 +219,7 @@ def litert_define_ats(
             mode_tail = suffix
             break
 
-    resolved_models = _resolve_extra_models(
-        name,
-        extra_models,
-        create_cns_provider = (mode == "jit"),
-    )
+    resolved_models = _resolve_extra_models(name, extra_models)
 
     for b in backend:
         if mode == "jit" and b == "apple_coreai":
@@ -270,6 +259,15 @@ def litert_define_ats(
             )
 
             if mode == "jit":
+                jit_model_providers = list(resolved_models.model_providers)
+                filtered_cns_models = _filter_cns_models(resolved_models.cns_models, effective_dont_register)
+                if filtered_cns_models:
+                    cns_provider = _make_cns_provider(
+                        name = target_name + "_cns_models_provider",
+                        cns_models = filtered_cns_models,
+                    )
+                    if cns_provider:
+                        jit_model_providers.append(cns_provider)
                 run_args = _make_ats_args(
                     init = init_run_args,
                     backend = b,
@@ -287,8 +285,8 @@ def litert_define_ats(
                     backend_id = b,
                     platform = platform,
                     enable_ynnpack = "--enable_ynnpack=true" in extra_flags,
-                    model_providers = resolved_models.model_providers,
-                    extra_models = resolved_models.cns_models,
+                    model_providers = jit_model_providers,
+                    extra_models = filtered_cns_models,
                     data = resolved_models.data,
                     dimensions = get_mh_device(b, soc_key, platform = platform),
                     test_timeout_sec = test_timeout_sec,
