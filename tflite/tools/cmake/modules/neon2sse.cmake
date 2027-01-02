@@ -37,8 +37,11 @@ if(NOT neon2sse_POPULATED)
   OverridableFetchContent_Populate(neon2sse)
 endif()
 
+# The pinned neon2sse declares a minimum that CMake 4 no longer accepts.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 add_subdirectory(
   "${neon2sse_SOURCE_DIR}"
   "${neon2sse_BINARY_DIR}"
   EXCLUDE_FROM_ALL
 )
+unset(CMAKE_POLICY_VERSION_MINIMUM)
