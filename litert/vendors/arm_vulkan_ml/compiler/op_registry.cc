@@ -56,6 +56,8 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
     constexpr LiteRtElementType i8 = kLiteRtElementTypeInt8;
     constexpr LiteRtElementType i16 = kLiteRtElementTypeInt16;
     constexpr LiteRtElementType f32 = kLiteRtElementTypeFloat32;
+    constexpr LiteRtElementType f16 = kLiteRtElementTypeFloat16;
+    constexpr LiteRtElementType u8 = kLiteRtElementTypeUInt8;
     constexpr LiteRtElementType i32 = kLiteRtElementTypeInt32;
     constexpr LiteRtElementType u32 = kLiteRtElementTypeUInt32;
     constexpr LiteRtElementType boolean = kLiteRtElementTypeBool;
@@ -133,11 +135,19 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
           "geometry and activation"}});
     add({OP(FullyConnected)},
         {{i8, i8, R::kGeneral,
-          "Constant dense INT8 weights and optional matching INT32 bias; "
-          "default weight format; keep_num_dims=true/false; proven "
+          "Constant dense INT8 or INT4 weights and optional matching INT32 "
+          "bias, or bias-free runtime INT8 matrix weights; "
+          "default format or shuffled tag on constant dense INT8 weights; "
+          "keep_num_dims=true/false; proven "
           "convolution-derived ranges"},
+         {u8, u8, R::kGeneral,
+          "Affine UINT8 input, dense weights and output; optional INT32 bias; "
+          "default format or shuffled tag on dense weights"},
+         {f16, f16, R::kExtended,
+          "Dense FP16 weights and optional FP16 bias; FP32 accumulation"},
          {f32, f32, R::kExtended,
-          "Constant dense weights and optional bias; default format; "
+          "Dense FP32 or constant symmetric INT8/INT4 weights and optional "
+          "bias; default format; "
           "keep_num_dims=true/false; supported fixed dimensions and "
           "activation"}});
     add({OP(TransposeConv)},
@@ -583,9 +593,11 @@ const std::vector<OperationRegistration>& GetOperationRegistrations() {
                     "BOOL condition; static broadcasting; symmetric INT16 data "
                     "operands/output share quantization; EXT-INT16"});
     }
-    add({OP(FullyConnected)}, {{i16, i16, R::kGeneral,
-                                "Static INT16 data, constant INT8 weights and "
-                                "INT64 bias; INT48 accumulator; EXT-INT16"}});
+    add({OP(FullyConnected)},
+        {{i16, i16, R::kGeneral,
+          "Static INT16 data, constant INT8/INT4 weights "
+          "with optional INT64 bias, or bias-free INT16 "
+          "matrix weights; INT48 accumulator; EXT-INT16"}});
     add({OP(Quantize)},
         {{f32, i16, R::kGeneral,
           "Static FP32 to symmetric affine INT16; EXT-INT16"},

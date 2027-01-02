@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #ifndef ODML_LITERT_LITERT_VENDORS_ARM_VULKAN_ML_COMPILER_QUANTIZATION_H_
 #define ODML_LITERT_LITERT_VENDORS_ARM_VULKAN_ML_COMPILER_QUANTIZATION_H_
@@ -22,6 +26,12 @@
 #include <vector>
 
 namespace litert::arm_vulkan_ml {
+
+// Sign-extends the low four bits from two's complement to int8_t.
+inline int8_t DecodeInt4Nibble(uint8_t bits) {
+  const int nibble = bits & 15;
+  return nibble < 8 ? nibble : nibble - 16;
+}
 
 // TOSA 1.0.1 scale32=true, rounding_mode=SINGLE_ROUND. Tiny nonzero
 // multipliers are retained at shift 62 when representable. Unrepresentable

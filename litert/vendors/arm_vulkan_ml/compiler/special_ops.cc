@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/vendors/arm_vulkan_ml/compiler/special_ops.h"
 
@@ -27,8 +31,6 @@
 #include <utility>
 #include <vector>
 
-#include "tosa-for-spirv-codegen/tosa/Graph.hpp"  // from @tosa_for_spirv_codegen
-#include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "litert/c/litert_common.h"
 #include "litert/c/litert_op_code.h"
@@ -44,6 +46,8 @@
 #include "litert/vendors/arm_vulkan_ml/compiler/op_registry.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/quantization.h"
+#include "tosa-for-spirv-codegen/tosa/Graph.hpp"  // from @tosa_for_spirv_codegen
+#include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
 
 namespace litert::arm_vulkan_ml {
 namespace {
@@ -58,7 +62,8 @@ uint64_t Count(const Shape& s) {
   return std::accumulate(s.begin(), s.end(), uint64_t{1},
                          std::multiplies<uint64_t>());
 }
-std::optional<QuantizedTensor> Read(const Tensor& tensor) {
+std::optional<QuantizedTensor> Read(const Tensor& tensor,
+                                    bool allow_unsigned = false) {
   auto type = tensor.RankedTensorType();
   if (!type || type->Layout().HasStrides()) return std::nullopt;
   const DataType dt =
@@ -67,7 +72,15 @@ std::optional<QuantizedTensor> Read(const Tensor& tensor) {
       : type->ElementType() == ElementType::Int16 ? DataType::int16_t
                                                   : DataType::int8_t;
   QuantizedTensor q{{}, 1, 0, type->ElementType() == ElementType::Float32, dt};
-  if (!q.floating) {
+  if (allow_unsigned && type->ElementType() == ElementType::UInt8) {
+    if (tensor.QTypeId() != QuantizationTypeId::PerTensor) return std::nullopt;
+    const auto params = tensor.PerTensorQuantization();
+    if (!std::isfinite(params.scale) || params.scale <= 0 ||
+        params.zero_point < 0 || params.zero_point > 255)
+      return std::nullopt;
+    q.scale = params.scale;
+    q.zero_point = static_cast<int32_t>(params.zero_point) - 128;
+  } else if (!q.floating) {
     if ((type->ElementType() != ElementType::Int8 &&
          type->ElementType() != ElementType::Int16 &&
          type->ElementType() != ElementType::Int32) ||
@@ -618,7 +631,8 @@ bool IsSpecialOperation(const Op& op) {
   if (in.empty() || out.empty()) return false;
   if (op.Code() == kLiteRtOpCodeTflFullyConnected)
     return in[0].ElementType() == ElementType::Int8 ||
-           in[0].ElementType() == ElementType::Int16;
+           in[0].ElementType() == ElementType::Int16 ||
+           in[0].ElementType() == ElementType::UInt8;
   if (op.Code() == kLiteRtOpCodeTflQuantize) {
     const auto a = in[0].ElementType(), b = out[0].ElementType();
     return (a == ElementType::Float32 && b == ElementType::Int16) ||
@@ -651,7 +665,8 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
   const auto out = op.Outputs();
   if (in.empty() || out.size() != 1)
     return fail("Expected data operands and one result");
-  auto output = Read(out[0]);
+  const bool fc = op.Code() == kLiteRtOpCodeTflFullyConnected;
+  auto output = Read(out[0], fc);
   if (!output)
     return fail("Invalid static special-operation output or quantization");
   OperationPlan plan{};
@@ -662,7 +677,7 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
   p->output_type = Type(out[0].ElementType());
   auto add = [&](size_t i) {
     if (i >= in.size()) return false;
-    auto info = Read(in[i]);
+    auto info = Read(in[i], fc);
     if (!info) return false;
     p->inputs.push_back(*info);
     p->input_types.push_back(Type(in[i].ElementType()));
@@ -691,12 +706,13 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
       return fail("Normalization requires epsilon");
     p->epsilon = attrs["epsilon"].AsDouble();
     const bool fp_norm = p->inputs[0].floating && p->output.floating;
-    const bool i16_norm = p->input_type == DataType::int16_t&& p->output_type ==
-                          DataType::int16_t&& std::isfinite(
-                              static_cast<float>(1.0 / output->scale));
-    const bool i8_norm = p->input_type == DataType::int8_t&& p->output_type ==
-                         DataType::int8_t&& std::isfinite(
-                             static_cast<float>(1.0 / output->scale));
+    const bool i16_norm =
+        p->input_type == DataType::int16_t &&
+        p->output_type == DataType::int16_t &&
+        std::isfinite(static_cast<float>(1.0 / output->scale));
+    const bool i8_norm = p->input_type == DataType::int8_t &&
+                         p->output_type == DataType::int8_t &&
+                         std::isfinite(static_cast<float>(1.0 / output->scale));
     if (!std::isfinite(p->epsilon) ||
         !std::isfinite(static_cast<float>(p->epsilon)) ||
         static_cast<float>(p->epsilon) <= 0 ||
@@ -778,16 +794,24 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
   } else if (op.Code() == kLiteRtOpCodeTflFullyConnected) {
     p->kind = SpecialPlan::Kind::kFullyConnected;
     const bool wide = p->input_type == DataType::int16_t;
-    if ((in.size() != 2 && in.size() != 3) || p->output_type != p->input_type)
-      return fail("FC requires matching INT8 or INT16 data types");
+    p->unsigned_fc = in[0].ElementType() == ElementType::UInt8;
+    if ((in.size() != 2 && in.size() != 3) ||
+        out[0].ElementType() != in[0].ElementType())
+      return fail("FC requires matching INT8, UINT8 or INT16 data types");
     const bool has_bias = in.size() == 3;
     auto wt = in[1].RankedTensorType();
     if (!wt || wt->Layout().HasStrides() ||
-        wt->ElementType() != ElementType::Int8 ||
         wt->Layout().Dimensions().size() != 2)
-      return fail(
-          "FC requires constant INT8 matrix weights and matching INT32/INT64 "
-          "bias");
+      return fail("FC requires dense matrix weights");
+    const bool packed = wt->ElementType() == ElementType::Int4;
+    const bool matmul =
+        !has_bias && (wide ? wt->ElementType() == ElementType::Int16
+                           : !p->unsigned_fc && !in[1].IsConstant() &&
+                                 wt->ElementType() == ElementType::Int8);
+    if (p->unsigned_fc
+            ? wt->ElementType() != ElementType::UInt8
+            : wt->ElementType() != ElementType::Int8 && !packed && !matmul)
+      return fail("Unsupported FC weight type or bias combination");
     auto bt = has_bias ? in[2].RankedTensorType()
                        : litert::Unexpected(Status::kErrorInvalidArgument);
     if (has_bias && (!bt || bt->Layout().HasStrides() ||
@@ -803,9 +827,14 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
       return fail("FC weight/bias dimensions disagree");
     uint32_t format, fused;
     bool keep;
+    // The single-output 8-bit convention uses dense weights with the shuffled
+    // tag. Legacy packed FC produces INT16 data and a workspace output.
     if (LiteRtGetFullyConnectedWeightsFormatOption(op.Get(), &format) !=
             kLiteRtStatusOk ||
-        format ||
+        (format != tflite::FullyConnectedOptionsWeightsFormat_DEFAULT &&
+         (format !=
+              tflite::FullyConnectedOptionsWeightsFormat_SHUFFLED4x16INT8 ||
+          wide || packed || matmul)) ||
         LiteRtGetFullyConnectedKeepNumDimsOption(op.Get(), &keep) !=
             kLiteRtStatusOk ||
         LiteRtGetFullyConnectedFusedActivationOption(op.Get(), &fused) !=
@@ -827,50 +856,104 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
       expected.back() = p->channels;
     }
     if (expected != output->shape) return fail("FC output dimensions disagree");
-    auto weights = in[1].WeightsData<int8_t>();
-    if (!weights || weights->size() != uint64_t{p->channels} * p->depth)
-      return fail("FC weights are missing or truncated");
-    p->weights.assign(weights->begin(), weights->end());
-    if (!has_bias) {
-      p->bias.assign(p->channels, 0);
-    } else if (wide) {
-      auto bias = in[2].WeightsData<int64_t>();
-      if (!bias) return fail("FC INT64 bias is missing");
-      p->bias.assign(bias->begin(), bias->end());
-    } else {
-      auto bias = in[2].WeightsData<int32_t>();
-      if (!bias) return fail("FC INT32 bias is missing");
-      p->bias.assign(bias->begin(), bias->end());
-    }
-    std::vector<double> weights_scale, bias_scale;
-    if (p->bias.size() != p->channels ||
-        !Scales(in[1], p->channels, weights_scale) ||
-        (has_bias && !Scales(in[2], p->channels, bias_scale)))
-      return fail("FC constant quantization is invalid");
     const int64_t low = wide ? -32768 : -128, high = wide ? 32767 : 127;
-    const int64_t limit = wide ? (int64_t{1} << 47) : (int64_t{1} << 31);
-    for (size_t c = 0; c < p->channels; ++c) {
-      if (p->bias[c] < -limit || p->bias[c] >= limit)
-        return fail("FC bias exceeds accumulator range");
-      int64_t lo = p->bias[c], hi = lo;
-      for (size_t k = 0; k < p->depth; ++k) {
-        const int64_t w = p->weights[c * p->depth + k];
-        const auto a = (low - p->inputs[0].zero_point) * w,
-                   b = (high - p->inputs[0].zero_point) * w;
-        lo += std::min(a, b);
-        hi += std::max(a, b);
+    if (matmul) {
+      if (!add(1)) return fail("Invalid FC matrix weight quantization");
+      const auto input_zp = p->inputs[0].zero_point;
+      const auto weight_zp = p->inputs[1].zero_point;
+      const auto products = {(low - input_zp) * (low - weight_zp),
+                             (low - input_zp) * (high - weight_zp),
+                             (high - input_zp) * (low - weight_zp),
+                             (high - input_zp) * (high - weight_zp)};
+      const int64_t minimum = p->depth * std::min(products);
+      const int64_t maximum = p->depth * std::max(products);
+      auto scale =
+          MakeScale32(p->inputs[0].scale * p->inputs[1].scale / output->scale);
+      if (!scale ||
+          (wide ? !CanEmitNativeRescale(*scale, minimum, maximum, true)
+                : minimum < INT32_MIN || maximum > INT32_MAX ||
+                      !IsScale32RangeValid(*scale, minimum, maximum)))
+        return fail("FC matmul rescale range is invalid");
+      p->scales = {*scale};
+      p->minimum = {minimum};
+      p->maximum = {maximum};
+    } else {
+      const uint64_t count = uint64_t{p->channels} * p->depth;
+      if (!in[1].IsConstant())
+        return fail("FC weights are missing or truncated");
+      if (p->unsigned_fc) {
+        const auto weights = in[1].WeightsData<uint8_t>();
+        if (!weights || weights->size() != count ||
+            in[1].QTypeId() != QuantizationTypeId::PerTensor)
+          return fail("Invalid UINT8 FC weights");
+        const auto quant = in[1].PerTensorQuantization();
+        if (quant.zero_point < 0 || quant.zero_point > 255 ||
+            !std::isfinite(quant.scale) || quant.scale <= 0)
+          return fail("Invalid UINT8 FC weight quantization");
+        p->weight_zero_point = static_cast<int32_t>(quant.zero_point) - 128;
+        p->weights.reserve(count);
+        for (uint8_t weight : *weights)
+          p->weights.push_back(static_cast<int>(weight) - 128);
+      } else if (packed) {
+        const auto packed_weights = in[1].Weights().Bytes();
+        if (packed_weights.size() != (count + 1) / 2)
+          return fail("FC INT4 weights are truncated");
+        p->weights.reserve(count);
+        // TFLite packs consecutive signed nibbles, low nibble first.
+        for (size_t i = 0; i < count; ++i)
+          p->weights.push_back(
+              DecodeInt4Nibble(packed_weights[i / 2] >> (4 * (i % 2))));
+      } else {
+        auto weights = in[1].WeightsData<int8_t>();
+        if (!weights || weights->size() != count)
+          return fail("FC INT8 weights are missing or truncated");
+        p->weights.assign(weights->begin(), weights->end());
       }
-      if (lo < -limit || hi >= limit)
-        return fail("FC cannot prove accumulator range");
-      const double scale = p->inputs[0].scale * weights_scale[c];
-      if (has_bias && std::abs(bias_scale[c] - scale) > scale * 1e-5)
-        return fail("FC bias scales disagree");
-      auto s = MakeScale32(scale / output->scale);
-      if (!s || (!wide && !IsScale32RangeValid(*s, lo, hi)))
-        return fail("FC rescale range is invalid");
-      p->scales.push_back(*s);
-      p->minimum.push_back(lo);
-      p->maximum.push_back(hi);
+      if (!has_bias) {
+        p->bias.assign(p->channels, 0);
+      } else if (wide) {
+        auto bias = in[2].WeightsData<int64_t>();
+        if (!bias) return fail("FC INT64 bias is missing");
+        p->bias.assign(bias->begin(), bias->end());
+      } else {
+        auto bias = in[2].WeightsData<int32_t>();
+        if (!bias) return fail("FC INT32 bias is missing");
+        p->bias.assign(bias->begin(), bias->end());
+      }
+      std::vector<double> weights_scale, bias_scale;
+      if (p->unsigned_fc)
+        weights_scale.assign(p->channels, in[1].PerTensorQuantization().scale);
+      if (p->bias.size() != p->channels ||
+          (!p->unsigned_fc && !Scales(in[1], p->channels, weights_scale)) ||
+          (has_bias && !Scales(in[2], p->channels, bias_scale)))
+        return fail("FC constant quantization is invalid");
+      const int64_t limit = wide ? (int64_t{1} << 47) : (int64_t{1} << 31);
+      for (size_t c = 0; c < p->channels; ++c) {
+        if (p->bias[c] < -limit || p->bias[c] >= limit)
+          return fail("FC bias exceeds accumulator range");
+        int64_t lo = p->bias[c], hi = lo;
+        for (size_t k = 0; k < p->depth; ++k) {
+          const int64_t w =
+              int64_t{p->weights[c * p->depth + k]} - p->weight_zero_point;
+          const auto a = (low - p->inputs[0].zero_point) * w,
+                     b = (high - p->inputs[0].zero_point) * w;
+          lo += std::min(a, b);
+          hi += std::max(a, b);
+        }
+        if (lo < -limit || hi >= limit ||
+            (p->unsigned_fc &&
+             (lo - p->bias[c] < -limit || hi - p->bias[c] >= limit)))
+          return fail("FC cannot prove accumulator range");
+        const double scale = p->inputs[0].scale * weights_scale[c];
+        if (has_bias && std::abs(bias_scale[c] - scale) > scale * 1e-5)
+          return fail("FC bias scales disagree");
+        auto s = MakeScale32(scale / output->scale);
+        if (!s || (!wide && !IsScale32RangeValid(*s, lo, hi)))
+          return fail("FC rescale range is invalid");
+        p->scales.push_back(*s);
+        p->minimum.push_back(lo);
+        p->maximum.push_back(hi);
+      }
     }
     p->activation = {static_cast<int32_t>(low), static_cast<int32_t>(high)};
     if (fused)
@@ -902,10 +985,10 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
       if (!std::isfinite(static_cast<float>(1.0 / output->scale))) {
         return fail("INT16 quantization reciprocal scale exceeds FP32");
       }
-    } else if ((p->input_type == DataType::int16_t&& p->output_type ==
-                DataType::int8_t) ||
-               (p->input_type == DataType::int8_t&& p->output_type ==
-                DataType::int16_t)) {
+    } else if ((p->input_type == DataType::int16_t &&
+                p->output_type == DataType::int8_t) ||
+               (p->input_type == DataType::int8_t &&
+                p->output_type == DataType::int16_t)) {
       const int64_t lo = (p->input_type == DataType::int8_t ? -128 : -32768) -
                          p->inputs[0].zero_point;
       const int64_t hi = (p->input_type == DataType::int8_t ? 127 : 32767) -
@@ -955,7 +1038,8 @@ std::optional<OperationPlan> AnalyzeSpecialOperation(
     plan.runtime_inputs.resize(1);
     plan.required_extensions = {"EXT-INT16"};
   }
-  plan.output_type = p->output_type;
+  plan.output_type = p->unsigned_fc ? DataType::uint8_t : p->output_type;
+  if (p->unsigned_fc) output->type = DataType::uint8_t;
   plan.special = std::move(p);
   plan.inputs = plan.special->inputs;
   plan.output = *output;
@@ -1001,40 +1085,92 @@ ResId EmitSpecialOperation(Graph& graph, const std::vector<ResId>& inputs,
   };
   if (plan.kind == SpecialPlan::Kind::kFullyConnected) {
     const bool wide = plan.input_type == DataType::int16_t;
-    Shape expanded{plan.batch, 1, 1, plan.channels};
-    ResId x = Reshape(graph, inputs[0], plan.input_type,
-                      {plan.batch, 1, 1, plan.depth});
-    ResId w =
-        Constant(graph, plan.weights, {plan.channels, 1, 1, plan.depth}, pool);
-    ResId bias;
-    if (wide) {
-      bias = Constant(graph, plan.bias, {plan.channels}, pool);
-    } else {
-      bias = Constant(graph,
-                      std::vector<int32_t>(plan.bias.begin(), plan.bias.end()),
-                      {plan.channels}, pool);
+    if (inputs.size() == 2) {
+      const Shape result_shape{1, plan.batch, plan.channels};
+      const auto data = Reshape(graph, inputs[0], plan.input_type,
+                                {1, plan.batch, plan.depth});
+      const auto weights = graph.AddTransposeOperator(
+          Reshape(graph, inputs[1], plan.input_type,
+                  {1, plan.channels, plan.depth}),
+          Attribute(std::vector<int32_t>{0, 2, 1}),
+          TosaTensor(plan.input_type, {1, plan.depth, plan.channels}));
+      const auto input_zp = graph.AddTensorConstant(
+          Attribute(plan.inputs[0].zero_point, plan.input_type));
+      const auto weight_zp = graph.AddTensorConstant(
+          Attribute(plan.inputs[1].zero_point, plan.input_type));
+      const auto acc = wide ? DataType::int48_t : DataType::int32_t;
+      auto result = graph.AddMatmulOperator(data, weights, input_zp, weight_zp,
+                                            TosaTensor(acc, result_shape));
+      result = EmitNativeRescale(graph, result, acc, plan.output_type,
+                                 result_shape, 0, plan.output.zero_point,
+                                 plan.scales, pool, plan.minimum, plan.maximum);
+      const int low = wide ? -32768 : -128, high = wide ? 32767 : 127;
+      if (plan.activation.minimum != low || plan.activation.maximum != high)
+        result = graph.AddClampOperator(
+            result, Attribute(plan.activation.minimum, plan.output_type),
+            Attribute(plan.activation.maximum, plan.output_type),
+            Attribute(int32_t{1}), TosaTensor(plan.output_type, result_shape));
+      return Reshape(graph, result, plan.output_type, shape);
     }
-    const DataType acc = wide ? DataType::int48_t : DataType::int32_t;
-    ResId value = graph.AddConv2dOperator(
-        x, w, bias,
-        graph.AddTensorConstant(
-            Attribute(plan.inputs[0].zero_point, plan.input_type)),
-        graph.AddTensorConstant(Attribute(int8_t{0})),
-        Attribute(std::vector<int32_t>{0, 0, 0, 0}),
-        Attribute(std::vector<int32_t>{1, 1}),
-        Attribute(std::vector<int32_t>{1, 1}), Attribute(int32_t{wide ? 4 : 1}),
-        Attribute(false), TosaTensor(acc, expanded));
-    value = EmitNativeRescale(graph, value, acc, plan.output_type, expanded, 0,
-                              plan.output.zero_point, plan.scales, pool,
-                              plan.minimum, plan.maximum);
-    const int low = wide ? -32768 : -128, high = wide ? 32767 : 127;
-    if (plan.activation.minimum != low || plan.activation.maximum != high) {
-      value = graph.AddClampOperator(
-          value, Attribute(plan.activation.minimum, plan.output_type),
-          Attribute(plan.activation.maximum, plan.output_type),
-          Attribute(int32_t{1}), TosaTensor(plan.output_type, expanded));
+    const auto emit_convolution = [&](ResId input) {
+      const Shape expanded{plan.batch, 1, 1, plan.channels};
+      ResId x = Reshape(graph, input, plan.input_type,
+                        {plan.batch, 1, 1, plan.depth});
+      ResId w = Constant(graph, plan.weights, {plan.channels, 1, 1, plan.depth},
+                         pool);
+      ResId bias;
+      if (wide) {
+        bias = Constant(graph, plan.bias, {plan.channels}, pool);
+      } else {
+        bias = Constant(
+            graph, std::vector<int32_t>(plan.bias.begin(), plan.bias.end()),
+            {plan.channels}, pool);
+      }
+      const DataType acc = wide ? DataType::int48_t : DataType::int32_t;
+      ResId value = graph.AddConv2dOperator(
+          x, w, bias,
+          graph.AddTensorConstant(
+              Attribute(plan.inputs[0].zero_point, plan.input_type)),
+          graph.AddTensorConstant(
+              Attribute(plan.weight_zero_point, DataType::int8_t)),
+          Attribute(std::vector<int32_t>{0, 0, 0, 0}),
+          Attribute(std::vector<int32_t>{1, 1}),
+          Attribute(std::vector<int32_t>{1, 1}),
+          Attribute(int32_t{wide ? 4 : 1}), Attribute(false),
+          TosaTensor(acc, expanded));
+      value = EmitNativeRescale(graph, value, acc, plan.output_type, expanded,
+                                0, plan.output.zero_point, plan.scales, pool,
+                                plan.minimum, plan.maximum);
+      const int low = wide ? -32768 : -128, high = wide ? 32767 : 127;
+      if (plan.activation.minimum != low || plan.activation.maximum != high) {
+        value = graph.AddClampOperator(
+            value, Attribute(plan.activation.minimum, plan.output_type),
+            Attribute(plan.activation.maximum, plan.output_type),
+            Attribute(int32_t{1}), TosaTensor(plan.output_type, expanded));
+      }
+      return Reshape(graph, value, plan.output_type, shape);
+    };
+    if (plan.unsigned_fc) {
+      // The unsigned RESCALE boundaries can fuse into the 1x1 convolution.
+      // Use a unit scale to preserve the exact signedness conversion.
+      const auto multiplier =
+          graph.AddTensorConstant(Attribute(int16_t{16384}));
+      const auto shift = graph.AddTensorConstant(Attribute(int8_t{14}));
+      const auto signed_min = graph.AddTensorConstant(Attribute(int8_t{-128}));
+      const auto unsigned_zero =
+          graph.AddTensorConstant(Attribute(0, DataType::uint8_t));
+      const auto rebase = [&](ResId value, const Shape& dims, bool to_signed) {
+        return graph.AddRescaleOperator(
+            value, multiplier, shift, to_signed ? unsigned_zero : signed_min,
+            to_signed ? signed_min : unsigned_zero, Attribute(false),
+            Attribute(int32_t{1}), Attribute(false), Attribute(to_signed),
+            Attribute(!to_signed),
+            TosaTensor(to_signed ? DataType::int8_t : DataType::uint8_t, dims));
+      };
+      const ResId signed_input = rebase(inputs[0], plan.inputs[0].shape, true);
+      return rebase(emit_convolution(signed_input), shape, false);
     }
-    return Reshape(graph, value, plan.output_type, shape);
+    return emit_convolution(inputs[0]);
   }
   if (plan.kind == SpecialPlan::Kind::kMinimum ||
       plan.kind == SpecialPlan::Kind::kMaximum) {

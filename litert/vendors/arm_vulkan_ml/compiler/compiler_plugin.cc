@@ -16,14 +16,17 @@
 // <open-source-office@arm.com> SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/time/clock.h"  // from @com_google_absl
-#include "absl/time/time.h"  // from @com_google_absl
+#include "absl/time/time.h"   // from @com_google_absl
 #include "litert/c/internal/litert_compiler_context.h"
 #include "litert/c/internal/litert_logging.h"
 #include "litert/c/litert_common.h"
@@ -37,6 +40,9 @@
 #include "litert/cc/litert_expected.h"
 #include "litert/cc/litert_macros.h"
 #include "litert/cc/options/litert_arm_vulkan_ml_options.h"
+#include "litert/compiler/cc/litert_builder.h"
+#include "litert/compiler/cc/litert_model.h"
+#include "litert/compiler/cc/litert_quantization.h"
 #include "litert/vendors/arm_vulkan_ml/common/arm_vulkan_ml_jit_executable.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/op_registry.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/operation.h"
@@ -49,6 +55,59 @@ namespace {
 
 constexpr char kPluginManufacturer[] = "ArmVulkanML";
 constexpr char kDefaultSocModel[] = "Generic";
+
+LiteRtStatus FoldFullyConnectedWeights(const LiteRtCompilerContext* context,
+                                       LiteRtBuilder handle, LiteRtOp op) {
+  using namespace litert::compiler;
+  const Op dequantize(context, op);
+  if (dequantize.Code() != kLiteRtOpCodeTflDequantize ||
+      dequantize.Inputs().size() != 1 || dequantize.Outputs().size() != 1)
+    return kLiteRtStatusPatternNoMatch;
+  const auto input = *dequantize.Input(0);
+  const auto output = dequantize.Outputs()[0];
+  const auto src = input.RankedTensorType();
+  const auto dst = output.RankedTensorType();
+  if (!input.IsConstant() || !src || !dst ||
+      src->ElementType() != litert::ElementType::Int8 ||
+      dst->ElementType() != litert::ElementType::Float32 ||
+      src->Layout().HasStrides() || dst->Layout().HasStrides() ||
+      src->Layout().Dimensions().size() != 2 ||
+      src->Layout().Dimensions() != dst->Layout().Dimensions() ||
+      output.IsSubgraphOutput(handle))
+    return kLiteRtStatusPatternNoMatch;
+  const auto uses = output.Uses();
+  if (uses.empty()) return kLiteRtStatusPatternNoMatch;
+  for (const auto& use : uses) {
+    if (use.user_arg_ind != 1 ||
+        use.user.Code() != kLiteRtOpCodeTflFullyConnected)
+      return kLiteRtStatusPatternNoMatch;
+    std::string reason;
+    if (!litert::arm_vulkan_ml::AnalyzeOperation(litert::Op(use.user.Get()),
+                                                 reason))
+      return kLiteRtStatusPatternNoMatch;
+  }
+  const auto dims = src->Layout().Dimensions();
+  if (dims[0] <= 0 || dims[1] <= 0 || dims[0] > 65536 || dims[1] > 65536 ||
+      static_cast<uint64_t>(dims[0]) * dims[1] !=
+          input.Weights().Bytes().size())
+    return kLiteRtStatusPatternNoMatch;
+  const auto weights = DequantizeWeights(input);
+  if (!weights ||
+      std::any_of(weights->begin(), weights->end(),
+                  [](float value) { return !std::isfinite(value); }))
+    return kLiteRtStatusPatternNoMatch;
+  const Builder builder(context, handle);
+  const auto spec = RankedTensorSpecBuilder(*dst)
+                        .WithTensorName(std::string(output.Name()))
+                        .Build();
+  LITERT_ASSIGN_OR_RETURN(auto constant, builder.BuildTensor(spec));
+  LITERT_RETURN_IF_ERROR(builder.BuildWeights<float>(*weights, constant));
+  for (const auto& use : uses)
+    LITERT_RETURN_IF_ERROR(
+        builder.SetOpInput(use.user, use.user_arg_ind, constant));
+  LITERT_RETURN_IF_ERROR(builder.EraseOp(dequantize));
+  return kLiteRtStatusOk;
+}
 
 }  // namespace
 
@@ -250,15 +309,10 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
   litert::Subgraph graph(subgraph);
   LITERT_ASSIGN_OR_RETURN(const bool allow_float_fallback,
                           compiler_plugin->GetFloatFallback());
-  constexpr litert::arm_vulkan_ml::Int16NormMode int16_norm_mode =
-      litert::arm_vulkan_ml::Int16NormMode::kAuto;
-  constexpr litert::arm_vulkan_ml::SoftmaxLutType softmax_lut =
-      litert::arm_vulkan_ml::SoftmaxLutType::kAuto;
   for (const auto& op : graph.Ops()) {
     ++total_ops;
     std::string reason;
-    if (auto plan = litert::arm_vulkan_ml::AnalyzeOperation(
-            op, reason, softmax_lut, int16_norm_mode)) {
+    if (auto plan = litert::arm_vulkan_ml::AnalyzeOperation(op, reason)) {
       if (!allow_float_fallback && plan->requires_float_fallback) {
         continue;
       }
@@ -430,8 +484,12 @@ LiteRtStatus LiteRtCompilerPluginRegisterAllTransformations(
       num_patterns == nullptr) {
     return kLiteRtStatusErrorInvalidArgument;
   }
-  *transformations = nullptr;
-  *num_patterns = 0;
+  LITERT_ASSIGN_OR_RETURN(const bool allow_float_fallback,
+                          compiler_plugin->GetFloatFallback());
+  static LiteRtTransformation fold_weights{FoldFullyConnectedWeights,
+                                           "FoldFullyConnectedWeights"};
+  *transformations = allow_float_fallback ? &fold_weights : nullptr;
+  *num_patterns = allow_float_fallback ? 1 : 0;
   return kLiteRtStatusOk;
 }
 

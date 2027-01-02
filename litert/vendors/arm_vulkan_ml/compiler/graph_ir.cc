@@ -31,8 +31,8 @@
 #include <utility>
 #include <vector>
 
-#include "absl/container/flat_hash_map.h"  // from @com_google_absl
-#include "absl/strings/str_cat.h"  // from @com_google_absl
+#include "absl/container/flat_hash_map.h"         // from @com_google_absl
+#include "absl/strings/str_cat.h"                 // from @com_google_absl
 #include "tosa-for-spirv-codegen/tosa/Graph.hpp"  // from @tosa_for_spirv_codegen
 #include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
 #include "litert/c/litert_common.h"
@@ -66,10 +66,15 @@ QuantizedTensor Quantized(const GraphValue& value) {
           value.zero_points.empty()
               ? 0
               : static_cast<int32_t>(value.zero_points[0]),
-          value.storage_type == DataType::float32_t, value.storage_type};
+          value.storage_type == DataType::float32_t ||
+              value.storage_type == DataType::float16_t,
+          value.storage_type};
 }
 size_t ElementSize(const GraphValue& value) {
-  if (value.storage_type == DataType::int16_t) return 2;
+  if (value.storage_type == DataType::int16_t ||
+      value.storage_type == DataType::float16_t) {
+    return 2;
+  }
   if (value.storage_type == DataType::int48_t) return 8;
   return value.storage_type == DataType::int32_t ||
                  value.storage_type == DataType::float32_t
@@ -708,7 +713,7 @@ bool DequantizeQuantizePass(CompilerGraph& graph, OptimizationReport* report) {
   bool changed = false;
   auto valid_int8 = [](const GraphValue& v) {
     return v.logical_type == kLiteRtElementTypeInt8 &&
-           v.storage_type == DataType::int8_t&& v.scales.size() == 1 &&
+           v.storage_type == DataType::int8_t && v.scales.size() == 1 &&
            v.zero_points.size() == 1 && std::isfinite(v.scales[0]) &&
            v.scales[0] > 0 && v.zero_points[0] >= -128 &&
            v.zero_points[0] <= 127;
@@ -924,6 +929,9 @@ std::optional<CompilerGraph> ImportGraph(const Subgraph& subgraph,
       case ElementType::Bool:
         result.storage_type = DataType::int8_t;
         break;
+      case ElementType::UInt8:
+        result.storage_type = DataType::uint8_t;
+        break;
       case ElementType::Int32:
       case ElementType::UInt32:
         result.storage_type = DataType::int32_t;
@@ -931,6 +939,9 @@ std::optional<CompilerGraph> ImportGraph(const Subgraph& subgraph,
       case ElementType::Float32:
       case ElementType::Complex64:
         result.storage_type = DataType::float32_t;
+        break;
+      case ElementType::Float16:
+        result.storage_type = DataType::float16_t;
         break;
       default:
         return std::nullopt;
@@ -1005,10 +1016,8 @@ std::optional<CompilerGraph> ImportGraph(const Subgraph& subgraph,
     const bool int8_unary =
         node.inputs.size() == 1 && node.outputs.size() == 1 && !plan->special &&
         !plan->typed && !plan->portable && !plan->inputs[0].floating &&
-        !plan->output.floating &&
-        plan->output_type ==
-            DataType::int8_t&& graph.values[node.outputs[0]].logical_type ==
-            kLiteRtElementTypeInt8;
+        !plan->output.floating && plan->output_type == DataType::int8_t &&
+        graph.values[node.outputs[0]].logical_type == kLiteRtElementTypeInt8;
     if (int8_unary &&
         (!plan->table.empty() || plan->code == kLiteRtOpCodeTflRelu ||
          plan->code == kLiteRtOpCodeTflRelu6 ||

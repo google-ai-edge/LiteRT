@@ -62,13 +62,17 @@ using ::tfsc::tosa::Graph;
 using ::tfsc::tosa::ResId;
 using TosaTensor = ::tfsc::tosa::Tensor;
 
-std::optional<QuantizedTensor> ReadTensor(const Tensor& t) {
+std::optional<QuantizedTensor> ReadTensor(const Tensor& t,
+                                          bool allow_fp16 = false) {
   auto type = t.RankedTensorType();
   if (!type || type->Layout().HasStrides()) return std::nullopt;
   QuantizedTensor result{{}, 1.0, 0};
   if (type->ElementType() == ElementType::Float32) {
     result.floating = true;
     result.type = DataType::float32_t;
+  } else if (allow_fp16 && type->ElementType() == ElementType::Float16) {
+    result.floating = true;
+    result.type = DataType::float16_t;
   } else if (type->ElementType() == ElementType::Int8) {
     if (t.QTypeId() != QuantizationTypeId::PerTensor) return std::nullopt;
     auto q = t.PerTensorQuantization();
@@ -651,11 +655,12 @@ std::optional<OperationPlan> AnalyzeOperationImpl(
     return reject("Expected data inputs and exactly one output");
   const int data_index = registration->data_input;
   if (data_index >= in.size()) return reject("Missing data input");
-  auto input = ReadTensor(in[data_index]);
-  auto output = ReadTensor(out[0]);
-  const bool scalar_sub_lhs =
-      input && input->shape.empty() &&
-      input->type == DataType::int8_t&& p.code == kLiteRtOpCodeTflSub;
+  const bool fc = p.code == kLiteRtOpCodeTflFullyConnected;
+  auto input = ReadTensor(in[data_index], fc);
+  auto output = ReadTensor(out[0], fc);
+  const bool scalar_sub_lhs = input && input->shape.empty() &&
+                              input->type == DataType::int8_t &&
+                              p.code == kLiteRtOpCodeTflSub;
   if (!input || !output || (input->shape.empty() && !scalar_sub_lhs) ||
       output->shape.empty())
     return reject(
@@ -1621,7 +1626,7 @@ ResId EmitOperation(Graph& g, const std::vector<ResId>& inputs,
   TosaTensor out(p.output.floating ? DataType::float32_t : p.output_type,
                  p.output.shape);
   if (p.route == LoweringRoute::kExtended)
-    return EmitExtendedOperation(g, input, p, constants);
+    return EmitExtendedOperation(g, inputs, p, constants);
   if (q.floating || p.output.floating)
     return EmitFloatOperation(g, inputs, p, constants);
   switch (p.code) {

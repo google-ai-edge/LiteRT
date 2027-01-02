@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include "litert/vendors/arm_vulkan_ml/compiler/partition.h"
 
@@ -25,8 +29,8 @@
 #include <vector>
 
 #include "TosaForSpirvCodegen.hpp"
-#include "absl/time/clock.h"  // from @com_google_absl
-#include "absl/time/time.h"  // from @com_google_absl
+#include "absl/time/clock.h"                         // from @com_google_absl
+#include "absl/time/time.h"                          // from @com_google_absl
 #include "tosa-for-spirv-codegen/spirv/Operand.hpp"  // from @tosa_for_spirv_codegen
 #include "tosa-for-spirv-codegen/tosa/Graph.hpp"  // from @tosa_for_spirv_codegen
 #include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
@@ -92,6 +96,10 @@ std::shared_ptr<const CompiledPartition> CompilePartition(
     TensorDescriptor result{
         value.storage_type == tfsc::tosa::DataType::float32_t
             ? TensorElement::kFloat32
+        : value.storage_type == tfsc::tosa::DataType::uint8_t
+            ? TensorElement::kUInt8
+        : value.storage_type == tfsc::tosa::DataType::float16_t
+            ? TensorElement::kFloat16
         : value.storage_type == tfsc::tosa::DataType::int16_t
             ? TensorElement::kInt16
         : value.storage_type == tfsc::tosa::DataType::int48_t
@@ -315,8 +323,12 @@ std::shared_ptr<const CompiledPartition> CompilePartition(
     const TensorElement element =
         constant.tensor.GetDataType() == tfsc::tosa::DataType::int8_t
             ? TensorElement::kInt8
+        : constant.tensor.GetDataType() == tfsc::tosa::DataType::uint8_t
+            ? TensorElement::kUInt8
         : constant.tensor.GetDataType() == tfsc::tosa::DataType::float32_t
             ? TensorElement::kFloat32
+        : constant.tensor.GetDataType() == tfsc::tosa::DataType::float16_t
+            ? TensorElement::kFloat16
         : constant.tensor.GetDataType() == tfsc::tosa::DataType::int16_t
             ? TensorElement::kInt16
         : constant.tensor.GetDataType() == tfsc::tosa::DataType::int48_t

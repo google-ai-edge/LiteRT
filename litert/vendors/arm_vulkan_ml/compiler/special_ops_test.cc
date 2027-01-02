@@ -11,6 +11,14 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
+
+#include "litert/vendors/arm_vulkan_ml/compiler/special_ops.h"
+
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
@@ -22,12 +30,8 @@
 #include <vector>
 
 #include "TosaForSpirvCodegen.hpp"
-#include <gtest/gtest.h>
-#include "tosa-for-spirv-codegen/tosa/Graph.hpp"  // from @tosa_for_spirv_codegen
-#include "tosa-for-spirv-codegen/tosa/OperatorEnum.hpp"  // from @tosa_for_spirv_codegen
-#include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
-#include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+#include "flatbuffers/flexbuffers.h"         // from @flatbuffers
 #include "litert/cc/internal/litert_extended_model.h"
 #include "litert/cc/litert_buffer_ref.h"
 #include "litert/vendors/arm_vulkan_ml/common/arm_vulkan_ml_jit_executable.h"
@@ -39,6 +43,9 @@
 #include "litert/vendors/arm_vulkan_ml/compiler/softmax.h"
 #include "litert/vendors/arm_vulkan_ml/compiler/tosa_requirements.h"
 #include "tflite/schema/schema_generated.h"
+#include "tosa-for-spirv-codegen/tosa/Graph.hpp"  // from @tosa_for_spirv_codegen
+#include "tosa-for-spirv-codegen/tosa/OperatorEnum.hpp"  // from @tosa_for_spirv_codegen
+#include "tosa-for-spirv-codegen/tosa/Tensor.hpp"  // from @tosa_for_spirv_codegen
 
 namespace litert::arm_vulkan_ml {
 namespace {
@@ -255,6 +262,94 @@ TEST(SpecialOps, Int16FcRescaleAgreesWithIndependentDoubleOracle) {
       EXPECT_LE(std::abs(actual - expected), 1);
     }
   }
+}
+
+TEST(SpecialOps, FullyConnectedHandlesInt4AndRuntimeInt16Weights) {
+  auto packed = Fc(true, true);
+  auto& weight = *packed.subgraphs[0]->tensors[1];
+  weight.type = tflite::TensorType_INT4;
+  auto& bytes = packed.buffers[weight.buffer]->data;
+  bytes = {0xe1, 0x43, 0x3c, 0x1e};
+  std::string reason;
+  auto artifact = Compile(packed, reason);
+  ASSERT_TRUE(artifact) << reason;
+  EXPECT_EQ(artifact->metrics.operators.at(static_cast<uint32_t>(O::Conv2d)),
+            1);
+  EXPECT_EQ(artifact->constants[0].bytes,
+            (std::vector<uint8_t>{1, 254, 3, 4, 252, 3, 254, 1}));
+  bytes.pop_back();
+  EXPECT_FALSE(Compile(packed, reason));
+
+  auto dynamic = Fc(true, true);
+  auto& graph = *dynamic.subgraphs[0];
+  graph.tensors[1]->type = tflite::TensorType_INT16;
+  graph.tensors[1]->buffer = 0;
+  graph.inputs = {0, 1};
+  graph.operators[0]->inputs = {0, 1};
+  artifact = Compile(dynamic, reason);
+  ASSERT_TRUE(artifact) << reason;
+  EXPECT_EQ(artifact->metrics.operators.at(static_cast<uint32_t>(O::Matmul)),
+            1);
+  EXPECT_EQ(artifact->inputs.size(), 2);
+  EXPECT_TRUE(artifact->requires_shader_int64);
+  graph.tensors[1]->quantization->zero_point = {1};
+  EXPECT_FALSE(Compile(dynamic, reason));
+}
+
+TEST(SpecialOps, Int8FullyConnectedUsesAffineRuntimeWeights) {
+  auto model = Fc(false, true);
+  auto& graph = *model.subgraphs[0];
+  graph.tensors[0]->quantization->zero_point = {-3};
+  graph.tensors[1]->quantization->zero_point = {5};
+  graph.tensors[1]->buffer = 0;
+  graph.tensors[3]->quantization->zero_point = {-7};
+  graph.inputs = {0, 1};
+  graph.operators[0]->inputs = {0, 1};
+  std::string reason;
+  auto artifact = Compile(model, reason);
+  ASSERT_TRUE(artifact) << reason;
+  EXPECT_EQ(artifact->inputs.size(), 2);
+  EXPECT_EQ(artifact->metrics.operators.at(static_cast<uint32_t>(O::Matmul)),
+            1);
+  EXPECT_FALSE(artifact->requires_shader_int64);
+}
+
+TEST(SpecialOps, UInt8FullyConnectedPreservesLogicalStorageAndQuantization) {
+  auto model = Fc(false, true);
+  auto& graph = *model.subgraphs[0];
+  for (int i : {0, 1, 3}) {
+    graph.tensors[i]->type = tflite::TensorType_UINT8;
+    graph.tensors[i]->quantization->zero_point = {i == 1 ? 187 : 39};
+  }
+  model.buffers[graph.tensors[1]->buffer]->data = {0, 1, 2, 255, 5, 6, 7, 253};
+  tflite::FullyConnectedOptionsT options;
+  options.keep_num_dims = true;
+  options.weights_format = tflite::FullyConnectedOptionsWeightsFormat_DEFAULT;
+  graph.operators[0]->builtin_options.Set(options);
+  std::string reason;
+  auto artifact = Compile(model, reason);
+  ASSERT_TRUE(artifact) << reason;
+  EXPECT_EQ(artifact->inputs[0].element, TensorElement::kUInt8);
+  EXPECT_EQ(artifact->inputs[0].logical_element, kLiteRtElementTypeUInt8);
+  EXPECT_EQ(artifact->outputs[0].logical_element, kLiteRtElementTypeUInt8);
+  EXPECT_EQ(artifact->metrics.operators.at(static_cast<uint32_t>(O::Conv2d)),
+            1);
+  EXPECT_EQ(artifact->metrics.operators.at(static_cast<uint32_t>(O::Rescale)),
+            3);
+  graph.tensors[3]->type = tflite::TensorType_INT8;
+  EXPECT_FALSE(Compile(model, reason));
+  graph.tensors[3]->type = tflite::TensorType_UINT8;
+  options.weights_format =
+      tflite::FullyConnectedOptionsWeightsFormat_SHUFFLED4x16INT8;
+  graph.operators[0]->builtin_options.Set(options);
+  auto shuffled = Compile(model, reason);
+  ASSERT_TRUE(shuffled) << reason;
+  EXPECT_EQ(shuffled->constants[0].bytes, artifact->constants[0].bytes);
+
+  Tensor(graph, tflite::TensorType_UINT8, {1, 4});
+  graph.operators[0]->outputs.push_back(4);
+  graph.outputs.push_back(4);
+  EXPECT_FALSE(Compile(model, reason));
 }
 TEST(SpecialOps, Int16ConversionsPreserveLogicalShapesAndRequireSymmetry) {
   for (bool quantize : {true, false}) {

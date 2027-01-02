@@ -177,6 +177,89 @@ TEST(ArmVulkanMLCompilerPluginPartitionTest, GatesFloatFallbackBehindOption) {
   }
 }
 
+TEST(ArmVulkanMLCompilerPluginTransformationTest,
+     FoldsWeightsOnlyWhenAllConsumersAreSupported) {
+  auto jit_plugin = CreateJitPlugin(/*enable_float_fallback=*/true);
+  LiteRtTransformation* transformations = nullptr;
+  LiteRtParamIndex count = 0;
+  LITERT_ASSERT_OK(jit_plugin.plugin.Api()->register_all_transformations(
+      jit_plugin.plugin.Get(), &transformations, &count));
+  ASSERT_EQ(count, 1);
+  ASSERT_NE(transformations, nullptr);
+
+  for (bool all_supported : {false, true}) {
+    tflite::ModelT model_t;
+    model_t.version = 3;
+    model_t.buffers.push_back(std::make_unique<tflite::BufferT>());
+    auto weights = std::make_unique<tflite::BufferT>();
+    weights->data = {2, 4};
+    model_t.buffers.push_back(std::move(weights));
+    for (auto code : {tflite::BuiltinOperator_DEQUANTIZE,
+                      tflite::BuiltinOperator_FULLY_CONNECTED}) {
+      auto opcode = std::make_unique<tflite::OperatorCodeT>();
+      opcode->builtin_code = code;
+      model_t.operator_codes.push_back(std::move(opcode));
+    }
+    auto graph = std::make_unique<tflite::SubGraphT>();
+    for (int i = 0; i < 5; ++i) {
+      auto tensor = std::make_unique<tflite::TensorT>();
+      tensor->shape = {1, i < 3 ? 2 : 1};
+      tensor->type = tflite::TensorType_FLOAT32;
+      graph->tensors.push_back(std::move(tensor));
+    }
+    auto& quantized = *graph->tensors[1];
+    quantized.type = tflite::TensorType_INT8;
+    quantized.buffer = 1;
+    quantized.quantization =
+        std::make_unique<tflite::QuantizationParametersT>();
+    quantized.quantization->scale = {0.5f};
+    quantized.quantization->zero_point = {0};
+    auto dequantize = std::make_unique<tflite::OperatorT>();
+    dequantize->inputs = {1};
+    dequantize->outputs = {2};
+    graph->operators.push_back(std::move(dequantize));
+    for (int output : {3, 4}) {
+      auto fc = std::make_unique<tflite::OperatorT>();
+      fc->opcode_index = 1;
+      fc->inputs = {0, 2};
+      fc->outputs = {output};
+      tflite::FullyConnectedOptionsT options;
+      if (!all_supported && output == 4)
+        options.fused_activation_function = tflite::ActivationFunctionType_TANH;
+      fc->builtin_options.Set(options);
+      graph->operators.push_back(std::move(fc));
+    }
+    graph->inputs = {0};
+    graph->outputs = {3, 4};
+    model_t.subgraphs.push_back(std::move(graph));
+
+    flatbuffers::FlatBufferBuilder flatbuffer;
+    tflite::FinishModelBuffer(flatbuffer,
+                              tflite::Model::Pack(flatbuffer, &model_t));
+    LITERT_ASSERT_OK_AND_ASSIGN(
+        auto model, ExtendedModel::CreateFromBuffer(BufferRef<uint8_t>(
+                        flatbuffer.GetBufferPointer(), flatbuffer.GetSize())));
+    LITERT_ASSERT_OK_AND_ASSIGN(auto subgraph, model.Subgraph(0));
+    LiteRtBuilderT builder;
+    builder.SetTargetSubgraph(subgraph.Get());
+    EXPECT_EQ(transformations[0].pattern(LrtGetCompilerContext(), &builder,
+                                         subgraph.Ops()[0].Get()),
+              all_supported ? kLiteRtStatusOk : kLiteRtStatusPatternNoMatch);
+    if (all_supported) builder.ApplyChanges(subgraph.Get());
+    const auto ops = subgraph.Ops();
+    ASSERT_EQ(ops.size(), all_supported ? 2 : 3);
+    const auto folded = ops.back().Inputs()[1];
+    EXPECT_EQ(folded.IsConstant(), all_supported);
+    if (all_supported) {
+      EXPECT_EQ(ops.front().Inputs()[1].Get(), folded.Get());
+      LITERT_ASSERT_OK_AND_ASSIGN(auto values, folded.WeightsData<float>());
+      ASSERT_EQ(values.size(), 2);
+      EXPECT_EQ(values[0], 1.0f);
+      EXPECT_EQ(values[1], 2.0f);
+    }
+  }
+}
+
 TEST(ArmVulkanMLCompilerPluginPartitionTest,
      CompilesQuantizedSoftmaxProFpWithoutFloatFallback) {
   tflite::ModelT model_t;

@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Arm Limited and/or its affiliates
+// <open-source-office@arm.com>
+// SPDX-License-Identifier: Apache-2.0
 
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +25,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"  // from @com_google_absl
-#include "absl/synchronization/mutex.h"  // from @com_google_absl
+#include "absl/synchronization/mutex.h"    // from @com_google_absl
 #include "litert/c/internal/litert_runtime_context.h"
 #include "litert/c/internal/litert_scheduling_info.h"
 #include "litert/c/litert_common.h"
@@ -192,9 +196,11 @@ LiteRtStatus Requirements(LiteRtDispatchInvocationContext context, int index,
   if (!context->invocation->Requirements(slot, r, error))
     return kLiteRtStatusErrorRuntimeFailure;
   std::vector<LiteRtTensorBufferType> types;
-  if (r.ahb && context->state->runtime->get_tensor_buffer_ahwb)
+  if (LITERT_HAS_AHWB_SUPPORT && r.ahb &&
+      context->state->runtime->get_tensor_buffer_ahwb)
     types.push_back(kLiteRtTensorBufferTypeAhwb);
-  if (r.dma_buf && context->state->runtime->get_tensor_buffer_dma_buf_buffer)
+  if (LITERT_HAS_DMABUF_SUPPORT && r.dma_buf &&
+      context->state->runtime->get_tensor_buffer_dma_buf_buffer)
     types.push_back(kLiteRtTensorBufferTypeDmaBuf);
   types.push_back(kLiteRtTensorBufferTypeHostMemory);
   return context->state->runtime->create_tensor_buffer_requirements(

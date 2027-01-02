@@ -17,12 +17,22 @@
 
 namespace litert::arm_vulkan_ml {
 
-enum class TensorElement { kInt8, kInt32, kFloat32, kInt16, kInt64 };
+enum class TensorElement {
+  kInt8,
+  kInt32,
+  kFloat32,
+  kInt16,
+  kInt64,
+  kFloat16,
+  kUInt8
+};
 inline size_t TensorElementBytes(TensorElement element) {
   switch (element) {
     case TensorElement::kInt8:
+    case TensorElement::kUInt8:
       return 1;
     case TensorElement::kInt16:
+    case TensorElement::kFloat16:
       return 2;
     case TensorElement::kInt32:
     case TensorElement::kFloat32:
@@ -42,7 +52,9 @@ struct TensorDescriptor {
   // Retain the model type for LiteRT buffer requirements and attachment checks.
   LiteRtElementType logical_element =
       element == TensorElement::kInt8      ? kLiteRtElementTypeInt8
+      : element == TensorElement::kUInt8   ? kLiteRtElementTypeUInt8
       : element == TensorElement::kFloat32 ? kLiteRtElementTypeFloat32
+      : element == TensorElement::kFloat16 ? kLiteRtElementTypeFloat16
       : element == TensorElement::kInt16   ? kLiteRtElementTypeInt16
       : element == TensorElement::kInt64   ? kLiteRtElementTypeInt64
                                            : kLiteRtElementTypeInt32;
