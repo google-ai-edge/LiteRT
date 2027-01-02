@@ -70,7 +70,9 @@ struct MLDriftCacheHeader {
   // v6: weight-cache identifiers incorporate constant/external buffer
   // identities across all subgraph tensors (replacing v5 caches on upgrade
   // rather than appending a second copy of weights).
-  enum : uint64_t { kInvalidHeader = 0, kVersion = 6 };
+  // v7: mapped external weights can allocate weights_sum_i on the first
+  // signature, shifting the IDs of subsequent quantization parameters.
+  enum : uint64_t { kInvalidHeader = 0, kVersion = 7 };
   // The version of the cache file header. If this doesn't match
   // `kVersion` then the cache file needs to be rebuilt.
   uint64_t version;
