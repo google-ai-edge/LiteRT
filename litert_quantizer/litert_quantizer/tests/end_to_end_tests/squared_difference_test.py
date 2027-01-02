@@ -42,6 +42,7 @@ class SquaredDifferenceTest(test_utils.BaseOpTestCase):
       activations_num_bits_and_symmetric=[
           (8, True),
           (8, False),
+          (16, True),
       ],
   )
   def test_static_quantization_accuracy_and_size_within_tolerance(
