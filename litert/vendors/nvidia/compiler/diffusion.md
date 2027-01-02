@@ -409,8 +409,28 @@ plus any target SM architecture flags).
 ```bash
 bazel test \
   //litert/vendors/nvidia:bytecode_test \
+  //litert/vendors/nvidia/compiler:diffusion_conv_weights_test \
   //litert/vendors/nvidia/compiler:diffusion_lowering_test \
+  //litert/vendors/nvidia/compiler:diffusion_tensor_ops_test \
   //litert/vendors/nvidia/dispatch:cuda_buffer_host_cache_test
+```
+
+`diffusion_partition_report_host_test` (a manual target: it compiles the graph
+builder, which needs the CUDA build flags, but links no TensorRT-RTX and runs
+on a CPU host) partitions a graph of each schema v16 op between other ops
+under every policy. With `LITERT_NVIDIA_PARTITION_REPORT_MODELS` set to a
+comma-separated list of `.tflite` files it also prints, for each file, the ops
+the plugin selects, the islands they form and the ops left on the CPU under
+the policy of the environment; `LITERT_NVIDIA_PARTITION_REPORT_EXPECT_FULL=1`
+makes it fail unless every graph is selected whole in one island:
+
+```bash
+bazel build "${GPUFLAGS[@]}" \
+  //litert/vendors/nvidia/compiler:diffusion_partition_report_host_test
+
+LITERT_NVIDIA_TENSORRT_PARTITION_POLICY=diffusion \
+  LITERT_NVIDIA_PARTITION_REPORT_MODELS=<a.tflite>,<b.tflite> \
+  bazel-bin/litert/vendors/nvidia/compiler/diffusion_partition_report_host_test
 ```
 
 ### 2. Plugin Cache-Key and Build-Only Engine Tests (No GPU Required)
@@ -420,9 +440,12 @@ with `libtensorrt_rtx.so.1` on `LD_LIBRARY_PATH`:
 
 ```bash
 bazel build "${GPUFLAGS[@]}" \
+  //litert/vendors/nvidia/compiler:diffusion_ops_build_test \
   //litert/vendors/nvidia/compiler:diffusion_plugin_test \
   //litert/vendors/nvidia/compiler:flux_lowering_build_test
 
+LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  bazel-bin/litert/vendors/nvidia/compiler/diffusion_ops_build_test
 LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
   bazel-bin/litert/vendors/nvidia/compiler/diffusion_plugin_test
 LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
@@ -439,6 +462,11 @@ TF32 tensor-core accumulation; `3e-2` relative for 16-bit products). Pass
 `.output.npy` known-answer cases (`ka_fc_fp16`, `ka_fc_fp8_w_pertensor`,
 `ka_fc_fp8_w_perchannel`, and `ka_fc_fp8_qdq_static` under both default fused
 and `FP8_QDQ=0` rollback; skipped when the flag is empty).
+
+`diffusion_ops_gpu_test` does the same, with the same tolerances, for the
+schema v16 tensor ops and convolutions: each alone in every activation mode,
+the convolutions with `FLOAT16` and with `FLOAT32` kernels, and each behind a
+convolution whose result is an FP16 island value and an NCHW twin.
 
 `capture_fallback_dispatch_test` compiles FP32-activation FC, 3x3 `CONV_2D`,
 and INT8 per-channel FC graphs through the compiler plugin and invokes each
@@ -491,6 +519,7 @@ further candidate switch is timed.
 ```bash
 bazel build "${GPUFLAGS[@]}" \
   //litert/vendors/nvidia/compiler:flux_lowering_gpu_test \
+  //litert/vendors/nvidia/compiler:diffusion_ops_gpu_test \
   //litert/vendors/nvidia/compiler:diffusion_block_bench_gpu_test \
   //litert/vendors/nvidia/dispatch:capture_fallback_dispatch_test \
   //litert/vendors/nvidia/dispatch:process_arena_dispatch_test
@@ -498,6 +527,9 @@ bazel build "${GPUFLAGS[@]}" \
 LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
   bazel-bin/litert/vendors/nvidia/compiler/flux_lowering_gpu_test \
   --known_answer_dir=<dir>
+
+LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
+  bazel-bin/litert/vendors/nvidia/compiler/diffusion_ops_gpu_test
 
 LD_LIBRARY_PATH=<trt_rtx_sdk>/lib \
   bazel-bin/litert/vendors/nvidia/compiler/diffusion_block_bench_gpu_test \

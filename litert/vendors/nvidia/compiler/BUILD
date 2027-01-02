@@ -2557,6 +2557,86 @@ cc_library(
     ],
 )
 
+# Graphs of one tensor op or convolution of the diffusion partition policy
+# (diffusion_tensor_ops.h, diffusion_conv_weights.h) and scalar reference
+# loops, shared between the partition, build-only and GPU numeric tests.
+cc_library(
+    name = "diffusion_ops_test_graphs",
+    testonly = True,
+    hdrs = ["diffusion_ops_test_graphs.h"],
+    tags = ["manual"],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":diffusion_lowering",
+        ":tensorrt_graph_builder",
+        "//litert/c:litert_model_types",
+        "//litert/c:litert_op_code",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_buffer_ref",
+        "//litert/compiler/cc:litert_model",
+        "//litert/core/model",
+        "//litert/vendors/nvidia:windows_compat",
+        "//tflite/schema:schema_fbs",
+    ],
+)
+
+# Builds plans for graphs of one tensor op or convolution of the diffusion
+# partition policy. Build only: it needs the TensorRT-RTX library (run the
+# binary with the library on LD_LIBRARY_PATH) and no GPU.
+cc_test(
+    name = "diffusion_ops_build_test",
+    srcs = ["diffusion_ops_build_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":diffusion_ops_test_graphs",
+        "@com_google_googletest//:gtest_main",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
+# Runs plans built for graphs of one tensor op or convolution of the diffusion
+# partition policy on a GPU and compares each output with its scalar C++
+# reference.
+cc_test(
+    name = "diffusion_ops_gpu_test",
+    srcs = ["diffusion_ops_gpu_test.cc"],
+    tags = [
+        "exclusive",
+        "manual",
+        "requires-gpu",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//litert:windows": [],
+        "//litert:linux_aarch64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":diffusion_ops_test_graphs",
+        ":tensorrt_graph_builder",
+        "//litert/vendors/nvidia:tensorrt_logger",
+        "@com_google_googletest//:gtest_main",
+        "@local_cuda//:cuda_headers",
+        "@local_cuda//:cuda_runtime",
+        "@local_tensorrt_rtx//:tensorrt_rtx_headers",
+        "@local_tensorrt_rtx//:tensorrt_rtx_stub",
+    ],
+)
+
 # Builds plans for single-op graphs of the shapes of a FLUX.2 export under the
 # diffusion partition policy. Build only: it needs the TensorRT-RTX library
 # (run the binary with the library on LD_LIBRARY_PATH) and no GPU.
@@ -3065,6 +3145,7 @@ cc_test(
     }),
     deps = [
         ":compiler_plugin_without_tensorrt_stub",
+        ":diffusion_ops_test_graphs",
         "//litert/c:litert_common",
         "//litert/c:litert_model_types",
         "//litert/c:litert_op_code",

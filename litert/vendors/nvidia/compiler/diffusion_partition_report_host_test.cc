@@ -18,6 +18,11 @@
 // nothing else, and the version of the headers), so it starts where
 // libtensorrt_rtx.so is not.
 //
+// DiffusionOpPartition partitions graphs of each tensor op and convolution of
+// the diffusion policy (diffusion_ops_test_graphs.h) between other ops: the
+// diffusion policy selects the op with its neighbours, and no other policy
+// selects it or anything it did not select without it.
+//
 // PartitionReport.Models partitions the models named in
 // LITERT_NVIDIA_PARTITION_REPORT_MODELS, a comma-separated list of .tflite
 // files, under the partition policy of the environment
@@ -61,6 +66,7 @@
 #include "litert/core/model/model_load.h"
 #include "litert/vendors/c/litert_compiler_plugin.h"
 #include "litert/vendors/c/litert_compiler_plugin_api.h"
+#include "litert/vendors/nvidia/compiler/diffusion_ops_test_graphs.h"
 #include "NvInfer.h"
 #include "NvInferRuntime.h"
 #include "litert/vendors/nvidia/windows_compat.h"
@@ -461,6 +467,420 @@ TEST_F(PartitionCounts, AnOpLeftOnTheCpuSplitsTheIslands) {
   const std::map<std::string, size_t> expected = {
       {std::string(litert::GetOpCodeStringView(kLiteRtOpCodeTflRound)), 1}};
   EXPECT_EQ(selection.unselected, expected);
+}
+
+using ::litert::nvidia::diffusion_ops_test::AddDiffusionOp;
+using ::litert::nvidia::diffusion_ops_test::DiffusionOpKind;
+using ::litert::nvidia::diffusion_ops_test::DiffusionOpKindName;
+using ::litert::nvidia::diffusion_ops_test::InputDims;
+using ::litert::nvidia::diffusion_ops_test::kDiffusionOpKinds;
+using ::litert::nvidia::diffusion_ops_test::TestGraph;
+
+// The op of `kind` between two chains of eight EXP ops, which the default
+// policy and the diffusion policy take: the chain before it reads the input of
+// the graph, the chain after it gives the output. With `replacement` the op
+// has that op code in its place.
+class OpBetweenNeighbours {
+ public:
+  explicit OpBetweenNeighbours(
+      DiffusionOpKind kind,
+      std::optional<LiteRtOpCode> replacement = std::nullopt) {
+    LiteRtTensorT* value = &graph_.Input(InputDims(kind));
+    value = AddExpChain(*value, InputDims(kind));
+    LiteRtTensorT* result = nullptr;
+    op_ = &AddDiffusionOp(graph_, kind, *value, &result, replacement);
+    op_index_ = graph_.subgraph().Ops().size() - 1;
+    value = AddExpChain(*result,
+                        litert::nvidia::diffusion_ops_test::OutputDims(kind));
+    graph_.Output(*value);
+  }
+
+  LiteRtSubgraphT& subgraph() { return graph_.subgraph(); }
+  size_t num_ops() { return graph_.subgraph().Ops().size(); }
+  // The place of the op in the op order.
+  size_t op_index() const { return op_index_; }
+  // Whether the builder takes the op under the environment as it is.
+  bool OpSupported() { return graph_.Supported(*op_); }
+
+ private:
+  LiteRtTensorT* AddExpChain(LiteRtTensorT& input,
+                             const std::vector<int32_t>& dims) {
+    LiteRtTensorT* value = &input;
+    for (int i = 0; i < 8; ++i) {
+      LiteRtTensorT& next = graph_.Value(dims);
+      graph_.Op(kLiteRtOpCodeTflExp, tflite::ExpOptionsT(), {value}, next);
+      value = &next;
+    }
+    return value;
+  }
+
+  TestGraph graph_;
+  LiteRtOpT* op_ = nullptr;
+  size_t op_index_ = 0;
+};
+
+// Whether `selection` holds the op at `index` of the op order.
+bool Selects(const SubgraphSelection& selection, size_t index) {
+  for (const Island& island : selection.islands) {
+    if (island.first_op <= index && index <= island.last_op) return true;
+  }
+  return false;
+}
+
+// The islands of `selection`, as text.
+std::string Islands(const SubgraphSelection& selection) {
+  std::string text;
+  for (const Island& island : selection.islands) {
+    text += "[" + std::to_string(island.first_op) + "," +
+            std::to_string(island.last_op) + "]";
+  }
+  return text;
+}
+
+class DiffusionOpPartition : public PartitionHostTest {
+ protected:
+  // What a partition of `graph` selects under `policy` (null: unset).
+  SubgraphSelection PartitionUnder(const char* policy, LiteRtSubgraphT& graph) {
+    ScopedTestEnv policy_env(kPolicyVariable, policy);
+    return Partition(graph);
+  }
+
+ private:
+  ScopedTestEnv no_policy_{kPolicyVariable, nullptr};
+  ScopedTestEnv no_enabled_ops_{"LITERT_NVIDIA_TENSORRT_ENABLE_OPS", nullptr};
+  ScopedTestEnv no_disabled_ops_{kDisableOpsVariable, nullptr};
+};
+
+// Under the diffusion policy the builder takes each op, and the partition is
+// the whole graph in one island: the op, the DEQUANTIZE of its filter where
+// it has one, and the sixteen ops around them.
+TEST_F(DiffusionOpPartition, DiffusionSelectsTheOpWithItsNeighbours) {
+  for (const DiffusionOpKind kind : kDiffusionOpKinds) {
+    SCOPED_TRACE(DiffusionOpKindName(kind));
+    OpBetweenNeighbours graph(kind);
+    {
+      ScopedTestEnv policy_env(kPolicyVariable, "diffusion");
+      EXPECT_TRUE(graph.OpSupported());
+    }
+    const SubgraphSelection selection =
+        PartitionUnder("diffusion", graph.subgraph());
+    EXPECT_EQ(selection.total_ops, graph.num_ops());
+    EXPECT_EQ(selection.selected_ops, graph.num_ops());
+    EXPECT_EQ(selection.islands.size(), 1u) << Islands(selection);
+    EXPECT_TRUE(selection.unselected.empty());
+  }
+}
+
+// Under the policies validated on language models the builder declines each
+// op, and the partition is the one of the same graph with an op no policy
+// takes in its place. Where the policy takes the EXP ops around it, the chain
+// before the op is still an island.
+TEST_F(DiffusionOpPartition, OtherPoliciesSelectWhatTheyDidWithoutTheOp) {
+  for (const DiffusionOpKind kind : kDiffusionOpKinds) {
+    OpBetweenNeighbours graph(kind);
+    OpBetweenNeighbours without(kind, kLiteRtOpCodeTflNeg);
+    for (const char* policy :
+         {static_cast<const char*>(nullptr), "qwen3_5", "gemma4", "safe"}) {
+      SCOPED_TRACE(std::string(DiffusionOpKindName(kind)) + " under " +
+                   (policy != nullptr ? policy : "the default policy"));
+      {
+        ScopedTestEnv policy_env(kPolicyVariable, policy);
+        EXPECT_FALSE(graph.OpSupported());
+        EXPECT_FALSE(without.OpSupported());
+      }
+      const SubgraphSelection selection =
+          PartitionUnder(policy, graph.subgraph());
+      const SubgraphSelection expected =
+          PartitionUnder(policy, without.subgraph());
+      EXPECT_FALSE(Selects(selection, graph.op_index()));
+      EXPECT_EQ(selection.selected_ops, expected.selected_ops);
+      EXPECT_EQ(Islands(selection), Islands(expected));
+      const bool takes_exp =
+          policy == nullptr || std::strcmp(policy, "qwen3_5") == 0;
+      if (takes_exp) {
+        ASSERT_FALSE(selection.islands.empty());
+        EXPECT_EQ(selection.islands[0].first_op, 0u);
+        EXPECT_EQ(selection.islands[0].last_op, 7u);
+      } else {
+        EXPECT_EQ(selection.selected_ops, 0u);
+      }
+    }
+  }
+}
+
+// The policy that takes every op the builder supports leaves each op out, the
+// CONV_2D with an INT8 filter among them: its engine would not build.
+TEST_F(DiffusionOpPartition, AllLeavesTheOpOut) {
+  for (const DiffusionOpKind kind : kDiffusionOpKinds) {
+    SCOPED_TRACE(DiffusionOpKindName(kind));
+    OpBetweenNeighbours graph(kind);
+    OpBetweenNeighbours without(kind, kLiteRtOpCodeTflNeg);
+    {
+      ScopedTestEnv policy_env(kPolicyVariable, "all");
+      EXPECT_FALSE(graph.OpSupported());
+    }
+    const SubgraphSelection selection = PartitionUnder("all", graph.subgraph());
+    const SubgraphSelection expected =
+        PartitionUnder("all", without.subgraph());
+    EXPECT_FALSE(Selects(selection, graph.op_index()));
+    EXPECT_EQ(selection.selected_ops, expected.selected_ops);
+    EXPECT_EQ(Islands(selection), Islands(expected));
+    ASSERT_FALSE(selection.islands.empty());
+    EXPECT_EQ(selection.islands[0].first_op, 0u);
+    EXPECT_EQ(selection.islands[0].last_op, 7u);
+  }
+}
+
+// `count` elements of 0.5, which every float type holds.
+std::vector<float> Halves(size_t count) {
+  return std::vector<float>(count, 0.5f);
+}
+
+// CONV_2D of an input [1, 1, 16, 2] by `filter`, [4, 1, 3, 2], and `bias`
+// when it is not null, as the only op of `graph`.
+LiteRtOpT& AddConv2d(TestGraph& graph, LiteRtTensorT& filter,
+                     LiteRtTensorT* bias) {
+  LiteRtTensorT& input = graph.Input({1, 1, 16, 2});
+  LiteRtTensorT& out = graph.Value({1, 1, 14, 4});
+  tflite::Conv2DOptionsT options;
+  options.padding = tflite::Padding_VALID;
+  options.stride_h = 1;
+  options.stride_w = 1;
+  options.dilation_h_factor = 1;
+  options.dilation_w_factor = 1;
+  std::vector<LiteRtTensorT*> inputs = {&input, &filter};
+  if (bias != nullptr) inputs.push_back(bias);
+  LiteRtOpT& op =
+      graph.Op(kLiteRtOpCodeTflConv2d, std::move(options), inputs, out);
+  graph.Output(out);
+  return op;
+}
+
+// A FLOAT16 constant of `dims` behind a DEQUANTIZE, in `graph`.
+LiteRtTensorT& AddDequantizedFilter(TestGraph& graph,
+                                    const std::vector<int32_t>& dims) {
+  size_t count = 1;
+  for (const int32_t dim : dims) count *= static_cast<size_t>(dim);
+  LiteRtTensorT& constant = graph.Float16Constant(dims, Halves(count));
+  LiteRtTensorT& filter = graph.Value(dims);
+  graph.Op(kLiteRtOpCodeTflDequantize, tflite::DequantizeOptionsT(),
+           {&constant}, filter);
+  return filter;
+}
+
+// TRANSPOSE_CONV of an input [1, 1, 8, 2] by a filter [4, 1, 3, 2] with
+// stride (1, 2), which gives [1, 1, 17, 4], with `output_shape` and `bias`.
+LiteRtOpT& AddTransposeConv(TestGraph& graph, LiteRtTensorT& output_shape,
+                            LiteRtTensorT& bias) {
+  LiteRtTensorT& input = graph.Input({1, 1, 8, 2});
+  LiteRtTensorT& filter = AddDequantizedFilter(graph, {4, 1, 3, 2});
+  LiteRtTensorT& out = graph.Value({1, 1, 17, 4});
+  tflite::TransposeConvOptionsT options;
+  options.padding = tflite::Padding_VALID;
+  options.stride_h = 1;
+  options.stride_w = 2;
+  LiteRtOpT& op = graph.Op(kLiteRtOpCodeTflTransposeConv, std::move(options),
+                           {&output_shape, &filter, &input, &bias}, out);
+  graph.Output(out);
+  return op;
+}
+
+// DEPTHWISE_CONV_2D of an input [1, 1, 16, 1] by a filter [1, 1, 3, 4], which
+// gives [1, 1, 14, 4], with `bias`.
+LiteRtOpT& AddDepthwiseConv(TestGraph& graph, LiteRtTensorT& bias) {
+  LiteRtTensorT& input = graph.Input({1, 1, 16, 1});
+  LiteRtTensorT& filter = AddDequantizedFilter(graph, {1, 1, 3, 4});
+  LiteRtTensorT& out = graph.Value({1, 1, 14, 4});
+  tflite::DepthwiseConv2DOptionsT options;
+  options.padding = tflite::Padding_VALID;
+  options.stride_h = 1;
+  options.stride_w = 1;
+  options.depth_multiplier = 4;
+  options.dilation_h_factor = 1;
+  options.dilation_w_factor = 1;
+  LiteRtOpT& op = graph.Op(kLiteRtOpCodeTflDepthwiseConv2d, std::move(options),
+                           {&input, &filter, &bias}, out);
+  graph.Output(out);
+  return op;
+}
+
+// The builder declines an op whose constants it could not give to a layer
+// when it builds the engine, so that the op stays on the CPU instead of
+// failing the build of its island.
+class UnreadableConstants : public PartitionHostTest {
+ protected:
+  // Whether the builder takes `op` of `graph` under `policy` (null: unset).
+  static bool SupportedUnder(const char* policy, TestGraph& graph,
+                             LiteRtOpT& op) {
+    ScopedTestEnv policy_env(kPolicyVariable, policy);
+    return graph.Supported(op);
+  }
+
+ private:
+  ScopedTestEnv no_policy_{kPolicyVariable, nullptr};
+  ScopedTestEnv no_enabled_ops_{"LITERT_NVIDIA_TENSORRT_ENABLE_OPS", nullptr};
+  ScopedTestEnv no_disabled_ops_{kDisableOpsVariable, nullptr};
+};
+
+// Under every policy the float filter of a CONV_2D stores every element of
+// its shape.
+TEST_F(UnreadableConstants, AFloatFilterStoresItsElements) {
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "diffusion", "all"}) {
+    SCOPED_TRACE(policy != nullptr ? policy : "the default policy");
+    for (const bool float16 : {false, true}) {
+      for (const size_t stored : {size_t{24}, size_t{23}, size_t{6}}) {
+        TestGraph graph;
+        LiteRtTensorT& filter =
+            float16 ? graph.Float16Constant({4, 1, 3, 2}, Halves(stored))
+                    : graph.Float32Constant({4, 1, 3, 2}, Halves(stored));
+        LiteRtTensorT& bias = graph.Float32Constant({4}, Halves(4));
+        LiteRtOpT& op = AddConv2d(graph, filter, &bias);
+        EXPECT_EQ(SupportedUnder(policy, graph, op), stored == 24)
+            << (float16 ? "FLOAT16" : "FLOAT32") << " filter of " << stored
+            << " elements";
+      }
+    }
+  }
+}
+
+// Under every policy the bias of a CONV_2D is a float constant of one element
+// per output channel. The INT32 bias of a quantized convolution is not one,
+// under a float filter and under the INT8 filter of the diffusion policy.
+TEST_F(UnreadableConstants, ABiasIsAFloatOfEachOutputChannel) {
+  for (const char* policy :
+       {static_cast<const char*>(nullptr), "diffusion", "all"}) {
+    SCOPED_TRACE(policy != nullptr ? policy : "the default policy");
+    {
+      TestGraph graph;
+      LiteRtTensorT& filter = graph.Float32Constant({4, 1, 3, 2}, Halves(24));
+      LiteRtOpT& op = AddConv2d(graph, filter, /*bias=*/nullptr);
+      EXPECT_TRUE(SupportedUnder(policy, graph, op)) << "no bias";
+    }
+    {
+      TestGraph graph;
+      LiteRtTensorT& filter = graph.Float32Constant({4, 1, 3, 2}, Halves(24));
+      LiteRtTensorT& bias = graph.Float32Constant({4}, Halves(4));
+      LiteRtOpT& op = AddConv2d(graph, filter, &bias);
+      EXPECT_TRUE(SupportedUnder(policy, graph, op)) << "a FLOAT32 bias";
+    }
+    {
+      TestGraph graph;
+      LiteRtTensorT& filter = graph.Float32Constant({4, 1, 3, 2}, Halves(24));
+      LiteRtTensorT& bias = graph.Int32Constant({4}, {1, 2, 3, 4});
+      LiteRtOpT& op = AddConv2d(graph, filter, &bias);
+      EXPECT_FALSE(SupportedUnder(policy, graph, op)) << "an INT32 bias";
+    }
+    for (const size_t stored : {size_t{3}, size_t{5}}) {
+      TestGraph graph;
+      LiteRtTensorT& filter = graph.Float32Constant({4, 1, 3, 2}, Halves(24));
+      LiteRtTensorT& bias = graph.Float32Constant({4}, Halves(stored));
+      LiteRtOpT& op = AddConv2d(graph, filter, &bias);
+      EXPECT_FALSE(SupportedUnder(policy, graph, op))
+          << "a bias of " << stored << " elements";
+    }
+  }
+  for (const bool int32_bias : {false, true}) {
+    TestGraph graph;
+    LiteRtTensorT& filter =
+        graph.Int8PerChannelConstant({4, 1, 3, 2}, std::vector<int8_t>(24, 3),
+                                     {0.5f, 0.25f, 0.0f, 2.0f}, {0, 0, 0, 0});
+    LiteRtTensorT& bias = int32_bias ? graph.Int32Constant({4}, {1, 2, 3, 4})
+                                     : graph.Float32Constant({4}, Halves(4));
+    LiteRtOpT& op = AddConv2d(graph, filter, &bias);
+    EXPECT_EQ(SupportedUnder("diffusion", graph, op), !int32_bias);
+  }
+  // The diffusion policy gives a FLOAT16 bias the type of the kernel.
+  {
+    TestGraph graph;
+    LiteRtTensorT& filter = graph.Float32Constant({4, 1, 3, 2}, Halves(24));
+    LiteRtTensorT& bias = graph.Float16Constant({4}, Halves(4));
+    LiteRtOpT& op = AddConv2d(graph, filter, &bias);
+    EXPECT_TRUE(SupportedUnder("diffusion", graph, op));
+  }
+}
+
+// The bias of a TRANSPOSE_CONV and of a DEPTHWISE_CONV_2D of the diffusion
+// policy is a FLOAT32 constant of one dimension that stores its elements.
+TEST_F(UnreadableConstants, TheBiasOfTheOtherConvolutionsHasOneDimension) {
+  struct Bias {
+    const char* name;
+    std::vector<int32_t> dims;
+    size_t stored;
+    bool taken;
+  };
+  const std::vector<Bias> biases = {
+      {"[4]", {4}, 4, true},
+      {"[1, 4]", {1, 4}, 4, false},
+      {"[4] of three elements", {4}, 3, false},
+      {"[3]", {3}, 3, false},
+  };
+  for (const Bias& bias : biases) {
+    SCOPED_TRACE(bias.name);
+    {
+      TestGraph graph;
+      LiteRtTensorT& output_shape = graph.Int32Constant({4}, {1, 1, 17, 4});
+      LiteRtTensorT& constant =
+          graph.Float32Constant(bias.dims, Halves(bias.stored));
+      LiteRtOpT& op = AddTransposeConv(graph, output_shape, constant);
+      EXPECT_EQ(SupportedUnder("diffusion", graph, op), bias.taken)
+          << "TRANSPOSE_CONV";
+    }
+    {
+      TestGraph graph;
+      LiteRtTensorT& constant =
+          graph.Float32Constant(bias.dims, Halves(bias.stored));
+      LiteRtOpT& op = AddDepthwiseConv(graph, constant);
+      EXPECT_EQ(SupportedUnder("diffusion", graph, op), bias.taken)
+          << "DEPTHWISE_CONV_2D";
+    }
+  }
+}
+
+// The begin, end and strides of a STRIDED_SLICE, the axes of a REVERSE_V2 and
+// the output shape of a TRANSPOSE_CONV are constants of one dimension.
+TEST_F(UnreadableConstants, IndicesHaveOneDimension) {
+  for (const bool one_dimension : {true, false}) {
+    SCOPED_TRACE(one_dimension ? "one dimension" : "two dimensions");
+    const std::vector<int32_t> four =
+        one_dimension ? std::vector<int32_t>{4} : std::vector<int32_t>{1, 4};
+    {
+      TestGraph graph;
+      LiteRtTensorT& input = graph.Input({1, 1, 16, 2});
+      LiteRtTensorT& begin = graph.Int32Constant(four, {0, 0, 0, 0});
+      LiteRtTensorT& end = graph.Int32Constant(four, {1, 1, 16, 2});
+      LiteRtTensorT& strides = graph.Int32Constant(four, {1, 1, 4, 1});
+      LiteRtTensorT& out = graph.Value({1, 1, 4, 2});
+      LiteRtOpT& op =
+          graph.Op(kLiteRtOpCodeTflStridedSlice, tflite::StridedSliceOptionsT(),
+                   {&input, &begin, &end, &strides}, out);
+      graph.Output(out);
+      EXPECT_EQ(SupportedUnder("diffusion", graph, op), one_dimension)
+          << "STRIDED_SLICE";
+    }
+    {
+      TestGraph graph;
+      LiteRtTensorT& input = graph.Input({1, 1, 16, 2});
+      LiteRtTensorT& axes = graph.Int32Constant(
+          one_dimension ? std::vector<int32_t>{1} : std::vector<int32_t>{1, 1},
+          {2});
+      LiteRtTensorT& out = graph.Value({1, 1, 16, 2});
+      LiteRtOpT& op =
+          graph.Op(kLiteRtOpCodeTflReverseV2, tflite::ReverseV2OptionsT(),
+                   {&input, &axes}, out);
+      graph.Output(out);
+      EXPECT_EQ(SupportedUnder("diffusion", graph, op), one_dimension)
+          << "REVERSE_V2";
+    }
+    {
+      TestGraph graph;
+      LiteRtTensorT& output_shape = graph.Int32Constant(four, {1, 1, 17, 4});
+      LiteRtTensorT& bias = graph.Float32Constant({4}, Halves(4));
+      LiteRtOpT& op = AddTransposeConv(graph, output_shape, bias);
+      EXPECT_EQ(SupportedUnder("diffusion", graph, op), one_dimension)
+          << "TRANSPOSE_CONV";
+    }
+  }
 }
 
 using PartitionReport = PartitionHostTest;
