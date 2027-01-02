@@ -65,6 +65,20 @@ TEST_F(TransposeOpTest, RejectsNonConstantPerm) {
   EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
 }
 
+TEST_F(TransposeOpTest, RejectsConstantInput) {
+  StubContextBuilder context_builder;
+  const int input =
+      context_builder.AddConstTensor(kTfLiteFloat32, kDefaultInputDims);
+  const int perm = context_builder.AddConstTensor(kTfLiteInt32, {4});
+  const int out = context_builder.AddTensor(kTfLiteFloat32, {1, 4, 2, 3});
+  context_builder.SetOp(kTfLiteBuiltinTranspose, 1, nullptr, {input, perm},
+                        {out});
+
+  TfLiteContext* context = context_builder.Build();
+  ASSERT_THAT(context, NotNull());
+  EXPECT_THAT(GetSupportedNodes(context, kDefaultOptions), IsEmpty());
+}
+
 TEST_F(TransposeOpTest, RejectsWrongVersion) {
   StubContextBuilder context_builder;
   const int input =
