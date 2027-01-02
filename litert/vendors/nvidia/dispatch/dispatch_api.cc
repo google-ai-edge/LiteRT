@@ -117,6 +117,7 @@
 #include "litert/vendors/nvidia/dispatch/moe_stream_cache.h"
 #include "litert/vendors/nvidia/dispatch/moe_stream_options.h"
 #include "litert/vendors/nvidia/dispatch/moe_stream_session.h"
+#include "litert/vendors/nvidia/dispatch/pending_arena.h"
 #include "litert/vendors/nvidia/dispatch/pending_copies.h"
 #include "litert/vendors/nvidia/dispatch/pending_copies_cuda.h"
 #include "litert/vendors/nvidia/dispatch/pending_runs.h"
@@ -4170,6 +4171,14 @@ class LutCacheProcessBudgetRegistry {
   litert::nvidia::moe_stream_budget::ProcessBudget budget_;
 };
 
+// Process-wide ledger of unallocated activation arenas across all device
+// contexts and the shared process arena, queried before MoE load and first-run
+// promotion.
+litert::nvidia::PendingArenaLedger& PendingArenaProcessLedger() {
+  static auto* ledger = new litert::nvidia::PendingArenaLedger();
+  return *ledger;
+}
+
 struct LiteRtDispatchMetricsT {
   std::vector<LiteRtMetric> entries;
 };
@@ -4204,6 +4213,7 @@ class LiteRtDispatchDeviceContextT {
   ~LiteRtDispatchDeviceContextT() {
     StopMoeStreamSession();
     LutCacheProcessBudgetRegistry::Get().Unregister(this);
+    PendingArenaProcessLedger().Erase(this);
     {
       std::lock_guard<std::mutex> lock(lut_cache_mutex_);
       lut_classes_.clear();
@@ -4755,11 +4765,19 @@ class LiteRtDispatchDeviceContextT {
         LITERT_RETURN_IF_ERROR(
             CudaOk(cudaFree(arena_ptr_), "cudaFree shared arena"));
         arena_ptr_ = nullptr;
-        arena_size_ = 0;
+        {
+          std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+          arena_size_ = 0;
+          UpdatePendingArenaLedgerLocked();
+        }
       }
       LITERT_RETURN_IF_ERROR(
           CudaOk(cudaMalloc(&arena_ptr_, bytes), "cudaMalloc shared arena"));
-      arena_size_ = bytes;
+      {
+        std::lock_guard<std::mutex> lock(lut_cache_mutex_);
+        arena_size_ = bytes;
+        UpdatePendingArenaLedgerLocked();
+      }
       ++arena_version_;
     }
     return std::make_pair(arena_ptr_, arena_version_);
@@ -4787,11 +4805,29 @@ class LiteRtDispatchDeviceContextT {
         device_memory_bytes > 0 ? static_cast<uint64_t>(device_memory_bytes)
                                 : 0u,
         is_small_engine, uses_process_arena};
+    UpdatePendingArenaLedgerLocked();
   }
 
   void UnregisterInvocationArenaInfo(const void* ctx) {
     std::lock_guard<std::mutex> lock(lut_cache_mutex_);
     invocation_arena_infos_.erase(ctx);
+    UpdatePendingArenaLedgerLocked();
+  }
+
+  // Updates the process-wide pending-arena ledger for this device context.
+  // Requires `lut_cache_mutex_`.
+  void UpdatePendingArenaLedgerLocked() {
+    uint64_t private_want = 0;
+    uint64_t shared_want = 0;
+    for (const auto& [ctx, info] : invocation_arena_infos_) {
+      if (info.uses_process_arena) {
+        shared_want = std::max(shared_want, info.arena_bytes);
+      } else {
+        private_want = std::max(private_want, info.arena_bytes);
+      }
+    }
+    PendingArenaProcessLedger().UpdateOwner(
+        this, private_want, static_cast<uint64_t>(arena_size_), shared_want);
   }
 
   void UpdateLutMoeWholeGraphCapture(bool capture) {
@@ -5841,11 +5877,13 @@ class ProcessActivationArena {
             CudaOk(cudaFree(ptr_), "cudaFree process arena"));
         ptr_ = nullptr;
         size_ = 0;
+        PendingArenaProcessLedger().SetSharedHave(0);
       }
       LITERT_RETURN_IF_ERROR(
           CudaOk(cudaMalloc(&ptr_, bytes), "cudaMalloc process arena"));
       size_ = bytes;
       ++version_;
+      PendingArenaProcessLedger().SetSharedHave(static_cast<uint64_t>(size_));
       LITERT_LOG(LITERT_INFO,
                  "NVIDIA dispatch: one activation arena of %zu bytes for the "
                  "prefills of every engine",
@@ -7986,6 +8024,8 @@ class LiteRtDispatchInvocationContextT {
     }
     profile_metrics.cpu_output_setup_ms = output_setup_timer.ElapsedMs();
 
+    litert::nvidia::SetMoeForeignPendingDeviceBytes(
+        PendingArenaProcessLedger().PendingExcluding(device_context_));
     LITERT_RETURN_IF_ERROR(BindSharedActivationArena());
     if (memory_profile) {
       memory_profiler_.Log("invoke_outputs_and_arena_ready",
@@ -8024,6 +8064,8 @@ class LiteRtDispatchInvocationContextT {
       LITERT_ASSIGN_OR_RETURN(
           auto arena, ProcessActivationArena::Get().Acquire(
                           static_cast<size_t>(device_memory_bytes_), stream_));
+      litert::nvidia::SetMoeForeignPendingDeviceBytes(
+          PendingArenaProcessLedger().PendingExcluding(device_context_));
       if (std::get<0>(arena) != bound_arena_ptr_ ||
           std::get<1>(arena) != bound_arena_version_) {
         execution_context_->setDeviceMemoryV2(
@@ -8898,6 +8940,8 @@ class LiteRtDispatchInvocationContextT {
                             ? cudaStreamCaptureModeRelaxed
                             : cudaStreamCaptureModeThreadLocal;
     }
+    litert::nvidia::SetMoeForeignPendingDeviceBytes(
+        PendingArenaProcessLedger().PendingExcluding(device_context_));
     if (graph_mode != litert::nvidia::StepGraphMode::kNone) {
       // TensorRT-RTX owns whole-graph CUDA-graph capture/replay through the
       // runtime config; this collapses per-kernel launch overhead, which
