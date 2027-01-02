@@ -252,6 +252,13 @@ void EnsureMlDriftWeightCacheModelToken(
     MlDriftDeviceState* state);
 
 #if !defined(__APPLE__)
+// Test helpers exposing the OpenCL program cache file reader/writer without
+// requiring an OpenCL device.
+absl::StatusOr<std::vector<uint8_t>> ReadProgramCacheFileForTesting(
+    const std::string& path);
+absl::Status WriteProgramCacheFileForTesting(const std::string& path,
+                                             absl::Span<const uint8_t> data);
+
 // Test helper that uploads `[1, 1, rows, channels]` row-major `logits` into an
 // OpenCL tensor (`kTexture2D` when `texture2d` is true, else `kBuffer`) with
 // the requested CC4 layout and FP16 precision, then runs GPU argmax on `state`.
