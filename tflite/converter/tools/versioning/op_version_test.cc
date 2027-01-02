@@ -580,6 +580,10 @@ TEST(OpVersionTest, VersioningMirrorPadTest) {
   SimpleVersioningTestExtended(BuiltinOperator_MIRROR_PAD);
 }
 
+TEST(OpVersionTest, VersioningDepthToSpaceTest) {
+  SimpleVersioningTestExtended(BuiltinOperator_DEPTH_TO_SPACE);
+}
+
 TEST(OpVersionTest, VersioningReduceProdTest) {
   OpSignature fake_op_sig;
   fake_op_sig.op = BuiltinOperator_REDUCE_PROD;

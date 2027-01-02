@@ -94,6 +94,15 @@ TEST(DepthToSpaceOpModel, int8) {
   EXPECT_THAT(m.GetOutputShape(), ElementsAre(1, 4, 2, 1));
 }
 
+TEST(DepthToSpaceOpModel, Int16) {
+  DepthToSpaceOpModel m({TensorType_INT16, {1, 1, 2, 4}}, 2);
+  m.SetInput<int16_t>({-32768, -1, 2, 300, 32767, 6, -7, 8});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput<int16_t>(),
+              ElementsAreArray({-32768, -1, 32767, 6, 2, 300, -7, 8}));
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(1, 2, 4, 1));
+}
+
 TEST(DepthToSpaceOpModel, Int32) {
   DepthToSpaceOpModel m({TensorType_INT32, {1, 2, 2, 4}}, 2);
   m.SetInput<int32_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
