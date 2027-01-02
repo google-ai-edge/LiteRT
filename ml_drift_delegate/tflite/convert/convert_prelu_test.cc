@@ -65,6 +65,38 @@ TEST(ConvertPreluTest, LinearAlpha) {
   EXPECT_EQ(linear_alpha->shape.v, 4);
 }
 
+TEST(ConvertPreluTest, PerChannelAlphaAnyRank) {
+  for (const std::vector<int>& alpha_dims :
+       {std::vector<int>{1, 4}, std::vector<int>{1, 1, 4},
+        std::vector<int>{1, 1, 1, 4}}) {
+    auto delegate = std::unique_ptr<TfLiteDelegate, void (*)(TfLiteDelegate*)>(
+        CreateStubDelegate(), DeleteStubDelegate);
+    SingleOpInterpreterBuilder model(kTfLiteBuiltinPrelu);
+    model.AddInput(kTfLiteFloat32, {1, 2, 3, 4});
+    std::vector<float> alpha_data = {0.1f, 0.2f, 0.3f, 0.4f};
+    std::vector<uint8_t> alpha_bytes(alpha_data.size() * sizeof(float));
+    std::memcpy(alpha_bytes.data(), alpha_data.data(), alpha_bytes.size());
+    model.AddConstInput(kTfLiteFloat32, alpha_dims, alpha_bytes);
+    model.AddOutput(kTfLiteFloat32, {1, 2, 3, 4});
+
+    auto interpreter = model.Build();
+    ASSERT_TRUE(interpreter);
+    ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate.get()), kTfLiteOk);
+
+    const ::ml_drift::ir::IrModel* ir_model = GetIrModel(delegate.get());
+    ASSERT_TRUE(ir_model);
+    ASSERT_EQ(ir_model->ops().size(), 1);
+    const auto* attr =
+        std::any_cast<::ml_drift::PReLUAttributes>(&ir_model->op(0)->attr);
+    ASSERT_TRUE(attr);
+    const auto* linear_alpha = std::get_if<
+        ::ml_drift::Tensor<::ml_drift::Linear, ::ml_drift::DataType::kFloat32>>(
+        &attr->alpha);
+    ASSERT_TRUE(linear_alpha);
+    EXPECT_EQ(linear_alpha->shape.v, 4);
+  }
+}
+
 TEST(ConvertPreluTest, HwcAlpha) {
   auto delegate = std::unique_ptr<TfLiteDelegate, void (*)(TfLiteDelegate*)>(
       CreateStubDelegate(), DeleteStubDelegate);
