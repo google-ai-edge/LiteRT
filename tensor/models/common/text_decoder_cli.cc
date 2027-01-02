@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/status/status.h"  // from @com_google_absl
 #include "absl/status/statusor.h"  // from @com_google_absl
 #include "absl/strings/match.h"  // from @com_google_absl
+#include "absl/strings/numbers.h"  // from @com_google_absl
 #include "absl/strings/str_cat.h"  // from @com_google_absl
 #include "absl/strings/str_join.h"  // from @com_google_absl
 #include "absl/strings/string_view.h"  // from @com_google_absl
@@ -57,6 +58,12 @@ ABSL_FLAG(std::string, synthetic, "",
 ABSL_FLAG(std::string, prompt, "What is the capital of France?",
           "User message; wrapped in the chat template unless --raw.");
 ABSL_FLAG(bool, raw, false, "Feed --prompt as-is, without the chat template.");
+ABSL_FLAG(std::vector<std::string>, token_ids, {},
+          "Comma-separated prompt token IDs, used instead of --prompt and "
+          "without the chat template. Loads no tokenizer, so it also works in "
+          "builds without one; the output is token IDs only. --benchmark "
+          "repeats or truncates the IDs to --prefill_tokens unless "
+          "--benchmark_natural_prompt is set. An empty value means unset.");
 ABSL_FLAG(std::string, backend, "xnnpack",
           "Execution backend (model-specific set, e.g. xnnpack, ynnpack, "
           "ml_drift).");
@@ -150,6 +157,14 @@ absl::StatusOr<TextDecoderCliFlags> ReadTextDecoderCliFlags() {
   f.synthetic = absl::GetFlag(FLAGS_synthetic);
   f.prompt = absl::GetFlag(FLAGS_prompt);
   f.raw = absl::GetFlag(FLAGS_raw);
+  for (const std::string& piece : absl::GetFlag(FLAGS_token_ids)) {
+    int token = 0;
+    if (!absl::SimpleAtoi(piece, &token) || token < 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "--token_ids: '", piece, "' is not a non-negative integer"));
+    }
+    f.token_ids.push_back(token);
+  }
   f.backend = absl::GetFlag(FLAGS_backend);
   f.num_threads = absl::GetFlag(FLAGS_num_threads);
   f.weight_cache_path = absl::GetFlag(FLAGS_weight_cache_path);
@@ -380,10 +395,18 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
   auto prompt_text = [&] {
     return flags.raw ? flags.prompt : runtime.format_user_turn(flags.prompt);
   };
+  const bool use_token_ids = !flags.token_ids.empty();
+  for (int token : flags.token_ids) {
+    if (token >= runtime.vocab_size) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("--token_ids: ", token, " is outside the vocabulary of ",
+                       runtime.vocab_size, " tokens"));
+    }
+  }
 
   if (flags.benchmark) {
-    std::vector<int> prompt_tokens;
-    if (flags.synthetic.empty()) {
+    std::vector<int> prompt_tokens = flags.token_ids;
+    if (!use_token_ids && flags.synthetic.empty()) {
       LRT_TENSOR_ASSIGN_OR_RETURN(prompt_tokens,
                                   runtime.tokenize(prompt_text()));
     }
@@ -431,6 +454,10 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
                 << R"(,"input":[)" << absl::StrJoin(pair_prompt, ",")
                 << R"(],"output":[)"
                 << absl::StrJoin(metrics.generated_tokens, ",") << "]}\n";
+    } else if (use_token_ids) {
+      std::cout << "Generated (" << metrics.generated_tokens.size()
+                << " tokens): " << absl::StrJoin(metrics.generated_tokens, " ")
+                << "\n";
     } else if (!metrics.generated_tokens.empty()) {
       LRT_TENSOR_ASSIGN_OR_RETURN(const std::string generated,
                                   runtime.detokenize(metrics.generated_tokens));
@@ -454,8 +481,11 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
     return absl::OkStatus();
   }
 
-  const std::string text = prompt_text();
-  LRT_TENSOR_ASSIGN_OR_RETURN(std::vector<int> prompt, runtime.tokenize(text));
+  const std::string text = use_token_ids ? "(--token_ids)" : prompt_text();
+  std::vector<int> prompt = flags.token_ids;
+  if (!use_token_ids) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(prompt, runtime.tokenize(text));
+  }
   if (flags.prefill_tokens > 0) {
     if (prompt.empty()) prompt.push_back(1);
     std::vector<int> padded(flags.prefill_tokens);
@@ -537,17 +567,19 @@ absl::Status RunTextDecoderCliErased(const TextDecoderCliFlags& flags,
     }
     ++step;
   }
-  LRT_TENSOR_ASSIGN_OR_RETURN(const std::string answer,
-                              runtime.detokenize(generated));
+  std::string answer;
+  if (!use_token_ids) {
+    LRT_TENSOR_ASSIGN_OR_RETURN(answer, runtime.detokenize(generated));
+  }
 
   const double prefill_s = absl::ToDoubleSeconds(prefill_time);
   const double prefill_tps = prefill_s > 0.0 ? prompt.size() / prefill_s : 0.0;
   std::cout << "Generated (" << generated.size()
-            << " tokens): " << absl::StrJoin(generated, " ") << "\n"
-            << "---\n"
-            << answer << "\n"
-            << "---\n"
-            << "Prefill: " << prompt.size() << " tokens in " << prefill_time
+            << " tokens): " << absl::StrJoin(generated, " ") << "\n";
+  if (!use_token_ids) {
+    std::cout << "---\n" << answer << "\n---\n";
+  }
+  std::cout << "Prefill: " << prompt.size() << " tokens in " << prefill_time
             << " (" << prefill_tps << " tok/s, "
             << absl::ToDoubleMilliseconds(prefill_time) / prompt.size()
             << " ms/token" << (warmup ? ", warm" : ", includes first compile")
