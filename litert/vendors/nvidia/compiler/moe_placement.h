@@ -48,6 +48,13 @@ inline constexpr uint64_t MoePlacementSatAdd(uint64_t a, uint64_t b) {
              : a + b;
 }
 
+// Saturating subtraction of device memory that other models' engines have
+// registered but not yet allocated (`pending_bytes`) from `free_bytes`.
+inline constexpr uint64_t MoeFreeAfterPending(uint64_t free_bytes,
+                                              uint64_t pending_bytes) {
+  return free_bytes > pending_bytes ? free_bytes - pending_bytes : 0;
+}
+
 // Converts a MiB reserve value to bytes: negative values clamp to 0 and huge
 // values saturate to UINT64_MAX instead of wrapping on shift.
 inline constexpr uint64_t MoePlacementMbToBytes(int64_t megabytes) {

@@ -2943,5 +2943,100 @@ TEST(MoeReserveShortfallTest, IsWhatTheFreeMemoryLacksOfTheReserve) {
   EXPECT_EQ(MoeReserveShortfallBytes(0, kMaxU64), kMaxU64);
 }
 
+TEST(MoePlacementTest, ForeignPendingSaturatesWithoutUnderflow) {
+  EXPECT_EQ(MoeFreeAfterPending(0, 0), 0u);
+  EXPECT_EQ(MoeFreeAfterPending(1024 * kMiB, 0), 1024 * kMiB);
+  EXPECT_EQ(MoeFreeAfterPending(1024 * kMiB, 300 * kMiB), 724 * kMiB);
+  EXPECT_EQ(MoeFreeAfterPending(1024 * kMiB, 1024 * kMiB), 0u);
+  EXPECT_EQ(MoeFreeAfterPending(1024 * kMiB, 1024 * kMiB + 1), 0u);
+  EXPECT_EQ(MoeFreeAfterPending(0, 1), 0u);
+  EXPECT_EQ(MoeFreeAfterPending(0, kMaxU64), 0u);
+  EXPECT_EQ(MoeFreeAfterPending(1, kMaxU64), 0u);
+  EXPECT_EQ(MoeFreeAfterPending(kMaxU64, 0), kMaxU64);
+  EXPECT_EQ(MoeFreeAfterPending(kMaxU64, 1), kMaxU64 - 1);
+  EXPECT_EQ(MoeFreeAfterPending(kMaxU64, kMaxU64), 0u);
+}
+
+TEST(MoePlacementTest, ForeignPendingReducesLoadAndPromotionCapacity) {
+  constexpr uint64_t kGranule = 2 * kMiB;
+  constexpr uint64_t kArena = 400 * kMiB;
+  constexpr uint64_t kHeadroom = 512 * kMiB;
+  const std::vector<MoeArenaCost> arenas(
+      4, MoeArenaCost{kArena, kArena, /*host_stage_bytes=*/0,
+                      /*host_prefetch_bytes=*/0, /*pinned_device=*/0});
+
+  // Raw free VRAM fits all 4 arenas plus 512 MiB headroom (2112 MiB total).
+  const uint64_t raw_free = 4 * kArena + kHeadroom;
+  const MoePlacementResult no_pending = PlanMoePlacementV2(
+      MoePlacementBudgetV2{MoeFreeAfterPending(raw_free, 0), kHeadroom, 0, 0,
+                           kGranule},
+      MoePlacementForce::kNone, arenas);
+  EXPECT_EQ(no_pending.on_device, (std::vector<uint8_t>{1, 1, 1, 1}));
+
+  // 500 MiB of foreign pending activation arenas forces 2 arenas to host so
+  // both the headroom and foreign arenas remain covered.
+  const uint64_t foreign_pending = 500 * kMiB;
+  const MoePlacementResult with_pending = PlanMoePlacementV2(
+      MoePlacementBudgetV2{MoeFreeAfterPending(raw_free, foreign_pending),
+                           kHeadroom, 0, 0, kGranule},
+      MoePlacementForce::kNone, arenas);
+  EXPECT_EQ(with_pending.on_device, (std::vector<uint8_t>{1, 1, 0, 0}));
+
+  // First-run promotion with the same foreign pending also stops at 2 arenas
+  // instead of promoting the remaining 2 into foreign engines' budget.
+  const uint64_t promo_raw_free = 2 * kArena + kHeadroom;
+  const MoePlacementResult promo_no_pending = PlanMoePromotion(
+      MoeFreeAfterPending(promo_raw_free, 0), static_cast<int64_t>(kHeadroom),
+      kGranule, std::vector<uint8_t>{1, 1, 0, 0}, arenas);
+  EXPECT_EQ(promo_no_pending.on_device, (std::vector<uint8_t>{1, 1, 1, 1}));
+
+  const MoePlacementResult promo_with_pending = PlanMoePromotion(
+      MoeFreeAfterPending(promo_raw_free, foreign_pending),
+      static_cast<int64_t>(kHeadroom), kGranule,
+      std::vector<uint8_t>{1, 1, 0, 0}, arenas);
+  EXPECT_EQ(promo_with_pending.on_device, (std::vector<uint8_t>{1, 1, 0, 0}));
+
+  // Foreign pending exceeding raw free saturates to 0 and keeps all unpinned
+  // arenas hosted.
+  const MoePlacementResult saturated = PlanMoePlacementV2(
+      MoePlacementBudgetV2{MoeFreeAfterPending(raw_free, raw_free + kGiB),
+                           kHeadroom, 0, 0, kGranule},
+      MoePlacementForce::kNone, arenas);
+  EXPECT_EQ(saturated.on_device, (std::vector<uint8_t>{0, 0, 0, 0}));
+}
+
+TEST(MoePlacementTest, ForeignPendingGuardsAllDeviceCompletion) {
+  constexpr uint64_t kGranule = 2 * kMiB;
+  constexpr uint64_t kArena = 400 * kMiB;
+  std::vector<MoeOffloadArena> arenas(2);
+  for (MoeOffloadArena& a : arenas) {
+    a.device_bytes = kArena;
+    a.host_bytes = kArena;
+    a.on_device = 0;
+    a.movable = 1;
+  }
+
+  // Raw free = 2 * 400 + 200 = 1000 MiB: below 512 MiB reserve, but above the
+  // 96 MiB all-device floor so without foreign pending both arenas promote.
+  const uint64_t raw_free = 1000 * kMiB;
+  MoeOffloadBudget budget;
+  budget.free_bytes = MoeFreeAfterPending(raw_free, 0);
+  budget.reserve_bytes = 512 * kMiB;
+  budget.floor_reserve_bytes = 512 * kMiB;
+  budget.all_device_floor_bytes = 96 * kMiB;
+  budget.granule_bytes = kGranule;
+
+  const MoeOffloadPlan without_pending =
+      PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+  EXPECT_EQ(without_pending.on_device, (std::vector<uint8_t>{1, 1}));
+
+  // With 300 MiB of foreign pending arenas, effective free drops to 700 MiB,
+  // blocking all-device completion so the foreign engine will not OOM.
+  budget.free_bytes = MoeFreeAfterPending(raw_free, 300 * kMiB);
+  const MoeOffloadPlan with_pending =
+      PlanMoeOffload(budget, MoePlacementForce::kNone, arenas);
+  EXPECT_EQ(with_pending.on_device, (std::vector<uint8_t>{0, 0}));
+}
+
 }  // namespace
 }  // namespace litert::nvidia
