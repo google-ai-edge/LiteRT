@@ -270,8 +270,9 @@ Expected<T*> GlBuffer::Lock(LiteRtTensorBufferLockMode mode) {
   lock_mode_ = mode;
 #if LITERT_HAS_AHWB_SUPPORT
   if (ahwb_ != nullptr) {
-    LITERT_ASSIGN_OR_RETURN(void* data,
-                            litert::internal::AhwbBuffer::Lock(ahwb_));
+    LITERT_ASSIGN_OR_RETURN(
+        void* data,
+        litert::internal::AhwbBuffer::Lock(ahwb_, /*event=*/nullptr, mode));
     return static_cast<T*>(data);
   }
 #endif  // LITERT_HAS_AHWB_SUPPORT

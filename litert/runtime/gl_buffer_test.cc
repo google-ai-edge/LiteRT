@@ -91,7 +91,8 @@ TEST(Buffer, GlBufferAllocFromAhwb) {
   // Write to AHWB on CPU.
   LITERT_ASSERT_OK_AND_ASSIGN(
       void* ahwb_host_data,
-      litert::internal::AhwbBuffer::Lock(ahwb_buffer.ahwb));
+      litert::internal::AhwbBuffer::Lock(ahwb_buffer.ahwb, /*event=*/nullptr,
+                                         kLiteRtTensorBufferLockModeWrite));
   std::memcpy(ahwb_host_data, kTensorData, sizeof(kTensorData));
   LITERT_ASSERT_OK(litert::internal::AhwbBuffer::Unlock(ahwb_buffer.ahwb));
 
@@ -167,8 +168,10 @@ TEST(Buffer, NegativeFenceAhwbRead) {
   LITERT_ASSERT_OK_AND_ASSIGN(int fence_fd, event.GetSyncFenceFd());
   ASSERT_EQ(fence_fd, -1);
   // Since fence is -1, there should be no wait on fence.
-  LITERT_ASSERT_OK_AND_ASSIGN(void* ahwb_host_data,
-                              AhwbBuffer::Lock(ahwb_buffer.ahwb, &event));
+  LITERT_ASSERT_OK_AND_ASSIGN(
+      void* ahwb_host_data,
+      AhwbBuffer::Lock(ahwb_buffer.ahwb, &event,
+                       kLiteRtTensorBufferLockModeRead));
   ASSERT_TRUE(ahwb_host_data != nullptr);
   LITERT_ASSERT_OK(AhwbBuffer::Unlock(ahwb_buffer.ahwb));
 }
@@ -225,7 +228,8 @@ TEST(Buffer, GpuWriteAhwbRead) {
   // Write to AHWB on CPU.
   LITERT_ASSERT_OK_AND_ASSIGN(
       void* ahwb_host_data,
-      litert::internal::AhwbBuffer::Lock(ahwb_buffer.ahwb));
+      litert::internal::AhwbBuffer::Lock(ahwb_buffer.ahwb, /*event=*/nullptr,
+                                         kLiteRtTensorBufferLockModeWrite));
   std::memcpy(ahwb_host_data, kTensorData, sizeof(kTensorData));
   LITERT_ASSERT_OK(litert::internal::AhwbBuffer::Unlock(ahwb_buffer.ahwb));
 
@@ -252,7 +256,8 @@ TEST(Buffer, GpuWriteAhwbRead) {
   // Read from AHWB on CPU, waiting for GPU write to complete.
   LITERT_ASSERT_OK_AND_ASSIGN(
       void* ahwb_host_data_after_write_data,
-      AhwbBuffer::Lock(ahwb_buffer.ahwb, gpu_write_event));
+      AhwbBuffer::Lock(ahwb_buffer.ahwb, gpu_write_event,
+                       kLiteRtTensorBufferLockModeRead));
   ASSERT_NE(ahwb_host_data_after_write_data, nullptr);
   auto ahwb_host_data_after_write = absl::MakeSpan(
       reinterpret_cast<float*>(ahwb_host_data_after_write_data), 4);

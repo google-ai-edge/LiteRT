@@ -136,6 +136,7 @@ cc_test(
     }),
     deps = [
         ":ahwb_buffer",
+        ":ahwb_wrapper",
         ":event",
         "//litert/c:litert_common",
         "//litert/c:litert_event_type",
