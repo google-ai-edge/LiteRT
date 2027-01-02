@@ -158,6 +158,7 @@ constexpr size_t kScaleChunkBytes = 1u << 20;
 
 std::atomic<bool> g_loading_enabled{false};
 std::atomic<bool> g_fail_device_alloc_for_test{false};
+std::atomic<uint64_t> g_foreign_pending_device_bytes{0};
 std::atomic<int64_t> g_device_free_bytes_for_test{-1};
 std::atomic<int32_t> g_promote_override_for_test{-1};
 std::atomic<bool> g_final_free_override_enabled{false};
@@ -502,6 +503,22 @@ bool MoeHostAllocFallbackEnabled() {
   return from_env;
 }
 
+// Whether placement and first-run promotion subtract other models' unallocated
+// activation-arena bytes reported via SetMoeForeignPendingDeviceBytes().
+// LITERT_NVIDIA_MOE_FOREIGN_PENDING=0 disables the subtraction.
+bool MoeForeignPendingEnabled() {
+  static const bool from_env = [] {
+    const char* value = std::getenv("LITERT_NVIDIA_MOE_FOREIGN_PENDING");
+    return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+  }();
+  return from_env;
+}
+
+uint64_t ActiveMoeForeignPendingDeviceBytes() {
+  if (!MoeForeignPendingEnabled()) return 0;
+  return g_foreign_pending_device_bytes.load(std::memory_order_relaxed);
+}
+
 // The page-locked host bytes the arenas may take in all; 0: unlimited.
 // LITERT_NVIDIA_MOE_HOST_PINNED_MAX_MB, or by default on Windows, where the
 // driver stops page-locking at a fraction of the physical memory and the
@@ -611,6 +628,33 @@ cudaError_t QueryDeviceMemInfo(size_t* free_bytes, size_t* total_bytes) {
     return cudaSuccess;
   }
   return status;
+}
+
+// Queries free and total device bytes for placement decisions, subtracting
+// other models' unallocated activation-arena bytes unless free bytes are
+// injected for tests or LITERT_NVIDIA_MOE_FOREIGN_PENDING=0.
+cudaError_t QueryPlacementDeviceMemInfo(
+    size_t* free_bytes, size_t* total_bytes, uint64_t* raw_free_out = nullptr,
+    uint64_t* foreign_pending_out = nullptr) {
+  size_t raw_free = 0;
+  size_t total = 0;
+  const cudaError_t status = QueryDeviceMemInfo(&raw_free, &total);
+  if (status != cudaSuccess) return status;
+  const bool injected =
+      g_device_free_bytes_for_test.load(std::memory_order_relaxed) >= 0;
+  const uint64_t pending =
+      injected ? 0u : ActiveMoeForeignPendingDeviceBytes();
+  const uint64_t adjusted =
+      MoeFreeAfterPending(static_cast<uint64_t>(raw_free), pending);
+  *free_bytes = static_cast<size_t>(adjusted);
+  *total_bytes = total;
+  if (raw_free_out != nullptr) {
+    *raw_free_out = static_cast<uint64_t>(raw_free);
+  }
+  if (foreign_pending_out != nullptr) {
+    *foreign_pending_out = pending;
+  }
+  return cudaSuccess;
 }
 
 // The arena layout of a layer: the three INT4 pieces then the three FP16
@@ -2309,10 +2353,14 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
 
   size_t initial_free = 0;
   size_t initial_total = 0;
+  uint64_t initial_raw_free = 0;
+  uint64_t initial_foreign_pending = 0;
   const bool injected_free =
       g_device_free_bytes_for_test.load(std::memory_order_relaxed) >= 0;
   if (!valid_indices.empty() &&
-      QueryDeviceMemInfo(&initial_free, &initial_total) != cudaSuccess) {
+      QueryPlacementDeviceMemInfo(&initial_free, &initial_total,
+                                  &initial_raw_free,
+                                  &initial_foreign_pending) != cudaSuccess) {
     cudaGetLastError();
     if (force == MoePlacementForce::kNone) {
       for (const size_t i : valid_indices) {
@@ -2326,6 +2374,14 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       widened_totals.clear();
       multi_row_flags.clear();
     }
+  }
+  if (initial_foreign_pending > 0) {
+    std::fprintf(stderr,
+                 "[LiteRtNvidiaMoe] foreign pending %.1f MiB at load "
+                 "(raw free %.1f MiB, effective free %.1f MiB)\n",
+                 initial_foreign_pending / 1048576.0,
+                 initial_raw_free / 1048576.0,
+                 static_cast<uint64_t>(initial_free) / 1048576.0);
   }
 
   // The largest estimate of the batch's hints, of either kind.
@@ -2462,7 +2518,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     if (force == MoePlacementForce::kNone && on_device && !injected_free) {
       size_t cur_free = 0;
       size_t cur_total = 0;
-      if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+      if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
         cudaGetLastError();
         load.error = "cudaMemGetInfo failed";
         continue;
@@ -2517,7 +2573,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
       }
       size_t cur_free = 0;
       size_t cur_total = 0;
-      if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+      if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
         static_cast<void>(cudaGetLastError());
         return false;
       }
@@ -2596,7 +2652,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
         }
         size_t cur_free = 0;
         size_t cur_total = 0;
-        if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+        if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
           static_cast<void>(cudaGetLastError());
           return false;
         }
@@ -2703,7 +2759,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     if (offload && !any_device_fallback) return true;
     size_t cur_free = 0;
     size_t cur_total = 0;
-    if (cudaMemGetInfo(&cur_free, &cur_total) != cudaSuccess) {
+    if (QueryPlacementDeviceMemInfo(&cur_free, &cur_total) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());
       return false;
     }
@@ -2948,7 +3004,7 @@ LoadArenasSummary LoadArenas(std::vector<ArenaLoad>& loads,
     std::lock_guard<std::mutex> lock(fallback_mutex);
     size_t free_now = 0;
     size_t total_now = 0;
-    if (QueryDeviceMemInfo(&free_now, &total_now) != cudaSuccess) {
+    if (QueryPlacementDeviceMemInfo(&free_now, &total_now) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());
       return false;
     }
@@ -3288,7 +3344,7 @@ void ReplanBatchAtFirstRun(Registry* registry,
     if (!check_free) return true;
     size_t now_free = 0;
     size_t now_total = 0;
-    if (cudaMemGetInfo(&now_free, &now_total) != cudaSuccess) {
+    if (QueryPlacementDeviceMemInfo(&now_free, &now_total) != cudaSuccess) {
       static_cast<void>(cudaGetLastError());
       return false;
     }
@@ -3530,14 +3586,24 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
 
   size_t cur_free_sz = 0;
   size_t cur_total_sz = 0;
+  uint64_t cur_raw_free = 0;
+  uint64_t cur_foreign_pending = 0;
   const bool mem_ok =
-      QueryDeviceMemInfo(&cur_free_sz, &cur_total_sz) == cudaSuccess;
+      QueryPlacementDeviceMemInfo(&cur_free_sz, &cur_total_sz, &cur_raw_free,
+                                  &cur_foreign_pending) == cudaSuccess;
   if (!mem_ok) {
     static_cast<void>(cudaGetLastError());
   }
   const uint64_t cur_free = static_cast<uint64_t>(cur_free_sz);
 
   if (mem_ok) {
+    if (cur_foreign_pending > 0) {
+      std::fprintf(stderr,
+                   "[LiteRtNvidiaMoe] foreign pending %.1f MiB at first run "
+                   "(raw free %.1f MiB, effective free %.1f MiB)\n",
+                   cur_foreign_pending / 1048576.0, cur_raw_free / 1048576.0,
+                   cur_free / 1048576.0);
+    }
     std::fprintf(stderr,
                  "[LiteRtNvidiaMoe] first run: device free %.1f MiB "
                  "(planned %.1f MiB, hint %.1f MiB)\n",
@@ -3679,7 +3745,8 @@ void MaybePromoteBatch(Arena* trigger_arena, cudaStream_t stream) {
           if (guard_promotions) {
             size_t now_free = 0;
             size_t now_total = 0;
-            if (cudaMemGetInfo(&now_free, &now_total) != cudaSuccess) {
+            if (QueryPlacementDeviceMemInfo(&now_free, &now_total) !=
+                cudaSuccess) {
               static_cast<void>(cudaGetLastError());
               fits = false;
             } else {
@@ -5414,6 +5481,14 @@ void SetMoePostArenaDeviceBytesForBuild(uint64_t bytes) noexcept {
 
 uint64_t MoePostArenaHintForBuild() noexcept {
   return g_post_arena_hint_for_build;
+}
+
+void SetMoeForeignPendingDeviceBytes(uint64_t bytes) noexcept {
+  g_foreign_pending_device_bytes.store(bytes, std::memory_order_relaxed);
+}
+
+uint64_t MoeForeignPendingDeviceBytes() noexcept {
+  return g_foreign_pending_device_bytes.load(std::memory_order_relaxed);
 }
 
 void SetMoeDeviceFreeBytesForTest(int64_t free_bytes) noexcept {
